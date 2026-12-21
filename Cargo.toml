@@ -13,3 +13,11 @@ path = "bootstrap/main.rs"
 [[bin]]
 name = "bolt"
 path = "bolt/main.rs"
+
+# The tests run a debug voltc-bootstrap, which builds voltc for them: without optimization that alone
+# takes minutes. Overflow checks and debug assertions stay on.
+[profile.dev]
+opt-level = 1
+
+[profile.test]
+opt-level = 0

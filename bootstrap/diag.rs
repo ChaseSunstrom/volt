@@ -83,6 +83,7 @@ pub enum Format {
 #[derive(Default)]
 pub struct SourceMap {
     pub files: Vec<(String, String)>, // (name, text)
+    lines: Vec<Vec<usize>>,           // where each file's lines start (byte offsets)
 }
 
 // ANSI styles for the human format
@@ -117,6 +118,7 @@ fn json_str(s: &str) -> String {
 impl SourceMap {
     /// registers a file and returns its index for use in Span.file
     pub fn add(&mut self, name: &str, text: String) -> u32 {
+        self.lines.push(std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect());
         self.files.push((name.to_string(), text));
         (self.files.len() - 1) as u32
     }
@@ -128,10 +130,9 @@ impl SourceMap {
         while !text.is_char_boundary(at) {
             at -= 1;
         }
-        let before = &text[..at];
-        let line = before.matches('\n').count() + 1;
-        let start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        (line, text[start..at].chars().count() + 1)
+        let starts = &self.lines[file as usize];
+        let line = starts.partition_point(|&s| s <= at);
+        (line, text[starts[line - 1]..at].chars().count() + 1)
     }
 
     /// 1-based line and column of span.lo
