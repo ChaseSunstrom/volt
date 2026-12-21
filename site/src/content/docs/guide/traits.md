@@ -107,7 +107,7 @@ fn main() -> void {
 ```
 
 A struct marked `@attributes([@attach_as("name")])` stands for that trait: `attach S -> T` and
-`<T: S>` mean `name`. That's how a [C++ class's](/volt-bootstrap/interop/cpp/) virtual methods are
+`<T: S>` mean `name`. That's how a [C++ class's](/volt/interop/cpp/) virtual methods are
 overridden, by attaching the class.
 
 ## As types
@@ -180,7 +180,7 @@ Things to keep in mind:
   without the trait in its signature still sees the library's member list, none here: keep trait
   values in signatures.
 - `@typeid(v)` of a trait value is the id of the type it holds, the same id `@typeid(circle)` gives;
-  see [type ids](/volt-bootstrap/guide/comptime/#type-ids-typeid).
+  see [type ids](/volt/guide/comptime/#type-ids-typeid).
 
 ## Generic trait functions and generic traits
 
@@ -266,4 +266,4 @@ and sync whenever its type arguments are, whatever its fields: std's `vec`, `map
 `shared` and `file` are marked that way, and `arena` is `@send` but `@not_sync`. `@not_send` and
 `@not_sync` take them away from a type tied to its thread. Rust's `Send` and `Sync` carry over: a
 crate fn's `T: Send` is a `send` bound, and a crate type's handle is marked as rustdoc says (see
-[Volt calls Rust](/volt-bootstrap/interop/rust-and-zig/#volt-calls-rust)).
+[Volt calls Rust](/volt/interop/rust-and-zig/#volt-calls-rust)).

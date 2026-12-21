@@ -12,7 +12,7 @@ Volt has one compiler, and a second that builds it the first time:
   here.
 - **voltc-bootstrap** (`bootstrap/`): the stage0 compiler, in Rust with no crates, generating C.
   It exists to build voltc from `voltc/src`, and it's frozen: it compiles what voltc's own sources
-  use, not features added since (see [Bootstrapping](/volt-bootstrap/internals/bootstrap/)).
+  use, not features added since (see [Bootstrapping](/volt/internals/bootstrap/)).
 
 ## The pipeline
 
@@ -65,8 +65,8 @@ source ─▶ lexer ─▶ parser ─▶ checker ─▶ typed IR ─┬─▶ cg
 | `bolt/` | the build tool (Rust) and its build-file API package (`bolt/api`) |
 | `interop/` | packages for using Python, Lua, Java and .NET from Volt and writing Node addons in it, and the helpers that build a Volt package from Cargo, Zig, npm and pip |
 | `examples/` | example programs (the golden tests run them), bare metal and interop examples |
-| `bench/` | the [benchmark](/volt-bootstrap/internals/benchmarks/) programs, in Volt, C, C++, Rust and Zig |
+| `bench/` | the [benchmark](/volt/internals/benchmarks/) programs, in Volt, C, C++, Rust and Zig |
 | `editors/vscode/` | the VS Code extension |
 | `site/` | this website |
 | `assets/logo/` | the logo generator |
-| `tests/` | the test suites: see [Testing](/volt-bootstrap/internals/testing/) |
+| `tests/` | the test suites: see [Testing](/volt/internals/testing/) |

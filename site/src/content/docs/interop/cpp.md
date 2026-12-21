@@ -52,7 +52,7 @@ fn main() -> void {
 
 | C++ | Volt |
 | --- | --- |
-| numbers, pointers, `const char*` | as from [C](/volt-bootstrap/interop/c/): `i32`, `T*`, `cstr?`; an `int&` is an `i32&` |
+| numbers, pointers, `const char*` | as from [C](/volt/interop/c/): `i32`, `T*`, `cstr?`; an `int&` is an `i32&` |
 | namespace | namespace |
 | a trivially copyable class or struct | a struct with C++'s size and layout: public fields by name, the rest as padding |
 | a class with virtual methods | a handle, as below, and a Volt type can subclass it (see [Subclassing](#subclassing-a-c-class-in-volt)) |
@@ -75,7 +75,7 @@ fn main() -> void {
 
 A Volt fn can be attached to an imported class, held by value or by handle, as to any type:
 `attach fn dollars(this: cpp::bank::money&) -> f64 { ... }`
-([attach-foreign](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/attach-foreign)
+([attach-foreign](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/attach-foreign)
 does it for a C struct and two C++ classes).
 
 ## How it works
@@ -609,7 +609,7 @@ object `derive` didn't make; without RTTI, either stops the program saying so.
   So a packed C++ class is a handle (its fields read and written through accessors), unlike a
   packed C struct, which a C import keeps as a value with each field at C's offset.
 
-[C++ coverage](/volt-bootstrap/interop/cpp-coverage/) sums up what comes through, the libraries
+[C++ coverage](/volt/interop/cpp-coverage/) sums up what comes through, the libraries
 it's tested against, and what can't map, with the way around each.
 
-Runnable examples: [Volt calls C++](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/cpp) and [C++ calls Volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/cpp).
+Runnable examples: [Volt calls C++](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/cpp) and [C++ calls Volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/cpp).

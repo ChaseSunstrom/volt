@@ -46,4 +46,4 @@ language it is.
 Go, Kotlin/Native, Python, JavaScript, Java and .NET are imported the same way, with no example
 here yet: `use { "gomath/" }`, `use { "shapes.kt" }`, `use { "stats.py" }`, `use { "stats.js" }`,
 `use { "Stats.java" }`, `use { "Stats.dll" }`. The
-[interop docs](https://chasesunstrom.github.io/volt-bootstrap/interop/other-languages/) show each.
+[interop docs](https://chasesunstrom.github.io/volt/interop/other-languages/) show each.

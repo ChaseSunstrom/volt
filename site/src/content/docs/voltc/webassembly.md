@@ -6,7 +6,7 @@ sidebar:
 ---
 
 `--target wasm32-none` and `--target wasm32-wasi` build a program into a WebAssembly module. As on
-[bare metal](/volt-bootstrap/voltc/bare-metal/), nothing in the build is C: voltc compiles the
+[bare metal](/volt/voltc/bare-metal/), nothing in the build is C: voltc compiles the
 program and std through LLVM and links the module with `wasm-ld`, which comes with LLVM's lld.
 
 ```sh

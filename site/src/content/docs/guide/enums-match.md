@@ -275,4 +275,4 @@ fn main() -> void {
 // expect: FULL(11)
 ```
 
-Error sets and [trait unions](/volt-bootstrap/guide/traits/) are matched the same way.
+Error sets and [trait unions](/volt/guide/traits/) are matched the same way.

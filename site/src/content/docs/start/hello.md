@@ -52,7 +52,7 @@ hello/
 
 `bolt build --release` builds optimized, `bolt test` runs the package's `test` blocks and each
 program in `tests/`, and `bolt add` adds dependencies. The
-[bolt section](/volt-bootstrap/bolt/overview/) covers all of it.
+[bolt section](/volt/bolt/overview/) covers all of it.
 
 ## What main returns
 
@@ -74,4 +74,4 @@ fn main() -> !void {
 }
 ```
 
-Next: [a tour of the language](/volt-bootstrap/start/tour/).
+Next: [a tour of the language](/volt/start/tour/).

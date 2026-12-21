@@ -131,7 +131,7 @@ solid's union, ..., cube's among them`): the union's tags would change.
 A script declares a host function as it would a C one, `extern "C" fn name(...) -> R;`, and
 `volt_vm_define` gives that name an address before the script loads. Arguments and results cross
 as they do for C: integers, floats, `bool`, pointers, structs of those, and `str` as a pointer and a
-length ([what crosses as what](/volt-bootstrap/interop/other-languages/#they-call-volt)).
+length ([what crosses as what](/volt/interop/other-languages/#they-call-volt)).
 
 ## Sandboxes
 

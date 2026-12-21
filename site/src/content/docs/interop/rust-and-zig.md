@@ -7,8 +7,8 @@ sidebar:
 
 ## Volt calls Rust
 
-Runnable examples: [Volt calls Rust](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/rust) and [Zig](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/zig), and
-[Rust](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/rust), [Zig](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/zig) and [Go](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/go) calling Volt.
+Runnable examples: [Volt calls Rust](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/rust) and [Zig](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/zig), and
+[Rust](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/rust), [Zig](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/zig) and [Go](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/go) calling Volt.
 
 One line imports a crate, as one imports a C header, and its public API is Volt functions and
 types:
@@ -84,7 +84,7 @@ which an editor's hover shows; Zig's and Go's do too.
 | a parameter of `&dyn T`, `&mut dyn T`, `&impl T`, `impl T`, `S: T`, `Box<dyn T>` | a value of any type attaching `T`, Volt's own or the crate's: lent for the call when Rust borrows it, otherwise moved to Rust, which drops it when it's done with it |
 | a result of `Box<dyn T>` or `impl T` | a `dyn_T`, which attaches `T`; deleting it drops the Rust value |
 | a trait with type parameters or associated types (`trait Source { type Item; fn next(&mut self) -> Option<Self::Item>; }`, `trait Convert<T>`) | a generic Volt trait taking them in order (`geom::Source<i32>`, a bound `<S: geom::Source<i32>>`): each crate type attaches the instances it implements (`Convert<f64>` and `Convert<std::string>` both: the result's type picks; a method that doesn't name the parameter is in both, so a call of it is ambiguous), and a result of `Box<dyn Source<Item = i32>>` is a `dyn_Source_i32` attaching `Source<i32>`. Its type arguments are numbers, `char`s, `String`, the crate's types (a generic one's instances too), and `Vec`, `Option`, arrays and tuples of those (`Convert<(i32, bool)>`, `Convert<[i32; 2]>`, whose Volt result is a `std::vec<i32>`; `Box<dyn Source<Item = (i32, i32)>>` is a `dyn_Source_tup2_i32_i32`, its `next` a `(i32, i32)?`); a reference or a slice (a lifetime in the impl) leaves the instance out |
-| a `T: Send` or `T: Sync` bound, and a type's `Send` and `Sync` | Volt's [send and sync](/volt-bootstrap/guide/traits/#send-and-sync): the generic's bound is `<T: send>`, and a crate type's handle is `@send`, `@sync`, `@not_send` or `@not_sync` as rustdoc says, so a value that isn't warns at the call (before rustc's own error) |
+| a `T: Send` or `T: Sync` bound, and a type's `Send` and `Sync` | Volt's [send and sync](/volt/guide/traits/#send-and-sync): the generic's bound is `<T: send>`, and a crate type's handle is `@send`, `@sync`, `@not_send` or `@not_sync` as rustdoc says, so a value that isn't warns at the call (before rustc's own error) |
 | a supertrait of the crate's (`trait Greeter: Named`) | the trait, with the supertrait's methods through the supertrait's own attach (Volt has no supertraits: a bound names both, `<T: geom::Greeter + geom::Named>`) |
 | an associated const (`const CAP: u32;`) | `T::CAP()` on each type implementing the trait (unless the type has a `CAP` of its own, another of its traits' consts has the name, or its module has an item of it) |
 | a tuple of numbers, text, plain structs and fieldless enums | a Volt tuple (`(i32, f64)`); a result's elements may be anything a result can be |
@@ -447,7 +447,7 @@ fn main() -> void {
 
 The program links the Go runtime with it, which starts its threads when the program does. The other
 way round, `voltc bindings --lang go` writes a cgo package for a Volt library, see
-[They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+[They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ## They use Volt
 
@@ -495,11 +495,11 @@ const mathlib = @import("mathlib");
 Both take voltc from `$VOLTC`, else the PATH, and std from `$VOLT_STD`, else voltc's own
 (`volt_build::Package::new(...).std(dir)` names it in Rust). Python
 and Node projects get the same from pip and npm: see
-[pip install and npm install](/volt-bootstrap/interop/other-languages/#pip-install-and-npm-install). The
-bindings' types are in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt):
+[pip install and npm install](/volt/interop/other-languages/#pip-install-and-npm-install). The
+bindings' types are in [They call Volt](/volt/interop/other-languages/#they-call-volt):
 `Result` for errors, `String` and `&str` for text, a type that frees itself when dropped for an
 export struct (with its methods), and the same in Zig with error unions, slices and `deinit()`.
-Rust takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape), as C
+Rust takes [every shape](/volt/interop/other-languages/#every-shape), as C
 and C++ do: a generic's instances (`biggest_i32`), owned values as parameters, a Volt trait as a
 Rust trait to implement (or one Volt made, as a `Box<dyn T>`), any closure (`impl FnMut`) taking
 and giving text and handles, and closures given back as `Box<dyn FnMut>`. So does Zig: a Volt

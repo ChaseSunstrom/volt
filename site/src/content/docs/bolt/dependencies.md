@@ -15,7 +15,7 @@ json = { git = "https://github.com/someone/json.git", tag = "v1.2" }
 
 A dependency's library is reached by its name: `geo::distance(a, b)`. Dependencies are libraries
 only; their programs and tests never run for you, and their build files only add C compiler
-arguments (see [Build files](/volt-bootstrap/bolt/build-files/)).
+arguments (see [Build files](/volt/bolt/build-files/)).
 
 bolt has no registry. Dependencies come from paths and git repositories:
 

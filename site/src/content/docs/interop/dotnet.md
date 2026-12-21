@@ -153,10 +153,10 @@ class of `[LibraryImport]` declarations, and on top of those the package's funct
 class `Api` and a class per export struct.
 
 The examples here use `greet`, the library every client in
-[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt)
+[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt)
 calls: `export fn add(a: i64, b: i64) -> i64`, `export fn hello(name: str) -> std::string`, and an
 `export struct tally` with `tally_new`, `tally_add` and `tally_name`. What `export` means, and what
-crosses as what, is in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+crosses as what, is in [They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ```toml
 # bolt.toml of the Volt library
@@ -194,7 +194,7 @@ back; enums are C# enums. A number by reference (`n: i32*`, `x: f64&`) is a poin
 
 ### Every shape
 
-C# takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape) C does:
+C# takes [every shape](/volt/interop/other-languages/#every-shape) C does:
 
 - **Owned values as parameters.** Text (`std::string`) is a `string`, which Volt copies. A handle
   by value is given to the fn: the class lets its handle go (`Release()` does that by hand), and

@@ -19,7 +19,7 @@ message and exit code 101:
 | reading another variant's payload | `s.CIRCLE` when `s` holds a `SQUARE` |
 | double free | deleting the same memory twice through a bad `@cast`, `@read` or C code |
 | freeing with the wrong size | `a.free<T>(p, n)` with another `n` than the block was allocated with |
-| resuming a finished frame | `resume f` after the [async](/volt-bootstrap/guide/async/) fn returned, or `await f` twice |
+| resuming a finished frame | `resume f` after the [async](/volt/guide/async/) fn returned, or `await f` twice |
 | `@panic` | always |
 
 ```volt
@@ -71,7 +71,7 @@ Code that wants wrapping in every mode uses `+%`, `-%` and `*%`.
 
 The optimizer removes a check it can prove passes, such as `xs[i]` in `for (i) in 0..xs.len` over a
 slice or array (that loop then vectorizes as it would in C), so most loops pay nothing. Over the
-[benchmarks](/volt-bootstrap/internals/benchmarks/), the checks release keeps cost under 3%
+[benchmarks](/volt/internals/benchmarks/), the checks release keeps cost under 3%
 (geomean, LLVM backend), paid by code that indexes with values it computes: a bytecode interpreter's
 stack pointer costs it the most, 1.7x its unchecked time. std skips the check in a few internals
 where the index is in range by construction: sifting a heap, filling a `vec` in `resize`, and
@@ -96,7 +96,7 @@ quarantine is freed at once. Release builds free memory straight away and check 
 Some mistakes never compile: using a moved value, moving inside a loop without a new value before
 the next pass, copying a type with a `delete` hook but no `copy` hook, a `match` that misses a case,
 a null `T&`, writing through a reference to a
-[`val`](/volt-bootstrap/guide/references/#references-to-a-val), a statement that computes a value
+[`val`](/volt/guide/references/#references-to-a-val), a statement that computes a value
 and drops it (`x == 1;`; a call's result may be dropped), and format strings that don't match their
 arguments.
 

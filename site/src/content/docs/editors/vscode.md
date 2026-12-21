@@ -14,7 +14,7 @@ The extension in `editors/vscode` gives VS Code:
 - inlay hints (the types of locals and closure parameters that don't write one, parameter names at
   calls, what a long block closes), code lenses
   (references, the fns and traits attached to a type, **Run** above `main`), highlights, rename,
-  folding and quick fixes (see [the language server](/volt-bootstrap/editors/lsp/));
+  folding and quick fixes (see [the language server](/volt/editors/lsp/));
 - **Volt: Expand Comptime** (command palette): what the comptime code on the cursor's line (or in
   the file) became, beside it: values, `comptime if` branches, generic instances, built types,
   the fns comptime fns declared and `@derive` output;

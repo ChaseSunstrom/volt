@@ -64,7 +64,7 @@ by path: std attaches `min` to slices, and after `use std::math;`, `std::min(a, 
 function.
 
 `use { "header.h" } as c;` is different: it imports a C header into namespace `c`. See
-[C interop](/volt-bootstrap/interop/c/).
+[C interop](/volt/interop/c/).
 
 ## Globals
 
@@ -94,7 +94,7 @@ fn main() -> void {
 
 A `static` local keeps its value between calls: `static var calls: i32 = 0;` inside a function.
 `@attributes([@thread_local])` on a global `var` gives each thread its own copy (see
-[Attributes](/volt-bootstrap/guide/comptime/#attributes)).
+[Attributes](/volt/guide/comptime/#attributes)).
 
 ## Visibility
 
@@ -121,4 +121,4 @@ A program's own files (every file on the command line) share one top level, so e
 others declare. A package is a directory of `.volt` files, and each of its files is wrapped in
 `namespace NAME`. That's all std is: every std file is inside `namespace std`. You give voltc
 packages with `--pkg NAME=DIR` (bolt does it for dependencies), and the program reaches them as
-`NAME::...`. See [Packages and std](/volt-bootstrap/voltc/packages/).
+`NAME::...`. See [Packages and std](/volt/voltc/packages/).

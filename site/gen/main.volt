@@ -9,8 +9,8 @@ use std::fs;
 use std::html;
 use std::json;
 
-val BASE: str = "/volt-bootstrap";
-val SITE_URL: str = "https://chasesunstrom.github.io/volt-bootstrap/";
+val BASE: str = "/volt";
+val SITE_URL: str = "https://chasesunstrom.github.io/volt/";
 
 // a page: a doc, a std reference page or the landing page
 struct page {

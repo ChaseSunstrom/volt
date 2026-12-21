@@ -80,7 +80,7 @@ fn every_page_with_starlights_structure() {
         // header with search and theme, sidebar with this page current, table of contents, footer
         // made by site/gen, not by Astro and Starlight (whose markup it was cut from)
         assert!(!html.contains("name=\"generator\""), "{page} names a generator");
-        for part in ["<header class=\"header", "<site-search", "<starlight-theme-select", "id=\"starlight__sidebar\"", "aria-current=\"page\"", "<starlight-toc", "<mobile-starlight-toc", "pagination-links", "/volt-bootstrap/search.js"] {
+        for part in ["<header class=\"header", "<site-search", "<starlight-theme-select", "id=\"starlight__sidebar\"", "aria-current=\"page\"", "<starlight-toc", "<mobile-starlight-toc", "pagination-links", "/volt/search.js"] {
             assert!(html.contains(part), "{page}: no {part}");
         }
         // code goes in Expressive Code frames, each with its copy button
@@ -97,8 +97,8 @@ fn every_page_with_starlights_structure() {
     // a copy button's text (its lines joined by DEL) stays in its attribute, out of the index
     assert!(!search.contains('\u{7f}'), "copy-button text in the search index");
     for page in &pages {
-        assert!(sitemap.contains(&format!("/volt-bootstrap/{page}/</loc>")), "{page} isn't in the sitemap");
-        assert!(search.contains(&format!("\"/volt-bootstrap/{page}/\"")), "{page} isn't in the search index");
+        assert!(sitemap.contains(&format!("/volt/{page}/</loc>")), "{page} isn't in the sitemap");
+        assert!(search.contains(&format!("\"/volt/{page}/\"")), "{page} isn't in the search index");
     }
 }
 
@@ -110,7 +110,7 @@ fn broken_links_fail_the_build() {
     copy_dir(&Path::new(ROOT).join("site/src"), &site.join("src"));
     let page = site.join("src/content/docs/guide/basics.md");
     let mut md = std::fs::read_to_string(&page).unwrap();
-    md.push_str("\n[a](/volt-bootstrap/guide/nope/) [b](/volt-bootstrap/guide/basics/#nope) [c](#nope) [d](/elsewhere/) [e](/volt-bootstrap/stale.css) [f](/volt-bootstrap/guide/basics/#variables) [g](/volt-bootstrap/theme.css)\n");
+    md.push_str("\n[a](/volt/guide/nope/) [b](/volt/guide/basics/#nope) [c](#nope) [d](/elsewhere/) [e](/volt/stale.css) [f](/volt/guide/basics/#variables) [g](/volt/theme.css)\n");
     std::fs::write(&page, md).unwrap();
     // a file an earlier build left in the output directory doesn't count
     std::fs::create_dir_all(dir.join("dist")).unwrap();
@@ -119,7 +119,7 @@ fn broken_links_fail_the_build() {
     // (stage 0 builds the generator, whose stderr stays in the C runtime's text mode on Windows: \r\n)
     let err = String::from_utf8_lossy(&r.stderr).replace("\r\n", "\n");
     assert!(!r.status.success(), "a broken link passed:\n{err}");
-    for link in ["/volt-bootstrap/guide/nope/", "/volt-bootstrap/guide/basics/#nope", "#nope", "/elsewhere/", "/volt-bootstrap/stale.css"] {
+    for link in ["/volt/guide/nope/", "/volt/guide/basics/#nope", "#nope", "/elsewhere/", "/volt/stale.css"] {
         assert!(err.contains(&format!("/guide/basics: broken link {link}\n")), "{link} wasn't reported:\n{err}");
     }
     assert!(err.contains("5 broken link(s)"), "{err}");
@@ -165,6 +165,6 @@ fn landing_links_each_metaprogramming_example() {
     for h in headings {
         // slug() for a heading of letters, digits and spaces (the page's are)
         let anchor = h.to_lowercase().replace(' ', "-");
-        assert!(html.contains(&format!("href=\"/volt-bootstrap/guide/metaprogramming/#{anchor}\"")), "the landing page doesn't link {h}");
+        assert!(html.contains(&format!("href=\"/volt/guide/metaprogramming/#{anchor}\"")), "the landing page doesn't link {h}");
     }
 }

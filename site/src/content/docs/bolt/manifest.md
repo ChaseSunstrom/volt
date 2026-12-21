@@ -89,7 +89,7 @@ members = ["crates/*"]
 | `kind` | `"volt"` (the default: a `.a` for Volt programs), `"shared"` (`libNAME.so`, `libNAME.dylib` on macOS, `NAME.dll` on Windows), `"static"` (`libNAME.a`) |
 | `bindings` | languages to write bindings for: `c`, `cpp`, `rust`, `zig`, `python`, `pyi` (its type stubs), `csharp`, `java`, `go`, `lua`, `dart`, `swift`, `kotlin`, `ruby`, `node` (a Node-API addon's C, `NAME_node.c`), `js` (its loader), `ts` (its types, `NAME.d.ts`), `json` (the model). With a `shared` kind, bolt also compiles the Node addon (`NAME.node`) and the Lua and Ruby modules (`lua/NAME.so`, `ruby/NAME.so`; `ruby/NAME.bundle` on macOS) when their headers are installed, and writes Swift's module map (`CNAME/module.modulemap`) and Kotlin/Native's cinterop definition (`NAME.def`) |
 
-See [Other languages](/volt-bootstrap/interop/other-languages/).
+See [Other languages](/volt/interop/other-languages/).
 
 ## Dependencies
 
@@ -117,7 +117,7 @@ reads features with `@cfg("feature", "NAME")`.
 | `inherits` | the profile it starts from (required for a new profile) |
 | `optimize` | `--release`: optimized, without the overflow and double-free checks (the rest trap) |
 | `leak-check` | `--leak-check` |
-| `backend` | `"c"` or `"llvm"`; left out, voltc's default: LLVM on x86-64 and aarch64 (but Windows), C elsewhere ([backends](/volt-bootstrap/voltc/backends/)) |
+| `backend` | `"c"` or `"llvm"`; left out, voltc's default: LLVM on x86-64 and aarch64 (but Windows), C elsewhere ([backends](/volt/voltc/backends/)) |
 | `cc-flags` | extra flags for the C compiler |
 
 The built-in profiles are `dev` (target/debug), `release`, `test` (like dev) and `bench` (like
@@ -133,7 +133,7 @@ release). In a workspace, only the root's profiles count.
 
 ## [build]
 
-`files` lists [build files](/volt-bootstrap/bolt/build-files/), run before building.
+`files` lists [build files](/volt/bolt/build-files/), run before building.
 
 ## [foreign]
 
@@ -141,7 +141,7 @@ Each key names a library in another language, `{ rust = "crate dir" }`, `{ zig =
 `{ go = "module dir" }`.
 bolt builds it into a static library, writes its C API to `NAME.h` and links it into the package's
 programs, and the code imports it with `use { "NAME.h" } as NAME;`. See
-[Rust, Zig and Go](/volt-bootstrap/interop/rust-and-zig/).
+[Rust, Zig and Go](/volt/interop/rust-and-zig/).
 
 ## [workspace]
 
@@ -151,4 +151,4 @@ programs, and the code imports it with `use { "NAME.h" } as NAME;`. See
 | `exclude` | directories the globs shouldn't pick up |
 | `default-members` | what bolt works on at the root when neither `-p` nor `--workspace` is given (without it: the root's own package, else every member) |
 
-See [Workspaces](/volt-bootstrap/bolt/workspaces/).
+See [Workspaces](/volt/bolt/workspaces/).

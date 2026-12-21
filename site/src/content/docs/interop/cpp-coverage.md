@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-[C++](/volt-bootstrap/interop/cpp/) covers how a header becomes Volt declarations. This page is the
+[C++](/volt/interop/cpp/) covers how a header becomes Volt declarations. This page is the
 summary of how far that goes: what comes through, the real libraries it's tested against, and what
 doesn't map, with the way around each.
 
@@ -40,7 +40,7 @@ doesn't map, with the way around each.
 | a type by what it can do: optional-like, tuple-like, contiguous, variant-like (`std::optional`, `std::pair`, `std::tuple`, `std::array`, `std::span`, `std::variant`, any library's own) | `T?`, tuples (under C++98, which has no `std::tuple_size`, a `std::pair` is one too), `T[N]`, `T[..]`/`std::vec<T>`, an enum to `match` on |
 | a range (`begin(r)`, `end(r)`: containers, views; under C++98, `R::iterator` with `r.begin()`, `r.end()`), its iterators any kind (move-only, holding a `shared_ptr`) | `for (x) in r` |
 | the standard library's own headers (`use cpp { "map" }`) | their declarations under `stdcxx`, class templates as generic handles (`stdcxx::map<K, V>`) |
-| C++20 modules: a named module's interface (`use { "geo.cppm" }`), a header doing `import std;` or `import std.compat;` | what the module exports, as a header's declarations ([modules](/volt-bootstrap/interop/cpp/#c20-modules)) |
+| C++20 modules: a named module's interface (`use { "geo.cppm" }`), a header doing `import std;` or `import std.compat;` | what the module exports, as a header's declarations ([modules](/volt/interop/cpp/#c20-modules)) |
 
 A library found on the include path (`use cpp { "re2/re2.h" }`, `use { "nlohmann/json.hpp" }`)
 brings in the declarations of the files under its own directory (`re2/`, `nlohmann/`), not the rest
@@ -70,13 +70,13 @@ Only the wrappers the program reaches are compiled, so a header's function that 
 program doesn't link costs nothing until it's called. Whatever a header has that doesn't map gets a
 comment in the generated source (`VOLT_SHOW_CPP=1` prints it), and the rest still works. What Volt can't declare ahead (variadic and non-type templates,
 `auto` results, constrained templates, function-like macros) is
-[called per use](/volt-bootstrap/interop/cpp/#calls-worked-out-per-use): clang works out each call.
+[called per use](/volt/interop/cpp/#calls-worked-out-per-use): clang works out each call.
 
 ## What can't
 
 | C++ | Why | The way around it |
 | --- | --- | --- |
-| class templates with template template parameters (`basic_json`'s), or with a pointer value parameter, as generics | Volt's generic structs take types and integer or `bool` values, not templates or objects' addresses (functions with them are [called per use](/volt-bootstrap/interop/cpp/#calls-worked-out-per-use)) | an instance: the header's alias for one (`using json = basic_json<>;`), or one a function gives back, is a handle, made by `{}` or `json::new(...)`, its members worked out per use |
+| class templates with template template parameters (`basic_json`'s), or with a pointer value parameter, as generics | Volt's generic structs take types and integer or `bool` values, not templates or objects' addresses (functions with them are [called per use](/volt/interop/cpp/#calls-worked-out-per-use)) | an instance: the header's alias for one (`using json = basic_json<>;`), or one a function gives back, is a handle, made by `{}` or `json::new(...)`, its members worked out per use |
 | a parameter of a C variadic function pointer whose signature has a class held by handle or a `T&&` (any such function pointer below C++11; others take a fn's name, a `comptime` parameter), or of a `std::function` giving back a reference (a field's: taking a class held by handle or a `std::string&`, or giving back such a class) | Volt has no form for it (a function pointer over numbers, pointers, enums, classes Volt lays out and references to those is an `extern "C" fn`; a `std::function` over classes takes a closure) | `@cpp`'s `{&i}` passes a Volt function by its symbol: `@cpp<i32>("ns::apply({&0}, {1})", inc, 4)` |
 
 A library's own declarations in namespace `std` (its `std::hash<T>` specializations, `swap`

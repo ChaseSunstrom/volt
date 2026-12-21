@@ -10,7 +10,7 @@ import * as vscode from "vscode";
 import { LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
 import { find, where } from "./find";
 
-const GUIDE = "https://chasesunstrom.github.io/volt-bootstrap/editors/vscode/";
+const GUIDE = "https://chasesunstrom.github.io/volt/editors/vscode/";
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem;
 

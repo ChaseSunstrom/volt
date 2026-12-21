@@ -119,10 +119,10 @@ A Volt library that lists `java` among its bindings gets one Java class from `bo
 (`java.lang.foreign`), so there is no JNI and no C to compile.
 
 The examples here use `greet`, the library every client in
-[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt)
+[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt)
 calls: `export fn add(a: i64, b: i64) -> i64`, `export fn hello(name: str) -> std::string`, and an
 `export struct tally` with `tally_new`, `tally_add` and `tally_name`. What `export` means, and what
-crosses as what, is in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+crosses as what, is in [They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ```toml
 # bolt.toml of the Volt library
@@ -159,7 +159,7 @@ optionals the value or `null`, and a callback is a functional interface. A point
 but a struct, a number by reference (`n: i32*`) too, is a `MemorySegment`. An export struct a
 program doesn't close is freed by a `Cleaner`.
 
-Java takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape):
+Java takes [every shape](/volt/interop/other-languages/#every-shape):
 - **Owned values as parameters.** A `std::string` parameter takes a `String` (Volt copies it); an
   export struct by value takes its object, which gives its handle up (closing it after does
   nothing). One lent to a call that hasn't returned can't be closed or given away until it does

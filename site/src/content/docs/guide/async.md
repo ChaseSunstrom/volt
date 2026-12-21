@@ -104,7 +104,7 @@ fn main() -> void {
 // expect: true true
 ```
 
-A frame waiting on a [Rust future](/volt-bootstrap/interop/rust-and-zig/#volt-calls-rust) is
+A frame waiting on a [Rust future](/volt/interop/rust-and-zig/#volt-calls-rust) is
 passed over until the future's waker fires, and while every unfinished frame waits, `run_all`
 sleeps until one is woken: no polling, no timer. `await` of such a frame sleeps the same way, and
 `resume` of it returns at once while it isn't done. On bare metal nothing runs a waker, so nothing
@@ -191,4 +191,4 @@ expression runs (`x ?? break`). An async fn can't start itself with `async` (its
 would hold itself), but it can call or `await` itself.
 
 A Rust crate's `async fn` comes in as a Volt async fn: see
-[Volt calls Rust](/volt-bootstrap/interop/rust-and-zig/#volt-calls-rust).
+[Volt calls Rust](/volt/interop/rust-and-zig/#volt-calls-rust).

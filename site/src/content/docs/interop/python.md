@@ -133,10 +133,10 @@ A Volt library that lists `python` among its bindings gets a Python module from 
 stubs.
 
 The examples here use `greet`, the library every client in
-[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt)
+[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt)
 calls: `export fn add(a: i64, b: i64) -> i64`, `export fn hello(name: str) -> std::string`, and an
 `export struct tally` with `tally_new`, `tally_add` and `tally_name`. What `export` means, and what
-crosses as what, is in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+crosses as what, is in [They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ```toml
 # bolt.toml of the Volt library
@@ -172,7 +172,7 @@ their fields (`greet.vec2(1, 2)`), and what Volt changes in one it takes by refe
 an enum is a class of its values; slices are lists, optionals are the value or `None`, and a
 callback is any callable. A number by reference (`n: i32*`, `x: f64&`) takes a `ctypes` number,
 `ctypes.c_int32(7)`, whose `value` gets what Volt writes (`None` is a null `i32*`). The module
-takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape):
+takes [every shape](/volt/interop/other-languages/#every-shape):
 owned text and objects go in (an object given to Volt is Python's no longer; a closed or lent one
 is refused with `ValueError` before anything is given, and so is closing or giving away one that a
 call that hasn't returned holds, as its callback might), a Volt trait is a class to subclass (any
@@ -182,4 +182,4 @@ gives back is a callable (`close()` or a `with` block frees it, else the garbage
 `std::vec` comes back as a `list`.
 
 A Python project can install a Volt library with `pip install`, which runs bolt: see
-[pip install and npm install](/volt-bootstrap/interop/other-languages/#pip-install-and-npm-install).
+[pip install and npm install](/volt/interop/other-languages/#pip-install-and-npm-install).

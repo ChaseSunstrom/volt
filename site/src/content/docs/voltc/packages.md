@@ -9,7 +9,7 @@ sidebar:
 
 A package is a directory of `.volt` files. Every file in it is wrapped in `namespace NAME`, so a
 package's names are reached as `NAME::...`: the ones it marks `public` (see
-[Visibility](/volt-bootstrap/guide/namespaces/#visibility)). voltc takes packages with `--pkg`:
+[Visibility](/volt/guide/namespaces/#visibility)). voltc takes packages with `--pkg`:
 
 ```sh
 voltc run main.volt --pkg geo=../geo --pkg json=../json
@@ -62,7 +62,7 @@ built in the other mode, fails to link instead of misbehaving.
 `voltc lib NAME --shared` builds a self-contained shared library (the package, what it uses from
 std, and the runtime; without `-o`, `libNAME.so`, `libNAME.dylib` on macOS or `NAME.dll` on
 Windows), and `--static` the same as a `.a`. `voltc bindings NAME --lang L` writes the
-declarations another language needs. See [Other languages](/volt-bootstrap/interop/other-languages/).
+declarations another language needs. See [Other languages](/volt/interop/other-languages/).
 
 ## Per-package configuration
 

@@ -8,7 +8,7 @@ sidebar:
 - **One compiler.** A change to the language (syntax, checking, diagnostics) goes into `voltc/src`
   alone; the tests run stage1, voltc built by `bootstrap/`. The bootstrap is stage 0 and frozen: it
   only builds voltc, so `voltc/src`, the parts of std it uses and `site/gen` stay within what it
-  compiles ([Bootstrapping](/volt-bootstrap/internals/bootstrap/)), and clear of what it compiles
+  compiles ([Bootstrapping](/volt/internals/bootstrap/)), and clear of what it compiles
   wrong: an owned local as a `??` fallback (`x ?? name`) is still deleted twice there.
 - **Both backends.** A change to code generation keeps the C and LLVM backends in agreement: run the
   bootstrap check.
@@ -24,7 +24,7 @@ sidebar:
   change. Comments say why, in plain words.
 - **Docs.** A user-visible change updates this site (`site/src/content/docs`); its code blocks are
   compiled by `cargo test --test docs`, and `cargo test --test site` builds it and checks every
-  link. To look at it, build it into `site/dist` and serve that directory under `/volt-bootstrap/`:
+  link. To look at it, build it into `site/dist` and serve that directory under `/volt/`:
   `voltc-bootstrap run site/gen/*.volt --std std -- site site/dist`.
 
 ```sh

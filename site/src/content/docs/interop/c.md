@@ -6,7 +6,7 @@ sidebar:
 ---
 
 Volt speaks C's ABI in both directions, and reads real C headers. Runnable examples:
-[Volt calls C](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/c) and [C calls Volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/c).
+[Volt calls C](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/c) and [C calls Volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/c).
 
 ## Importing headers
 
@@ -114,7 +114,7 @@ Both backends build all of these: the LLVM backend lays out unions, bitfields' n
 anonymous members and structs whose layout an attribute changes (`packed`, `aligned(N)` on the
 struct, a member or a member's typedef, `#pragma pack`) where libclang says C puts them, and passes a struct C classifies by members
 Volt can't see (a `_Complex`, a bitfield beside a `float`) by value through a small C shim (see
-[backends](/volt-bootstrap/voltc/backends/)).
+[backends](/volt/voltc/backends/)).
 
 ### Enums, long double and complex numbers
 
@@ -265,12 +265,12 @@ fn main() -> void {
 ## Callbacks and exports
 
 A Volt function passes as a C function pointer where one is expected (for a `void*` callback,
-`@cast<void*>(f)` is its address; see [C function pointers](/volt-bootstrap/guide/closures/#c-function-pointers)),
+`@cast<void*>(f)` is its address; see [C function pointers](/volt/guide/closures/#c-function-pointers)),
 and `extern "C" fn` with a body defines a function with the C calling convention. `export fn` also
 gives it an unmangled symbol name, so C code linked with the program (or a library) can call it. A library C programs call gets its header
 from `voltc bindings NAME --lang c`, which takes every shape: generics' instances, structs held by
 handles with their methods, owned values, traits and closures both ways
-([They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt)).
+([They call Volt](/volt/interop/other-languages/#they-call-volt)).
 
 ```volt
 use std::io;
@@ -300,7 +300,7 @@ bitfield or an anonymous union places the fields. A union's (and those of a stru
 Volt can't read that libclang can't place either) are known at run time only, and in a global's
 initializer.
 Otherwise an imported struct is a type like any other: fns and traits attach to it
-([Attaching to any type](/volt-bootstrap/guide/structs/#attaching-to-any-type)), and `@typeinfo`
+([Attaching to any type](/volt/guide/structs/#attaching-to-any-type)), and `@typeinfo`
 reads its fields.
 
 Every Volt struct is laid out as C lays out the same struct (fields in declaration order, C's

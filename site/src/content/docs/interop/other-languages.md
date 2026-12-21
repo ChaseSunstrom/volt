@@ -8,38 +8,38 @@ sidebar:
 Everything meets at the C ABI.
 
 Small runnable examples in
-[examples/interop](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop) go both ways: a Volt library that every language calls, and Volt
+[examples/interop](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop) go both ways: a Volt library that every language calls, and Volt
 importing C, C++, Rust, Zig and Swift code. Each one is a `run.sh` with its exact commands.
 
 ## Volt calls them
 
-- **C**: import the header, see [C](/volt-bootstrap/interop/c/).
-- **C++**: import the header, `use { "shapes.hpp" } as x;`, see [C++](/volt-bootstrap/interop/cpp/).
+- **C**: import the header, see [C](/volt/interop/c/).
+- **C++**: import the header, `use { "shapes.hpp" } as x;`, see [C++](/volt/interop/cpp/).
 - **Java**: import the sources, jars or class directories, `use { "geo/Point.java" } as geo;`,
   `use { "lib.jar" } as lib;` or `use java { "classes" } as x;`, see
-  [Java](/volt-bootstrap/interop/java/).
+  [Java](/volt/interop/java/).
 - **Rust**, **Zig** and **Go**: import the file or the crate, `use { "geom.rs" } as x;`,
   `use { "../geom" } as x;` (a directory with a `Cargo.toml`, or a `go.mod`),
   `use { "fastmath.zig" } as x;` or `use { "geom.go" } as x;`, and call its public API, see
-  [Rust, Zig and Go](/volt-bootstrap/interop/rust-and-zig/). The extension says which language it
+  [Rust, Zig and Go](/volt/interop/rust-and-zig/). The extension says which language it
   is; `use cpp`, `use rust`, `use zig` or `use go { ... }` says it outright where it's ambiguous.
 - **Swift**: import the files, `use { "shapes.swift" } as x;`, and call their functions, structs,
-  classes and enums, see [Swift](/volt-bootstrap/interop/swift/).
+  classes and enums, see [Swift](/volt/interop/swift/).
 - **Kotlin** (Kotlin/Native): import the files, `use { "shapes.kt" } as x;`, and call their
-  functions, classes, data classes, enum classes and objects, see [Kotlin](/volt-bootstrap/interop/kotlin/).
+  functions, classes, data classes, enum classes and objects, see [Kotlin](/volt/interop/kotlin/).
 - **Python**: import the module, `use { "geom.py" } as geom;` (or a package's directory), see
-  [Python](/volt-bootstrap/interop/python/). Or embed it like any C library: `use { "Python.h" } as py;` with the flags from
+  [Python](/volt/interop/python/). Or embed it like any C library: `use { "Python.h" } as py;` with the flags from
   `python3-config --includes` and `--ldflags --embed` passed through `--cc`.
 - **JavaScript** and **TypeScript**: import the module, `use { "geom.ts" } as geom;` (a `.js` one
   takes its types from the `.d.ts` beside it), see
-  [JavaScript and Node.js](/volt-bootstrap/interop/node/). For Node.js, write the addon in Volt
-  with `interop/node`, see [Node.js addons](/volt-bootstrap/interop/node/#addons-written-in-volt).
+  [JavaScript and Node.js](/volt/interop/node/). For Node.js, write the addon in Volt
+  with `interop/node`, see [Node.js addons](/volt/interop/node/#addons-written-in-volt).
 - **C#** and other .NET languages: import the sources or the assembly, `use { "Geo.cs" } as geo;`
-  or `use { "Lib.dll" } as lib;`, see [.NET](/volt-bootstrap/interop/dotnet/).
-- **Lua**: embed it with the `interop/lua` package, see [Lua](/volt-bootstrap/interop/lua/).
+  or `use { "Lib.dll" } as lib;`, see [.NET](/volt/interop/dotnet/).
+- **Lua**: embed it with the `interop/lua` package, see [Lua](/volt/interop/lua/).
 
 The other way, a program in any of these languages can embed Volt itself and run Volt source it
-loads at run time, through `libvoltvm`: see [Embedding Volt](/volt-bootstrap/interop/embedding/).
+loads at run time, through `libvoltvm`: see [Embedding Volt](/volt/interop/embedding/).
 
 ```volt ignore
 extern "C" fn rust_checksum(data: u8*, len: usize) -> u32;   // from a Rust staticlib
@@ -65,7 +65,7 @@ voltc bindings mathlib --pkg mathlib=lib --lang python > mathlib.py
 ```
 
 Cargo and Zig projects can have their build do this, see
-[They use Volt](/volt-bootstrap/interop/rust-and-zig/#they-use-volt).
+[They use Volt](/volt/interop/rust-and-zig/#they-use-volt).
 
 A shared or static library built this way is self-contained: the package, what it uses from std,
 and the runtime. A program that links the static one also links `-lm -lpthread`. The runtime has
@@ -189,12 +189,12 @@ C and Rust call `biggest_i32` and `biggest_f64`; C++ calls `biggest`, an overloa
 Every language's bindings take more than the plain shapes; Go's forms are under [Go](#go),
 Kotlin/Native's under [Kotlin/Native](#kotlinnative), Dart's under [Dart](#every-shape-in-dart),
 Python's on
-[its page](/volt-bootstrap/interop/python/#python-calls-volt), Java's on
-[its page](/volt-bootstrap/interop/java/#java-calls-volt), C#'s on
-[its page](/volt-bootstrap/interop/dotnet/#every-shape), JavaScript's on
-[Node.js's](/volt-bootstrap/interop/node/#every-shape), Lua's on
-[its page](/volt-bootstrap/interop/lua/#every-shape), Ruby's [below](#every-shape-in-ruby), Swift's on
-[its page](/volt-bootstrap/interop/swift/#every-shape):
+[its page](/volt/interop/python/#python-calls-volt), Java's on
+[its page](/volt/interop/java/#java-calls-volt), C#'s on
+[its page](/volt/interop/dotnet/#every-shape), JavaScript's on
+[Node.js's](/volt/interop/node/#every-shape), Lua's on
+[its page](/volt/interop/lua/#every-shape), Ruby's [below](#every-shape-in-ruby), Swift's on
+[its page](/volt/interop/swift/#every-shape):
 
 - **Numbers by reference.** A `n: i32*` or `x: f64&` parameter is a pointer in C, C++, Rust, Zig,
   Go (`*int32`), C# (`int*`), Swift (`&n` passes one), Kotlin (`CPointer<IntVar>`) and Dart
@@ -405,11 +405,11 @@ gives back is kept for the program's life (once per value), as Rust's `&'static 
 `std::string` for text made per call.
 
 Python, JavaScript and TypeScript, C#, Java and Lua have pages of their own, each with both
-directions: [Python](/volt-bootstrap/interop/python/#python-calls-volt),
-[Node.js](/volt-bootstrap/interop/node/#javascript-calls-volt),
-[.NET](/volt-bootstrap/interop/dotnet/#c-calls-volt), [Java](/volt-bootstrap/interop/java/#java-calls-volt)
-and [Lua](/volt-bootstrap/interop/lua/#lua-calls-volt). C, C++, Rust and Zig are in
-[Rust, Zig and Go](/volt-bootstrap/interop/rust-and-zig/#they-use-volt). The rest are here.
+directions: [Python](/volt/interop/python/#python-calls-volt),
+[Node.js](/volt/interop/node/#javascript-calls-volt),
+[.NET](/volt/interop/dotnet/#c-calls-volt), [Java](/volt/interop/java/#java-calls-volt)
+and [Lua](/volt/interop/lua/#lua-calls-volt). C, C++, Rust and Zig are in
+[Rust, Zig and Go](/volt/interop/rust-and-zig/#they-use-volt). The rest are here.
 
 ### Dart
 
@@ -523,7 +523,7 @@ fields (its arrays tuples); slices are `inout` arrays, so what Volt writes comes
 error sets are Swift enums (an error set's raw values are its codes); a function that can fail
 `throws`. Callbacks are closures. Swift takes [every shape](#every-shape): a trait is a protocol,
 a closure given back is a class called like a function, and lists are arrays (see
-[Swift](/volt-bootstrap/interop/swift/#every-shape)).
+[Swift](/volt/interop/swift/#every-shape)).
 
 ### Kotlin/Native
 

@@ -91,10 +91,10 @@ A Volt library that lists `lua` among its bindings gets the C source of a Lua mo
 (Lua 5.4 or later).
 
 The examples here use `greet`, the library every client in
-[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt)
+[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt)
 calls: `export fn add(a: i64, b: i64) -> i64`, `export fn hello(name: str) -> std::string`, and an
 `export struct tally` with `tally_new`, `tally_add` and `tally_name`. What `export` means, and what
-crosses as what, is in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+crosses as what, is in [They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ```toml
 # bolt.toml of the Volt library
@@ -131,7 +131,7 @@ userdata with `close()`, `<close>` and `__gc`.
 
 ### Every shape
 
-Lua takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape):
+Lua takes [every shape](/volt/interop/other-languages/#every-shape):
 - **Owned values as parameters.** A `std::string` parameter takes a string (Volt copies it); an
   export struct by value takes its userdata, which is closed once Volt has it. A call can't give
   one handle twice (or lend and give it), nor give one Volt only lent to Lua, and one lent to a

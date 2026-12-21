@@ -46,7 +46,7 @@ apply(f: F)`) gets a copy with a direct, inlinable call.
 A closure can take type parameters, written before its parameters:
 `|captures| <T: type>(x: T) -> T { ... }`. Its captures are taken once, where it's written; each
 call works out `T` from the arguments and gets a body for that `T`, like a [generic
-function](/volt-bootstrap/guide/templates/#generic-functions). Bounds work too (`<T: show>`).
+function](/volt/guide/templates/#generic-functions). Bounds work too (`<T: show>`).
 
 ```volt
 use std::io;
@@ -78,7 +78,7 @@ a pointer to its captures. Use it to store different functions in one place. Par
 array of them is `(fn(i32) -> i32)[]`.
 
 A `fn` value borrows its closure. A closure literal written where a `fn` value is wanted is a
-[temporary](/volt-bootstrap/guide/ownership/#temporaries): it's deleted, with what it captured, at
+[temporary](/volt/guide/ownership/#temporaries): it's deleted, with what it captured, at
 the end of the statement, or when the `val` or `var` it initializes goes. So `f = |move a| ...;`
 leaves `f` pointing at a deleted closure after that statement. To keep a `fn` value longer (in a
 field or variable assigned later), store the closure in a variable first. For the same reason a

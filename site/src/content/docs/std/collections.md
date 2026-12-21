@@ -16,7 +16,7 @@ sidebar:
 Each owns what it holds: putting a value in moves it, and deleting the collection deletes its
 contents. `copy` makes a deep copy. Each also takes an allocator as its last type parameter
 (`std::vec<T, A>`), defaulting to C's `malloc`. `new_in(allocator)` makes one that uses another,
-and `reserve(n)` makes room ahead of time; see [Allocators](/volt-bootstrap/std/allocators/).
+and `reserve(n)` makes room ahead of time; see [Allocators](/volt/std/allocators/).
 
 ## Comparing values: eq, cmp and hash
 
@@ -56,7 +56,7 @@ fn main() -> void {
 // expect: 0.9 1.10
 ```
 
-These are ordinary std methods found by name, so [your own std](/volt-bootstrap/std/overview/#your-own-std)
+These are ordinary std methods found by name, so [your own std](/volt/std/overview/#your-own-std)
 can define them differently.
 
 ## Slices: sorting and searching

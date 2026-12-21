@@ -46,7 +46,7 @@ bits on every machine. A test compares them with glibc's on edge cases and rando
 size.
 
 On an OS, `std::math`'s functions are the system's libm, which has the CPU's own square root and
-rounding instructions behind it. With no OS ([`--target`](/volt-bootstrap/voltc/bare-metal/)) they
+rounding instructions behind it. With no OS ([`--target`](/volt/voltc/bare-metal/)) they
 are `portable`'s, and so is the `fmod` LLVM calls for a float `%`. Call `std::math::portable`
 yourself when results must match across machines, for a simulation's replay or a lockstep game.
 

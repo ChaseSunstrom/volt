@@ -44,7 +44,7 @@ A `std::string` grows with `append`, `push` (a byte), `push_char` (a character, 
 its byte `i` (a `u8`, not a character), a place like a vec's element. `c_str()` views it as a
 NUL-terminated `cstr` for C, until it changes.
 `std::format` builds one from a format string, with the same `{}` and specifiers as
-[printing](/volt-bootstrap/guide/printing/); `std::write` adds to one that exists. `replace`,
+[printing](/volt/guide/printing/); `std::write` adds to one that exists. `replace`,
 `repeat`, `to_upper` and `to_lower` make a new one from a `str`, and `std::join` puts parts
 together:
 

@@ -8,7 +8,7 @@ sidebar:
 ## Volt calls Kotlin
 
 The other way, Kotlin calling a Volt library, is in
-[Other languages](/volt-bootstrap/interop/other-languages/#kotlinnative).
+[Other languages](/volt/interop/other-languages/#kotlinnative).
 
 One line imports Kotlin files, as one imports a C header:
 

@@ -7,11 +7,11 @@
 
 <p align="center">
   <b>A systems language with no runtime and nothing hidden.</b><br>
-  <a href="https://chasesunstrom.github.io/volt-bootstrap/">Website</a> ·
-  <a href="https://chasesunstrom.github.io/volt-bootstrap/start/install/">Install</a> ·
-  <a href="https://chasesunstrom.github.io/volt-bootstrap/start/tour/">Tour</a> ·
-  <a href="https://chasesunstrom.github.io/volt-bootstrap/guide/basics/">Language guide</a> ·
-  <a href="https://chasesunstrom.github.io/volt-bootstrap/bolt/overview/">bolt</a>
+  <a href="https://chasesunstrom.github.io/volt/">Website</a> ·
+  <a href="https://chasesunstrom.github.io/volt/start/install/">Install</a> ·
+  <a href="https://chasesunstrom.github.io/volt/start/tour/">Tour</a> ·
+  <a href="https://chasesunstrom.github.io/volt/guide/basics/">Language guide</a> ·
+  <a href="https://chasesunstrom.github.io/volt/bolt/overview/">bolt</a>
 </p>
 
 Volt is a compiled language with no garbage collector, no vtables, no exceptions and no scheduler:
@@ -23,7 +23,7 @@ compiler, `voltc`, is written in Volt and builds itself.
 ## Why Volt
 
 - **C's speed, nothing behind your back.** No GC, scheduler, exceptions or vtables; every
-  allocation is one you wrote. On the [benchmarks](https://chasesunstrom.github.io/volt-bootstrap/internals/benchmarks/)
+  allocation is one you wrote. On the [benchmarks](https://chasesunstrom.github.io/volt/internals/benchmarks/)
   Volt matches or beats clang-compiled C on most programs.
 - **Mistakes stop loudly.** Debug builds catch overflow, out-of-bounds indexing, null unwraps and
   double frees; the compiler rejects use after move, missed `match` cases and format strings that
@@ -39,7 +39,7 @@ compiler, `voltc`, is written in Volt and builds itself.
 - **One toolchain.** bolt, a language server, and diagnostics that point at the problem.
 
 It's young (no 1.0, no package registry) and has no borrow checker: if you need proven memory
-safety, use Rust. The [Why Volt](https://chasesunstrom.github.io/volt-bootstrap/start/why/) page
+safety, use Rust. The [Why Volt](https://chasesunstrom.github.io/volt/start/why/) page
 has the details and a comparison with C, C++, Rust, Zig and Go.
 
 ```volt
@@ -120,7 +120,7 @@ voltc run examples/tour.volt
 ```
 
 Then `bolt new hello && cd hello && bolt run`. The
-[install guide](https://chasesunstrom.github.io/volt-bootstrap/start/install/) has the details.
+[install guide](https://chasesunstrom.github.io/volt/start/install/) has the details.
 
 ## Repository
 
@@ -146,8 +146,8 @@ cd voltc && VOLTC=../target/release/voltc-bootstrap ../target/release/bolt build
 
 The second command is the bootstrap check: voltc rebuilds itself until two stages produce the same C,
 then through LLVM, and runs the golden suite on both backends. See
-[Internals](https://chasesunstrom.github.io/volt-bootstrap/internals/architecture/) and
-[Contributing](https://chasesunstrom.github.io/volt-bootstrap/internals/contributing/).
+[Internals](https://chasesunstrom.github.io/volt/internals/architecture/) and
+[Contributing](https://chasesunstrom.github.io/volt/internals/contributing/).
 
 ## Status
 

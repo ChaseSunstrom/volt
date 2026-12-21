@@ -31,7 +31,7 @@ Volt is built from source. The first compiler, `voltc-bootstrap`, is written in 
 ## Build
 
 ```sh
-git clone https://github.com/ChaseSunstrom/volt-bootstrap volt
+git clone https://github.com/ChaseSunstrom/volt
 cd volt
 cargo build --release                        # target/release/voltc-bootstrap and bolt
 cd voltc && ../target/release/bolt build --release && cd ..   # voltc/target/release/voltc
@@ -58,4 +58,4 @@ voltc run examples/tour.volt      # the language tour: it prints what each part 
 cargo test                        # the whole suite: goldens, bolt, interop, the site's code
 ```
 
-Next, [write a first program](/volt-bootstrap/start/hello/).
+Next, [write a first program](/volt/start/hello/).

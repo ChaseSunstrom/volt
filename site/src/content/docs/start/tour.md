@@ -35,7 +35,7 @@ fn main() -> void {
 // expect: 6 big
 ```
 
-More in [Basics](/volt-bootstrap/guide/basics/).
+More in [Basics](/volt/guide/basics/).
 
 ## Arrays, slices and tuples
 
@@ -66,7 +66,7 @@ fn main() -> void {
 // expect: 5 1 14 3
 ```
 
-More in [Basics](/volt-bootstrap/guide/basics/#arrays-slices-and-ranges).
+More in [Basics](/volt/guide/basics/#arrays-slices-and-ranges).
 
 ## Functions, structs and methods
 
@@ -97,7 +97,7 @@ fn main() -> void {
 // expect: 3 0 a point a number
 ```
 
-More in [Functions](/volt-bootstrap/guide/functions/) and [Structs and methods](/volt-bootstrap/guide/structs/).
+More in [Functions](/volt/guide/functions/) and [Structs and methods](/volt/guide/structs/).
 
 ## Enums and match
 
@@ -126,7 +126,7 @@ fn main() -> void {
 // expect: 3 6
 ```
 
-More in [Enums and match](/volt-bootstrap/guide/enums-match/).
+More in [Enums and match](/volt/guide/enums-match/).
 
 ## Errors and optionals
 
@@ -156,7 +156,7 @@ fn main() -> void {
 // expect: no luck: NOT_FOUND
 ```
 
-More in [Errors and optionals](/volt-bootstrap/guide/errors/).
+More in [Errors and optionals](/volt/guide/errors/).
 
 ## Ownership
 
@@ -190,7 +190,7 @@ fn main() -> !void {
 // expect: 7
 ```
 
-More in [Ownership](/volt-bootstrap/guide/ownership/).
+More in [Ownership](/volt/guide/ownership/).
 
 ## Templates and traits
 
@@ -234,7 +234,7 @@ fn main() -> void {
 // expect: cat dog
 ```
 
-More in [Templates](/volt-bootstrap/guide/templates/) and [Traits](/volt-bootstrap/guide/traits/).
+More in [Templates](/volt/guide/templates/) and [Traits](/volt/guide/traits/).
 
 ## Closures, comptime and async
 
@@ -266,8 +266,8 @@ fn main() -> void {
 // expect: 2 27 2
 ```
 
-More in [Closures](/volt-bootstrap/guide/closures/), [Comptime](/volt-bootstrap/guide/comptime/) and
-[Async](/volt-bootstrap/guide/async/).
+More in [Closures](/volt/guide/closures/), [Comptime](/volt/guide/comptime/) and
+[Async](/volt/guide/async/).
 
 ## C, right there
 
@@ -282,4 +282,4 @@ fn main() -> void {
 ```
 
 C++ headers, Rust crates and Zig, Go, Swift, Kotlin, Java, C#, Python, TypeScript and JavaScript
-code import the same way. More in [Interop](/volt-bootstrap/interop/c/).
+code import the same way. More in [Interop](/volt/interop/c/).

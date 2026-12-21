@@ -2,7 +2,7 @@
 
 Volt on machines with no operating system, built with no C compiler and no C library:
 `voltc --target` compiles the program and std through LLVM, adds its own start code, and links
-with `ld.lld`. See the [Bare metal](https://chasesunstrom.github.io/volt-bootstrap/voltc/bare-metal/)
+with `ld.lld`. See the [Bare metal](https://chasesunstrom.github.io/volt/voltc/bare-metal/)
 page for the targets, the board's hooks and the linker script's symbols.
 
 `blinky.volt` is the program: it blinks the board's LED a few times, prints each change, how many

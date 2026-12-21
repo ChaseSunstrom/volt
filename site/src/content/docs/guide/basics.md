@@ -9,7 +9,7 @@ sidebar:
 
 `val` declares a name whose value can't change: it can't be reassigned, and nothing changes it
 through a reference either
-([references to a val](/volt-bootstrap/guide/references/#references-to-a-val)). `var` declares one
+([references to a val](/volt/guide/references/#references-to-a-val)). `var` declares one
 that can. The type comes from the value, or is written after a colon. A `var` declared without a
 value starts at zero.
 
@@ -39,7 +39,7 @@ program when `+`, `-` or `*` overflows the width (`integer overflow`) and a rele
 there, `+%`, `-%` and `*%` always wrap at it, and a cast truncates or extends to it. A narrower one
 widens to a wider one as the standard integers do, and printing, comparing, hashing and `@typeinfo`
 (`@typeinfo(u24).short_name` is `"u24"`) all work. Zig's own `u3` or `u24` comes in as exactly that (see
-[Volt calls Zig](/volt-bootstrap/interop/rust-and-zig/#volt-calls-zig)). Nothing here needs std, and
+[Volt calls Zig](/volt/interop/rust-and-zig/#volt-calls-zig)). Nothing here needs std, and
 each operation costs one extra instruction or two to wrap the value to its width.
 
 ```volt
@@ -73,11 +73,11 @@ of the width's range stops the program at the call (`argument 'x' is out of u24'
 | `T[N]`, `T[]` | an array; `T[]` takes its length from the initializer |
 | `T[..]` | a slice: a view into an array (pointer and length) |
 | `(A, B)` | a tuple |
-| `T?` | an [optional](/volt-bootstrap/guide/errors/#optionals) |
-| `E!T` | an [error union](/volt-bootstrap/guide/errors/) |
-| `T&`, `T*` | a [reference and a pointer](/volt-bootstrap/guide/references/) |
-| `fn(A) -> R` | a [function value](/volt-bootstrap/guide/closures/) |
-| `type` | a type, as a value at [compile time](/volt-bootstrap/guide/comptime/#types-as-values) |
+| `T?` | an [optional](/volt/guide/errors/#optionals) |
+| `E!T` | an [error union](/volt/guide/errors/) |
+| `T&`, `T*` | a [reference and a pointer](/volt/guide/references/) |
+| `fn(A) -> R` | a [function value](/volt/guide/closures/) |
+| `type` | a type, as a value at [compile time](/volt/guide/comptime/#types-as-values) |
 
 `f128` is IEEE binary128. Most CPUs have no instructions for it, so its arithmetic is calls to
 soft-float routines: the C runtime's (libgcc's or compiler-rt's), and where there is none with them
@@ -176,7 +176,7 @@ fn main() -> void {
 The arithmetic, comparison, logical and bitwise operators are C's. What's different:
 
 - Integer overflow **panics** in debug builds and wraps in `--release` builds (dividing by zero
-  panics in debug builds too: see [Safety](/volt-bootstrap/guide/safety/)). `+%`, `-%` and `*%`
+  panics in debug builds too: see [Safety](/volt/guide/safety/)). `+%`, `-%` and `*%`
   always wrap, for hashes and checksums; on two literals they wrap in the type the value gets
   (`val b: u8 = 134 *% 115;` is 50).
 - A shift by at least the type's width (`x >> 64` on a `u64`) panics in debug builds; `--release`
@@ -200,9 +200,9 @@ The arithmetic, comparison, logical and bitwise operators are C's. What's differ
 - `a ?? b` is the value of optional `a`, or `b` when it's null.
 - `==` and `!=` on a struct (or an enum with payloads) call its `eq(other)`: one it attaches, like
   `std::string`'s (`attach operator ==` is another way to write it), or a
-  [derived](/volt-bootstrap/guide/comptime/#derive) one. A type without one can't be compared.
+  [derived](/volt/guide/comptime/#derive) one. A type without one can't be compared.
   Structs and enums get the other operators the same way: see
-  [Operators](/volt-bootstrap/guide/structs/#operators). `eq` takes one side by reference, so both sides can't be temporaries
+  [Operators](/volt/guide/structs/#operators). `eq` takes one side by reference, so both sides can't be temporaries
   (`make() == make()`: store one in a variable first). Arrays, tuples and slices don't take `==`;
   a slice's `eq(&other)` compares it element by element.
 - `a..b` and `a..=b` are ranges (exclusive and inclusive).
@@ -228,7 +228,7 @@ fn main() -> void {
 ## Control flow
 
 `if` and `while` take a `bool` in parentheses (or an optional or a pointer, which they check for
-null and [narrow](/volt-bootstrap/guide/errors/#narrowing)), and their bodies always have braces (an
+null and [narrow](/volt/guide/errors/#narrowing)), and their bodies always have braces (an
 `if` without them is a value, below).
 
 ```volt
@@ -251,13 +251,13 @@ fn main() -> void {
 ```
 
 `if (val v = e)` and `while (val x = e)` bind the value of an optional or an error union when it
-has one; see [Binding in if and while](/volt-bootstrap/guide/errors/#binding-in-if-and-while).
+has one; see [Binding in if and while](/volt/guide/errors/#binding-in-if-and-while).
 
 ### if as a value
 
 Without braces, `if (c) a else b` is an expression: its value is `a` when `c` holds, else `b`. The
 `else` is required, `else if` chains, and the arms are expressions, as a
-[match](/volt-bootstrap/guide/enums-match/#match)'s are; they take their type from where the value goes.
+[match](/volt/guide/enums-match/#match)'s are; they take their type from where the value goes.
 A condition narrows an optional in the arm as it does in a statement `if`, and the binding forms work
 too. An arm can also leave (`else return 0`), or be a block that leaves (`else { ...; return; }`).
 

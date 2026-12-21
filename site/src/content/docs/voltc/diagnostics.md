@@ -38,7 +38,7 @@ struct), and the parser picks up again at the next item, using the indentation t
 run finds every independent error; it shows the first 20 in source order, and the summary line says
 how many there were. `--error-limit N` shows N instead (`0`: all of them). Warnings (using a
 `@deprecated` function, a `var` on a parameter the function never changes, the
-[reference warnings](/volt-bootstrap/guide/safety/#what-the-compiler-warns-about)) print the same
+[reference warnings](/volt/guide/safety/#what-the-compiler-warns-about)) print the same
 way and don't fail the build.
 
 ## Formats
@@ -71,5 +71,5 @@ std::vec<i64>`, only `i32` and `i64` light up, however long the rest of the type
 
 ## In editors
 
-The [language server](/volt-bootstrap/editors/lsp/) reports the same diagnostics as you type, and
+The [language server](/volt/editors/lsp/) reports the same diagnostics as you type, and
 the VS Code extension's `$volt` problem matcher links the human format to the code in build tasks.

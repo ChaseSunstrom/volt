@@ -197,7 +197,7 @@ fn main() -> !void {
 
 `box` is an ordinary std type: `@attributes([@owns("ptr")])` is what makes a struct an owning
 pointer, and a library can make its own. One whose pointer points at a `fn` value (as
-[`std::func`](/volt-bootstrap/guide/closures/#keeping-a-closure)'s does) calls as that `fn` and
+[`std::func`](/volt/guide/closures/#keeping-a-closure)'s does) calls as that `fn` and
 passes where it's wanted, and a closure literal written where it's wanted goes to the
 `fn from_closure(static this: T, c: C) -> T` it attaches, if it has one.
 
@@ -211,7 +211,7 @@ for a successful allocation would make that box read as none.)
 
 Deletes handle memory and anything with a hook. For other cleanup (unlocking, logging, closing a C
 handle) use `defer`, which runs when the scope ends, and `errdefer`, which runs only when it ends by
-returning an error. See [Errors](/volt-bootstrap/guide/errors/#defer-and-errdefer).
+returning an error. See [Errors](/volt/guide/errors/#defer-and-errdefer).
 
 ## Checks
 

@@ -43,7 +43,7 @@ under qemu.
   points the exception vectors (`VBAR_EL1`) at entries that each go to `volt_fault`. On a Cortex-M4,
   `riscv64-none` and `aarch64-none` it turns the FPU on.
 - **std**, in Volt. Printing, `box`, `vec`, `map`, `string` and the other collections, `std::math`
-  (as [`std::math::portable`](/volt-bootstrap/std/math-functions/#in-volt-stdmathportable)), and panics all
+  (as [`std::math::portable`](/volt/std/math-functions/#in-volt-stdmathportable)), and panics all
   work. Memory comes from a heap between two addresses the linker script gives. What
   needs an OS (files, threads, sockets, the clock, the process's arguments) isn't there: calling it
   fails to link, naming the function.
@@ -155,7 +155,7 @@ right after it: `KEEP(*(.vector_table)) KEEP(*(.vector_table.irq))`) and define 
 
 ## Examples
 
-[examples/bare-metal](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/bare-metal)
+[examples/bare-metal](https://github.com/ChaseSunstrom/volt/tree/main/examples/bare-metal)
 has blinky for four boards qemu emulates: its RISC-V `virt` board, its AArch64 `virt` board, the
 LM3S6965 (a Cortex-M3) and the BBC micro:bit (an nRF51822, a Cortex-M0 with 16 KB of RAM), and on
 the two Cortex-M boards an interrupts program that handles PendSV, SVCall, SysTick (through its own `volt_fault`) and a

@@ -89,4 +89,4 @@ names, with structs, `str`, arrays and pointers laid out as Volt lays them out.
   produce the same C and the same LLVM IR as the C-built one.
 - Libraries built by one backend are linked into programs built by the other, in both directions.
 
-See [Internals](/volt-bootstrap/internals/backends/) for how the backends work.
+See [Internals](/volt/internals/backends/) for how the backends work.

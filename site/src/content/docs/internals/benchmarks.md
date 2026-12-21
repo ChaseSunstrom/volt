@@ -83,7 +83,7 @@ three, and every build has to print the same output.
 `BENCH_MAX_RATIO=1.25` fails when a Volt build takes more than 1.25 times as long as C (clang). A
 full run rewrites the table below.
 
-To see where one of them spends its time, run it under [`bolt hot`](/volt-bootstrap/bolt/commands/#finding-the-hot-spots):
+To see where one of them spends its time, run it under [`bolt hot`](/volt/bolt/commands/#finding-the-hot-spots):
 `bolt hot bench/binary_trees/main.volt -- 18`.
 
 ## Results
@@ -162,7 +162,7 @@ Measured 2026-10-09 on:
   backend hands clang C that does what the C program does, and the LLVM backend emits the same IR
   clang would.
 - **Release builds check bounds.** Indexing and slicing stay checked in `--release`, as one
-  compare and a trap instruction ([safety](/volt-bootstrap/guide/safety/#release-builds)). Most
+  compare and a trap instruction ([safety](/volt/guide/safety/#release-builds)). Most
   rows don't notice: the compiler drops a check it can prove, and a loop over `0..xs.len` proves
   its own. The rows that index with values only known at run time pay: `vm_interp` (its stack
   pointer, local slots and program counter) is 1.05x where it was 0.62x unchecked, and `lz77`
@@ -194,7 +194,7 @@ Measured 2026-10-09 on:
   `memset` the C program calls. (Filling with `push` was 14% slower: each push stores the length
   back, and a byte store may alias it, so the loop can't be turned into a memset.)
 - **`binary_trees`: free lists beat `malloc`.** In a `--release` build std's default allocator
-  takes small blocks from per-thread free lists ([allocators](/volt-bootstrap/std/allocators/)), so
+  takes small blocks from per-thread free lists ([allocators](/volt/std/allocators/)), so
   a `box` costs a load and a store, and a `box<node>?` is a pointer, so a node is 16 bytes like
   C's. The C and C++ programs call `malloc` and `new` for every node (before the free lists, Volt
   was 1.14x to 1.18x). A C program with its own pool would match it:

@@ -41,7 +41,7 @@ A few rules keep the LLVM output correct:
 ## The runtime, moving into Volt
 
 Every hosted program is compiled with a small runtime: today the C prelude and runtime in
-`runtime/`. It is moving into Volt one function at a time. On [bare metal](/volt-bootstrap/voltc/bare-metal/)
+`runtime/`. It is moving into Volt one function at a time. On [bare metal](/volt/voltc/bare-metal/)
 (`--target`) there's no C at all already: `std/bare.volt` has the runtime functions the compiler's
 code calls (panics, bounds, printing, the heap) and the ones LLVM calls (`memcpy`, 64-bit division
 on 32-bit cores), and voltc's start code (`voltc/src/target.volt`) replaces C's `crt0`. A function in std marked `@runtime("volt_print_f64")` is std's Volt version of that runtime

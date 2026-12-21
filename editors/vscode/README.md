@@ -1,6 +1,6 @@
 # Volt for Visual Studio Code
 
-Language support for [Volt](https://github.com/ChaseSunstrom/volt-bootstrap):
+Language support for [Volt](https://github.com/ChaseSunstrom/volt):
 
 - **Highlighting** for `.volt` files (the TextMate grammar in `syntaxes/`, which the website uses too),
   refined by the server's **semantic tokens**: types, generic parameters, traits, namespaces,

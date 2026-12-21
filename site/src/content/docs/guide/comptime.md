@@ -257,7 +257,7 @@ after it reads it as a constant, and it can hold what a run-time value can't, su
 `@typeinfo` record. A parameter marked `comptime`, among a function's ordinary ones, takes an
 argument known at compile time (anything else is an error), and each value it's called with gets
 its own copy of the function, as a [constant generic
-parameter](/volt-bootstrap/guide/templates/#constant-parameters) does. A fn's name is one too:
+parameter](/volt/guide/templates/#constant-parameters) does. A fn's name is one too:
 `fn twice(comptime f: fn(i32) -> i32, x: i32)` gets a copy per fn it's called with (`twice(inc, 5)`;
 a fn value held in a variable isn't known at compile time), and a constant generic parameter of a
 fn type takes one the same way: `<F: extern "C" fn(i32) -> i32> fn once(x: i32) -> i32`, called
@@ -304,7 +304,7 @@ and an enum's variants (`name`, `discriminant`, `payload`), empty for other type
 `comptime for`, and its `methods` are the fns attached to the type (any type: `i32`'s too), in the
 order they're declared: each one's `name`, the `trait` it's attached for (`""` when none) and its `params` (their
 names, after `this`). `@field(v, m.name)(args)` calls one ([Code that writes
-code](/volt-bootstrap/guide/metaprogramming/#code-from-the-fns-attached-to-any-type)). `borrows` says
+code](/volt/guide/metaprogramming/#code-from-the-fns-attached-to-any-type)). `borrows` says
 whether a value of it points into something it doesn't own (a reference or slice in it, a closure's
 capture by reference), so it mustn't be kept past what it points at.
 
@@ -440,14 +440,14 @@ A generic trait takes its arguments: `@attaches(T, source<i32>)`.
 or an attach block. Types after the name ask for a method whose first arguments (after `this`) are
 of those types: `@has_method(T, "draw", canvas&)`. With a trait's `@optional` functions, it's how a
 template asks which ones a type wrote (see
-[Traits](/volt-bootstrap/guide/traits/#optional-functions-and-closed-traits)).
+[Traits](/volt/guide/traits/#optional-functions-and-closed-traits)).
 
 ## Derive
 
 `@attributes([@derive(eq, hash, fmt, json)])` on a struct gives it methods written in Volt, in
 `std::derive`: `eq(other)` field by field (and so `==` and `!=`), `hash()` (so it can be a map
 key), `to_string()` (the text `println` prints) and `to_json()` (an object with a member each
-field), which `T::from_json(v)` reads back (see [JSON](/volt-bootstrap/std/json-data/)). Copying needs no derive: `copy x` copies any struct field by field. On an enum, `eq` and
+field), which `T::from_json(v)` reads back (see [JSON](/volt/std/json-data/)). Copying needs no derive: `copy x` copies any struct field by field. On an enum, `eq` and
 `hash` go by the variant and its payload; `to_json` is the variant's name, or for a variant with a
 payload an object with one member, the variant's name: `{"KEY":97}`, a tuple payload as an array
 (`{"CLICK":[10,20]}`). A JSON number is an `f64`, so an integer field past 2^53 loses its low bits
@@ -474,7 +474,7 @@ fn main() -> void {
 
 Over an enum, a derive reads which variant a value holds with `@discriminant(v)`, the number
 `@typeinfo` lists each variant's `discriminant` as, and a variant's payload as a field:
-`@field(v, variant.name)` (see [Payloads](/volt-bootstrap/guide/enums-match/#payloads)). A tuple's
+`@field(v, variant.name)` (see [Payloads](/volt/guide/enums-match/#payloads)). A tuple's
 elements are `@field(t, i)` with `i` a comptime integer.
 
 A derive is a trait with no functions, and methods that are generic over the types attaching it:
@@ -537,9 +537,9 @@ fn main() -> void {
 ```
 
 Comptime code can read it too, and so build types and functions from data: [a struct from a
-schema file](/volt-bootstrap/guide/metaprogramming/#a-struct-from-a-schema-file) does it for this
+schema file](/volt/guide/metaprogramming/#a-struct-from-a-schema-file) does it for this
 file, and `std::html::render(@embed("page.html"), &data, &out)` checks a template against `data`'s
-type while compiling ([HTML templates](/volt-bootstrap/std/json-data/#checked-while-compiling)).
+type while compiling ([HTML templates](/volt/std/json-data/#checked-while-compiling)).
 A package's compile-time code is trusted like its `build.volt`: `@embed` reads any path it's given.
 
 ## What comptime code became: @expand and voltc expand
@@ -675,7 +675,7 @@ Three keys describe the platform being built for. Every package sees them withou
 
 | Key | Values |
 | --- | --- |
-| `os` | `linux`, `macos`, `windows`, `freebsd`, or `none` on [bare metal](/volt-bootstrap/voltc/bare-metal/) |
+| `os` | `linux`, `macos`, `windows`, `freebsd`, or `none` on [bare metal](/volt/voltc/bare-metal/) |
 | `arch` | `x86_64`, `aarch64`, `riscv64`, `riscv32`, `x86`, `arm` |
 | `pointer_bits` | `64` or `32` |
 
@@ -741,22 +741,22 @@ fn main() -> void {
 
 `@attributes([...])` before a declaration (before or after its `<...>` generic parameters)
 attaches compile-time attributes: the builtins below (only known ones are accepted, so a typo is
-an error; [Builtins](/volt-bootstrap/guide/builtins/#attributes) lists every one), and a library's
+an error; [Builtins](/volt/guide/builtins/#attributes) lists every one), and a library's
 own (see [Your own attributes](#your-own-attributes)).
 
 | Attribute | Meaning |
 | --- | --- |
 | `@inline`, `@noinline` | inlining hints |
 | `@unchecked` | no bounds checks in this function's body (closures in it keep theirs): for a hot loop whose indexes are known to be in range |
-| `@invalidates` | a method that may move or free its receiver's storage (`push`, `clear`...): a view into the receiver used after it warns ([safety](/volt-bootstrap/guide/safety/#what-the-compiler-warns-about)) |
+| `@invalidates` | a method that may move or free its receiver's storage (`push`, `clear`...): a view into the receiver used after it warns ([safety](/volt/guide/safety/#what-the-compiler-warns-about)) |
 | `@opt(n)` | optimization level for this function (0 to 3) |
 | `@section(".name")` | put the function or global in a section (a global's initializer must then be constant) |
-| `@align(n)` | the function's alignment, or a struct's (see [Layout](/volt-bootstrap/guide/structs/#layout)), in bytes |
+| `@align(n)` | the function's alignment, or a struct's (see [Layout](/volt/guide/structs/#layout)), in bytes |
 | `@deprecated("use x")` | warn where it's used |
 | `@intrinsic("name")` | a compiler builtin or runtime function (for std-like libraries) |
 | `@owns("field")` | this struct owns what the field points at, like `box` |
 | `@export_text("method")` | an export fn returning this struct hands other languages its text, as `method()` gives it (std's `string` has it) |
-| `@instance(T, ...)` | on a generic export fn: export this instance, a type per generic parameter (`sum_i32` for `sum<i32>`; [bindings](/volt-bootstrap/interop/other-languages/#they-call-volt)) |
+| `@instance(T, ...)` | on a generic export fn: export this instance, a type per generic parameter (`sum_i32` for `sum<i32>`; [bindings](/volt/interop/other-languages/#they-call-volt)) |
 | `@thread_local` | a global `var` each thread has its own copy of, starting from its initial value |
 | `@cfg("key")`, `@cfg("key", "value")` | the declaration is only in builds where this `@cfg` holds; on a namespace, everything in it |
 | `@optional` | on a trait fn: attach blocks may leave it out (`@has_method` says which did) |

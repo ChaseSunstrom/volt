@@ -36,11 +36,11 @@ argument supports: `max` works for every type with `>`. Using it with a type tha
 `>` reports the error at that use, and names each template instance on the way to it, back to
 the call in code that isn't a template: sorting a struct with no `cmp` points into std, and at
 your `sort` call. To state the requirements up front, bound the parameter with a
-[trait](/volt-bootstrap/guide/traits/).
+[trait](/volt/guide/traits/).
 
 ## Generic types
 
-Structs, enums, error sets and [type aliases](/volt-bootstrap/guide/basics/#type-aliases) take
+Structs, enums, error sets and [type aliases](/volt/guide/basics/#type-aliases) take
 generic parameters the same way, with defaults.
 
 ```volt
@@ -79,7 +79,7 @@ A generic parameter can be a value known at compile time instead of a type: `N: 
 is one of its declared type: with `<N: usize>`, `val x = N;` is a `usize`, and with `<B: bool>`,
 `if (B)` tests a `bool`. A parameter marked `comptime` among a
 function's ordinary ones, `fn repeat(comptime n: i32, c: str)`, works the same way (see
-[Comptime](/volt-bootstrap/guide/comptime/#compile-time-values-and-parameters)).
+[Comptime](/volt/guide/comptime/#compile-time-values-and-parameters)).
 
 ```volt
 use std::io;
@@ -127,7 +127,7 @@ fn main() -> void {
 // expect: a value a bool true
 ```
 
-Overloaded templates are picked as [functions](/volt-bootstrap/guide/functions/#overloading) are:
+Overloaded templates are picked as [functions](/volt/guide/functions/#overloading) are:
 between versions that fit equally well, the more specific one wins (one for `boxed<T>` over one for
 any `T`, one whose parameter has a trait bound over one without), and two just as specific are an
 ambiguous call.
@@ -179,6 +179,6 @@ fn main() -> void {
 
 ## Return-type overloads
 
-Overloads that differ only in the return type (see [Functions](/volt-bootstrap/guide/functions/))
+Overloads that differ only in the return type (see [Functions](/volt/guide/functions/))
 work for templates too: `<T: type> attach fn make(static this: T) -> T` and a `make` returning
 `T?` can both exist, and the context picks.

@@ -1,7 +1,7 @@
 // The site's search, in place of Pagefind: site/gen writes search.json (each page's sections: URL,
 // title and text), read on first use. The dialog behaves as Starlight's (the button, Ctrl/Cmd+K,
 // Escape, a click outside), and results use Pagefind's markup, so the theme's styles for it apply.
-const base = "/volt-bootstrap/";
+const base = "/volt/";
 let index = null;
 
 function load() {

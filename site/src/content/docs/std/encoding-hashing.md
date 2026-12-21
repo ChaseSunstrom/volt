@@ -37,7 +37,7 @@ fn main() -> !void {
 ```
 
 Like other std functions that make something, each takes an optional allocator as its last
-argument, and the result uses it (see [Allocators](/volt-bootstrap/std/allocators/)).
+argument, and the result uses it (see [Allocators](/volt/std/allocators/)).
 
 ## Checksums and hashes
 

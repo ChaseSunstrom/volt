@@ -7,8 +7,8 @@ sidebar:
 
 ## Volt calls Swift
 
-Runnable example: [Volt calls Swift](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/swift).
-The other way, Swift calling a Volt library, is in [Other languages](/volt-bootstrap/interop/other-languages/#swift)
+Runnable example: [Volt calls Swift](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/swift).
+The other way, Swift calling a Volt library, is in [Other languages](/volt/interop/other-languages/#swift)
 and [below](#swift-calls-volt).
 
 One line imports Swift files, as one imports a C header:
@@ -72,11 +72,11 @@ library from bolt's cache, and the Swift runtime from the toolchain.
 ## Swift calls Volt
 
 `voltc bindings --lang swift` writes Swift over a Volt library's C header; how to build with it is
-under [Other languages](/volt-bootstrap/interop/other-languages/#swift).
+under [Other languages](/volt/interop/other-languages/#swift).
 
 ### Every shape
 
-Swift takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape):
+Swift takes [every shape](/volt/interop/other-languages/#every-shape):
 
 - **Owned values as parameters.** A `std::string` parameter takes a `String` (Volt copies it); an
   export struct by value takes its class, which gives its handle up. A call can't give one object

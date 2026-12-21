@@ -59,14 +59,14 @@ bolt runs `$VOLTC` when set, otherwise a `voltc` next to itself or on `PATH`, th
 Both directions are a line in `bolt.toml`. `[lib] bindings = ["python", "node", ...]` writes the
 library's bindings for those languages, and builds the ones that need compiling (a Node addon, Lua
 and Ruby modules). `[foreign]` names a Rust crate, a Zig file or a Go module the package uses: bolt builds it,
-writes its C header and links it in. See the [bolt.toml reference](/volt-bootstrap/bolt/manifest/)
-and [Rust, Zig and Go](/volt-bootstrap/interop/rust-and-zig/).
+writes its C header and links it in. See the [bolt.toml reference](/volt/bolt/manifest/)
+and [Rust, Zig and Go](/volt/interop/rust-and-zig/).
 
 ## Next
 
-- [bolt.toml reference](/volt-bootstrap/bolt/manifest/)
-- [Commands](/volt-bootstrap/bolt/commands/)
-- [Dependencies and features](/volt-bootstrap/bolt/dependencies/)
-- [Workspaces and profiles](/volt-bootstrap/bolt/workspaces/)
-- [Build files](/volt-bootstrap/bolt/build-files/)
-- [Tests, examples and benchmarks](/volt-bootstrap/bolt/testing/)
+- [bolt.toml reference](/volt/bolt/manifest/)
+- [Commands](/volt/bolt/commands/)
+- [Dependencies and features](/volt/bolt/dependencies/)
+- [Workspaces and profiles](/volt/bolt/workspaces/)
+- [Build files](/volt/bolt/build-files/)
+- [Tests, examples and benchmarks](/volt/bolt/testing/)

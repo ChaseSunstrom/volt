@@ -80,10 +80,10 @@ A Volt library that lists `node` among its bindings gets the C source of a Node-
 adds its loader (`NAME.js`) and `ts` its TypeScript types (`NAME.d.ts`).
 
 The examples here use `greet`, the library every client in
-[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt)
+[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt)
 calls: `export fn add(a: i64, b: i64) -> i64`, `export fn hello(name: str) -> std::string`, and an
 `export struct tally` with `tally_new`, `tally_add` and `tally_name`. What `export` means, and what
-crosses as what, is in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+crosses as what, is in [They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ```toml
 # bolt.toml of the Volt library
@@ -116,7 +116,7 @@ const c: Greet.tally = new greet.tally("clicks");
 ```
 
 A Node project can also install a Volt library with `npm install`, which runs bolt: see
-[pip install and npm install](/volt-bootstrap/interop/other-languages/#pip-install-and-npm-install).
+[pip install and npm install](/volt/interop/other-languages/#pip-install-and-npm-install).
 
 Here is how values convert:
 - Numbers and `bool` convert directly. A number that doesn't fit the parameter's type throws a
@@ -143,7 +143,7 @@ Here is how values convert:
 
 ### Every shape
 
-JavaScript takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape):
+JavaScript takes [every shape](/volt/interop/other-languages/#every-shape):
 - **Numbers by reference.** A `n: i32*` or `x: f64&` parameter takes an array of one, `[7]`, and
   what Volt writes comes back into it (`null` is a null `i32*`); TypeScript has it as `[number]`
   (`[number] | null | undefined` for a `T*`).

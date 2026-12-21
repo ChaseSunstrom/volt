@@ -22,7 +22,7 @@ sidebar:
 | `tests/site.rs` | the site's generator (`site/gen`, in Volt) builds every page with the theme's structure, and a link that goes nowhere fails the build |
 | `tests/headers.rs` | every source file opens with a comment saying what it is |
 | `tests/cc_env.rs` | `$CC` with a wrapper command or flags |
-| `tests/bench.rs` | ignored by default: Volt against C, C++, Rust and Zig on the programs in `bench/` (see [Benchmarks](/volt-bootstrap/internals/benchmarks/)) |
+| `tests/bench.rs` | ignored by default: Volt against C, C++, Rust and Zig on the programs in `bench/` (see [Benchmarks](/volt/internals/benchmarks/)) |
 
 Golden files take directives in comments:
 
