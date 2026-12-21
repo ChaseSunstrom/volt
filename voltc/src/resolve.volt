@@ -187,6 +187,9 @@ attach fn resolve_type_path(this: checker&, p: path&, e: u32) -> compile_error!u
     } else {
         f = this.lookup_path_ns(ns, p);
     }
+    if (f == null && this.env_at(e).probe) {
+        return fails(p.span, "unknown type"); // (no did-you-mean: matching a call's candidates asks this often)
+    }
     val last = p.last();
     match (f ?? return this.unknown(p.span, "type", ns, p, false)) {
         .DECLS(l) => {

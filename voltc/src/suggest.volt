@@ -60,6 +60,12 @@ fn closest(name: str, cands: std::vec<str>&) -> str? {
     var best_d: usize = 0;
     for (cp&) in cands.items() {
         val c = *cp;
+        // (a name longer or shorter by more than the limit is further away than it: checked first, as
+        // the checker also asks what a name is by failing to find it as something else, thousands of
+        // times in a large program)
+        if (c.len > name.len + limit || name.len > c.len + limit) {
+            continue;
+        }
         if (c == name || (c.len > 0 && c[0] == '@')) {
             continue;
         }

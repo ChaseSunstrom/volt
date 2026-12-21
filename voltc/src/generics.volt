@@ -382,6 +382,7 @@ attach fn partial_env(this: checker&, ns: u32, gps: std::vec<gparam>&, binds: st
 // the type pat denotes with these bindings, or null if it names an unbound param or doesn't resolve
 attach fn resolve_partial(this: checker&, pat: ty&, gps: std::vec<gparam>&, binds: std::vec<gval?>&, ns: u32) -> u32? {
     val e = this.partial_env(ns, gps, binds);
+    this.env_at(e).probe = true;
     val t = this.resolve_type(pat, e) catch |x| { return null; };
     return t;
 }
