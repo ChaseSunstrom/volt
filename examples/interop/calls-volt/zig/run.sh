@@ -11,4 +11,5 @@ cp "$GREET/bindings/greet.zig" .
 # on Linux, Zig's own glibc start files (newer system ones can have sections its linker skips)
 TARGET=""
 [ "$(uname)" = Linux ] && TARGET="-target $(uname -m)-linux-gnu"
-LD_LIBRARY_PATH="$GREET" DYLD_LIBRARY_PATH="$GREET" "$ZIG" run main.zig $TARGET -lc -L "$GREET" -lgreet 2>&1
+# (Windows finds greet.dll on PATH)
+LD_LIBRARY_PATH="$GREET" DYLD_LIBRARY_PATH="$GREET" PATH="$PWD/$GREET:$PATH" "$ZIG" run main.zig $TARGET -lc -L "$GREET" -lgreet 2>&1

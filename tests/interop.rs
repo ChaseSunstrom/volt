@@ -292,7 +292,7 @@ fn bindings_round_trip() {
                 std::fs::copy(e.dir.join("mathlib.java"), jdir.join("mathlib.java")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/Client.java"), jdir.join("Client.java")).unwrap();
                 ok(Command::new(bin.join("javac")).args(["-Xlint:all", "-Werror", "-d", "classes", "mathlib.java", "Client.java"]).current_dir(&jdir).output().unwrap(), "javac");
-                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "Client"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).output().unwrap();
+                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "Client"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).env("PATH", common::path_with(&lib_dir)).output().unwrap();
                 assert_eq!(ok(o, "java Client"), MATHLIB_OUT, "Java ({backend})");
             }
             None => eprintln!("no JDK 22 or later (javac): skipping the Java client"),
@@ -407,8 +407,7 @@ fn bindings_round_trip() {
     std::fs::write(pkg_dir.join("bolt.toml"), "[package]\nname = \"twice\"\nversion = \"0.1.0\"\n\n[lib]\nkind = [\"volt\", \"shared\", \"static\"]\nbindings = [\"c\", \"python\", \"node\", \"js\", \"ts\", \"lua\", \"ruby\", \"swift\", \"kotlin\"]\n\n[std]\npath = \"STD\"\n".replace("STD", &Path::new(ROOT).join("std").display().to_string().replace('\\', "/"))).unwrap();
     std::fs::write(pkg_dir.join("lib/twice.volt"), "export fn twice(x: i32) -> i32 { return x * 2; }\n").unwrap();
     // ~/.local/bin on the PATH, where a downloaded ruby goes
-    let path = std::env::var("PATH").unwrap_or_default();
-    let path = std::env::var("HOME").map(|h| format!("{h}/.local/bin:{path}")).unwrap_or(path);
+    let path = std::env::var_os("HOME").map_or_else(|| std::env::var_os("PATH").unwrap_or_default(), |h| common::path_with(Path::new(&h).join(".local/bin")));
     let b = Command::new(env!("CARGO_BIN_EXE_bolt")).arg("build").current_dir(&pkg_dir).env("VOLTC", &e.voltc).env("BOLT_HOME", e.dir.join("cache")).env("PATH", &path).output().unwrap();
     assert!(b.status.success(), "bolt build: {}", String::from_utf8_lossy(&b.stderr));
     for f in [dylib("twice").as_str(), "libtwice.a", "deps/libtwice.a", "bindings/twice.h", "bindings/twice.py", "bindings/twice_node.c", "bindings/twice.js", "bindings/twice.d.ts", "bindings/twice_lua.c", "bindings/twice_ruby.c", "bindings/twice.swift", "bindings/Ctwice/module.modulemap", "bindings/twice.kt", "bindings/twice.def"] {
@@ -516,7 +515,8 @@ fn bindings_names() {
     let dir = e.path("");
     let at = |sub: &str, program: &Path, args: &[&str]| {
         let mut c = dotnet_cmd(program);
-        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
+        // (Python prints é in the console's code page on Windows unless told not to)
+        c.args(args).current_dir(e.dir.join(sub)).env("PYTHONUTF8", "1").env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
         ok(c.output().unwrap(), &format!("{} {}", program.display(), args.join(" ")))
     };
     let tool = |name: &str, arg: &str| {
@@ -526,12 +526,14 @@ fn bindings_names() {
         }
         found
     };
+    // (C and C++ after the standard headers, and what macOS's define besides: names of theirs are macros)
+    let macros = "#include <assert.h>\n#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <signal.h>\n#include <stdio.h>\n#ifndef HUGE\n#define HUGE 1e500\n#endif\n#ifndef OVERFLOW\n#define OVERFLOW 3\n#endif\n#ifndef DOMAIN\n#define DOMAIN 1\n#endif\n#ifndef major\n#define major(x) ((int)((x) >> 24))\n#define minor(x) ((int)((x) & 0xffffff))\n#endif\n";
     bindings("c", "names.h");
-    write("c.c", "#include \"names.h\"\n");
+    write("c.c", &format!("{macros}#include \"names.h\"\n"));
     at("", Path::new("cc"), &["-Wall", "-Wextra", "-Werror", "-c", "c.c", "-o", "c.o"]);
     // (C++20 too, where clang wants a vector's element whole at its first use)
     bindings("cpp", "names.hpp");
-    write("cpp.cpp", "#include \"names.hpp\"\n");
+    write("cpp.cpp", &format!("{macros}#include \"names.hpp\"\n\nint use(names::session &s) {{\n    return names::minor_(1) + s.major_() + (int)names::constant::HUGE_ + (int)names::Domain::HUGE_;\n}}\n"));
     for (cxx, std) in [("c++", "-std=c++17"), ("c++", "-std=c++20"), ("clang++", "-std=c++20")] {
         if let Some(cxx) = tool(cxx, "--version") {
             at("", &cxx, &[std, "-Wall", "-Werror", "-c", "cpp.cpp", "-o", "cpp.o"]);
@@ -749,7 +751,7 @@ fn bindings_shapes() {
                 std::fs::copy(e.dir.join("shapelib.java"), jdir.join("shapelib.java")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/ClientShapes.java"), jdir.join("ClientShapes.java")).unwrap();
                 ok(Command::new(bin.join("javac")).args(["-Xlint:all", "-Werror", "-d", "classes", "shapelib.java", "ClientShapes.java"]).current_dir(&jdir).output().unwrap(), "javac ClientShapes.java");
-                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "ClientShapes"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).output().unwrap();
+                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "ClientShapes"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).env("PATH", common::path_with(&lib)).output().unwrap();
                 assert_eq!(String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"), "volt live: 0\n", "ClientShapes.java ({backend}): the library's allocations at exit");
                 assert_eq!(ok(o, "java ClientShapes"), format!("checked true OVERDRAWN\nlimit true OVERDRAWN\nsign positive not positive\n{SHAPES_OUT}"), "ClientShapes.java ({backend})");
             }
@@ -1148,8 +1150,13 @@ fn java_package() {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
         c.args(["run", "-q", "--backend", backend]).current_dir(&app).env("VOLTC", &e.voltc).env("BOLT_HOME", e.dir.join("cache")).env("JAVA_APP_CLASSES", &classes);
         // a JDK found through ~/.local: the build file finds it through $JAVA_HOME
-        if let Some(home) = bin.parent().filter(|h| !h.as_os_str().is_empty()) {
+        let home = bin.parent().filter(|h| !h.as_os_str().is_empty()).map(Path::to_path_buf);
+        if let Some(home) = &home {
             c.env("JAVA_HOME", home);
+        }
+        // (a Windows program finds the JDK's jvm.dll on PATH: it has no rpath to it)
+        if let Some(home) = home.or_else(|| std::env::var_os("JAVA_HOME").map(PathBuf::from)).filter(|_| cfg!(windows)) {
+            c.env("PATH", common::path_with(home.join("bin").join("server")));
         }
         let o = c.output().unwrap();
         assert!(o.status.success(), "bolt run ({backend}): {}", String::from_utf8_lossy(&o.stderr));
@@ -3302,8 +3309,7 @@ fn interop_examples() {
     let dir = e.dir.join("interop");
     copy_dir(&Path::new(ROOT).join("examples/interop"), &dir);
     let _ = std::fs::remove_dir_all(dir.join("calls-volt/greet/target"));
-    let path = std::env::var("PATH").unwrap_or_default();
-    let path = std::env::var("HOME").map(|h| format!("{h}/.local/bin:{path}")).unwrap_or(path);
+    let path = std::env::var_os("HOME").map_or_else(|| std::env::var_os("PATH").unwrap_or_default(), |h| common::path_with(Path::new(&h).join(".local/bin")));
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for side in ["calls-volt", "volt-calls"] {
         let mut examples: Vec<PathBuf> = std::fs::read_dir(dir.join(side)).unwrap().flatten().map(|d| d.path()).filter(|p| p.join("run.sh").is_file()).collect();
@@ -3424,13 +3430,26 @@ fn c_header_mistake() {
     }
 }
 
+/// clang++ with libc++ as a $CXX, when its headers are installed
+fn clang_libcxx() -> Option<String> {
+    let clang = common::llvm_tool("clang++");
+    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
+    probe.is_ok_and(|o| o.status.success()).then(|| format!("{clang} -stdlib=libc++"))
+}
+
 #[test]
 fn cpp_std_alone() {
-    // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
-    // to_chars writes into a char array a cstr would hide the constness of
+    // C++ headers, each imported by itself: every generated wrapper compiles, and to_chars writes into
+    // a char array a cstr would hide the constness of. Under libc++ too, which declares most of a
+    // header's names in files of a directory (__charconv/to_chars_integral.h)
     let e = Env::new("cpp-std-alone");
+    let want = "4 1234\nC\ntrue\nfalse true\n";
     for backend in ["c", "llvm"] {
-        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), "4 1234\nC\ntrue\n", "C++ headers alone ({backend})");
+        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), want, "C++ headers alone ({backend})");
+    }
+    match clang_libcxx() {
+        Some(cxx) => assert_eq!(ok(e.voltc_cxx(&["run", "cpp_std_alone.volt"], Some(&cxx)), "with libc++"), want, "C++ headers alone (libc++)"),
+        None => eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers"),
     }
 }
 
@@ -3443,14 +3462,14 @@ fn cpp_cxx_flags() {
     if !cfg!(any(target_os = "macos", windows)) {
         assert_eq!(ok(run(None), "voltc run cpp_cxx_flags.volt"), "libstdc++ 1\n123\n");
     }
-    assert!(ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2").ends_with("+ 2\n123\n"));
-    let clang = common::llvm_tool("clang++");
-    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
-    if !probe.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped libc++: {clang} -stdlib=libc++ has no headers");
+    let defined = ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2");
+    assert!(defined.ends_with("+ 2\n123\n"), "with CXX=c++ -DFROM_CXX=2: {defined}");
+    let Some(cxx) = clang_libcxx() else {
+        eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers");
         return;
-    }
-    assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    };
+    assert_eq!(ok(run(Some(&format!("{cxx} -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    let clang = common::llvm_tool("clang++");
     // a C++ library named in place of the compiler's own is the only one read, not one of two
     if cfg!(target_os = "linux") {
         let said = Command::new(&clang).args(["-stdlib=libc++", "-E", "-v", "-x", "c++", "/dev/null"]).output().unwrap();
@@ -3734,16 +3753,30 @@ fn cpp_cache_emptied() {
     let start = std::time::Instant::now();
     ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
     let whole = start.elapsed();
-    for part in [3, 5, 7] {
+    // (and, the last time, a file in its place clang can't read: the headers themselves are read)
+    for (part, unreadable) in [(3, false), (5, false), (7, false), (5, true)] {
         let run = check().spawn().unwrap();
         std::thread::sleep(whole * part / 10);
         for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
             let f = f.unwrap().path();
             if f.extension().is_some_and(|x| x == "pch") {
-                let _ = std::fs::remove_file(f); // (Windows keeps one that's open)
+                let _ = std::fs::remove_file(&f); // (Windows keeps one that's open)
+                if unreadable {
+                    let _ = std::fs::write(&f, "");
+                }
             }
         }
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
+    }
+}
+
+#[test]
+fn cpp_twice() {
+    // a class's swap beside a free one, two classes' statics of one name, and an overload worked out
+    // per use beside a declared one aren't a fn written twice ("already here with the same parameters")
+    let e = Env::new("cpp-twice");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_twice.volt", "--backend", backend]), "voltc run cpp_twice.volt"), "2 1\n1 2\n1 2 true false\n101\n", "{backend}");
     }
 }
 

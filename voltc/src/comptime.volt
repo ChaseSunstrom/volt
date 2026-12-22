@@ -1900,6 +1900,69 @@ attach fn ct_convert(this: checker&, v: cval, to: u32, unchecked: bool, span: sp
     return this.ct_coerce(move v, to, span);
 }
 
+// @bitcast of a number: its bits, read as the number type to of the same size
+attach fn ct_bitcast(this: checker&, v: cval&, to: u32, span: span) -> compile_error!cval {
+    val from = this.ct_type_of(v);
+    val n = this.num_bits(from);
+    if (n == 0 || this.num_bits(to) == 0) {
+        return fail(span, fmt2("@bitcast from {} to {} doesn't run at compile time, only between numbers", this.ty_name(from), this.ty_name(to)));
+    }
+    if (n != this.num_bits(to)) {
+        return fail(span, fmt2("@bitcast needs types of one size, not {} and {}", this.ty_name(from), this.ty_name(to)));
+    }
+    var bits: u128 = 0;
+    match (*v) {
+        .INT(x, t) => { bits = @cast<u128>(wrap_bits(x, n, false)); },
+        .FLOAT(x, t, q) => {
+            if (n == 16) {
+                bits = std::softfloat::f128_to_f16(std::softfloat::f64_to_f128(@bitcast<u64>(x)));
+            } else if (n == 32) {
+                bits = @bitcast<u32>(@cast<f32>(x));
+            } else if (n == 64) {
+                bits = @bitcast<u64>(x);
+            } else {
+                bits = q;
+            }
+        },
+        default => {},
+    }
+    val k = this.t.int_of(to);
+    if (k) {
+        return cval::INT(wrap_bits(@cast<i128>(bits), n, k.signed()), to);
+    }
+    var wide = bits; // as an f128
+    var mant: u32 = 112; // its type's fraction bits
+    if (n == 16) {
+        wide = std::softfloat::f16_to_f128(@cast<u16>(bits));
+        mant = 10;
+    } else if (n == 32) {
+        val x: f64 = @bitcast<f32>(@cast<u32>(bits));
+        wide = std::softfloat::f64_to_f128(@bitcast<u64>(x));
+        mant = 23;
+    } else if (n == 64) {
+        wide = std::softfloat::f64_to_f128(@cast<u64>(bits));
+        mant = 52;
+    }
+    val f = @bitcast<f64>(std::softfloat::f128_to_f64(wide));
+    // a constant is a number, not its bits: of the NaNs it can be, only the plain one
+    val plain = ((@cast<u128>(1) << (n - mant)) - 1) << (mant - 1);
+    if (f != f && bits != plain) {
+        return fails(span, NAN_BITS);
+    }
+    return ct_float(f, to, wide);
+}
+
+val NAN_BITS: str = "a NaN with a sign or payload can't be a compile-time constant: @bitcast it when the program runs";
+
+// how many bits a number type has (0: any other type)
+attach fn num_bits(this: checker&, t: u32) -> u32 {
+    match (*this.t.get(t)) {
+        .INT(k) => { return k.bits(); },
+        .FLOAT(b) => { return b; },
+        default => { return 0; },
+    }
+}
+
 // the variable an assignment place is rooted at
 fn ct_root(e: expr&) -> str? {
     match (e.kind) {
@@ -2578,6 +2641,24 @@ attach fn ct_for_body(this: checker&, f: for_loop&, item: cval, i: usize) -> com
 
 // whether v matches p, binding names into the current scope
 attach fn ct_pat(this: checker&, p: pat&, v: cval&) -> compile_error!bool {
+    match (*v) {
+        .OPT(t, x) => {
+            // (as pat_code: a pattern for the value in it)
+            if (this.in_value(p, this.t.opt_inner(t) ?? VOID)) {
+                if (x == null) {
+                    return false;
+                }
+                val pv: cval& = x.value;
+                return this.ct_pat(p, pv);
+            }
+        },
+        .NULL => {
+            if (this.in_value(p, VOID)) {
+                return false;
+            }
+        },
+        default => {},
+    }
     match (p.kind) {
         .WILD => { return true; },
         .BIND_REF(n) => {
@@ -3507,6 +3588,8 @@ attach fn ct_members(this: checker&, ms: std::vec<body_member>&, fields: std::ve
                     val lit = this.ct_lit(&f.fallback, t);
                     if (lit) {
                         f.fallback = copy lit;
+                    } else {
+                        f.fallback = this.ct_named_default(&f.fallback) ?? copy f.fallback;
                     }
                 }
                 put(fields, move f);
@@ -3564,6 +3647,31 @@ attach fn ct_members(this: checker&, ms: std::vec<body_member>&, fields: std::ve
                 }
             },
         }
+    }
+}
+
+// a default @field_default(T, f.name) that isn't a number, bool or str: with the type and name it has
+// now, which the literals that take the default can't see (none for any other default)
+attach fn ct_named_default(this: checker&, e: expr&) -> expr? {
+    match (e.kind) {
+        .BUILTIN(n, g, a) => {
+            if (n != "field_default" || a == null || a.value.len != 2) {
+                return null;
+            }
+            val args = &a.value;
+            val t = this.ct_ty_arg(args.at(0), this.ct_top().env) catch return null;
+            val x = this.garg_value(args.at(1)) catch return null;
+            match (this.ct_expr(x, STR) catch return null) {
+                .STR(s) => {
+                    var given: std::vec<garg> = {};
+                    put(&given, garg::TYPE({ kind: type_kind::RESOLVED(t), span: e.span }));
+                    put(&given, garg::EXPR({ kind: expr_kind::STR(copy s), span: x.span }));
+                    return { kind: expr_kind::BUILTIN(n, {}, move given), span: e.span };
+                },
+                default => { return null; },
+            }
+        },
+        default => { return null; },
     }
 }
 
@@ -3760,6 +3868,65 @@ fn cfg_matches(set: str, want: str, key_only: bool) -> bool {
     return set == want || (key_only && set.len > want.len && set[0..want.len] == want && set[want.len] == '=');
 }
 
+// the type of an expression with no value at compile time (over a global var, say), checked for it
+// alone in env, where the running compile-time code's names are constants
+attach fn runtime_type(this: checker&, x: expr&, env: u32) -> compile_error!u32 {
+    var cx = new_cx(VOID, env, 0);
+    for (s&) in this.ct_top().scopes.items() {
+        put(&cx.scopes, { consts: copy *s });
+    }
+    var frames: std::vec<ct_frame> = {};
+    swap(&this.cx, &cx);
+    swap(&this.ct, &frames);
+    val r = this.expr(x, null);
+    swap(&this.ct, &frames);
+    swap(&this.cx, &cx);
+    return (try r).ty;
+}
+
+// @typeof(x): compile-time values have types; runtime expressions are type checked (not run)
+attach fn ct_typeof(this: checker&, x: expr&, env: u32) -> compile_error!u32 {
+    if (this.ct.len == 1 && !this.is_ct_expr(x)) {
+        match (x.kind) {
+            .PATH(p) => {
+                if (p.is_single() && this.ct_lookup(p.segs.at(0).name) == null) {
+                    val l = this.lookup_local(p.segs.at(0).name);
+                    if (l) {
+                        return l.ty;
+                    }
+                }
+            },
+            default => {},
+        }
+        // a runtime expression is checked for its type only, as the running fn's code: nothing
+        // runs, and what it would move isn't moved
+        if (env == this.cx.env) {
+            val before = copy this.cx.moved;
+            var frames: std::vec<ct_frame> = {};
+            swap(&this.ct, &frames);
+            val r = this.expr(x, null);
+            swap(&this.ct, &frames);
+            this.cx.moved = copy before;
+            val rt = r catch |e| {
+                if (this.typeof_stuck) {
+                    return copy e;
+                }
+                // (or one of compile-time values only)
+                val c = this.ct_expr(x, null) catch return copy e;
+                return this.ct_type_of(&c);
+            };
+            return rt.ty;
+        }
+    }
+    val v = this.ct_expr(x, null) catch |e| {
+        if (this.typeof_stuck) {
+            return copy e;
+        }
+        return this.runtime_type(x, env);
+    };
+    return this.ct_type_of(&v);
+}
+
 // @embed, @typeinfo, @typeid, @typeof, @compile_error, @cfg, @attaches, @sizeof, @alignof, @cast and @panic at
 // compile time
 attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: std::vec<garg>&, want: u32?, span: span) -> compile_error!cval {
@@ -3818,38 +3985,17 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
             return fails(span, "@typeof(x) takes one value");
         }
         val x = try this.garg_value(args.at(0));
-        // compile-time values have types; runtime expressions are type checked (not run)
-        if (this.ct.len == 1 && !this.is_ct_expr(x)) {
-            match (x.kind) {
-                .PATH(p) => {
-                    if (p.is_single() && this.ct_lookup(p.segs.at(0).name) == null) {
-                        val l = this.lookup_local(p.segs.at(0).name);
-                        if (l) {
-                            return cval::TYPE(l.ty);
-                        }
-                    }
-                },
-                default => {},
-            }
-            // a runtime expression is checked for its type only, as the running fn's code: nothing
-            // runs, and what it would move isn't moved
-            if (env == this.cx.env) {
-                val before = copy this.cx.moved;
-                var frames: std::vec<ct_frame> = {};
-                swap(&this.ct, &frames);
-                val r = this.expr(x, null);
-                swap(&this.ct, &frames);
-                this.cx.moved = copy before;
-                val rt = r catch |e| {
-                    // (or one of compile-time values only)
-                    val c = this.ct_expr(x, null) catch return copy e;
-                    return cval::TYPE(this.ct_type_of(&c));
-                };
-                return cval::TYPE(rt.ty);
-            }
+        if (this.typeof_stuck || this.typeofs >= 100) {
+            this.typeof_stuck = true;
+            return fails(span, "this type is worked out from itself (@typeof nests over 100 deep)");
         }
-        val v = try this.ct_expr(x, null);
-        return cval::TYPE(this.ct_type_of(&v));
+        this.typeofs += 1;
+        val t = this.ct_typeof(x, env);
+        this.typeofs -= 1;
+        if (this.typeofs == 0) {
+            this.typeof_stuck = false;
+        }
+        return cval::TYPE(try t);
     }
     if (name == "cfg") {
         // @cfg(KEY) / @cfg(KEY, VALUE): was --cfg KEY[=VALUE] given for the package this is written in,
@@ -4002,6 +4148,26 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
             },
         }
         return this.ct_convert(move v, to, true, span);
+    }
+    if (name == "bitcast") {
+        if (gargs.len != 1 || args.len != 1) {
+            return fails(span, "@bitcast<T>(x)");
+        }
+        val to = try this.garg_type_env(gargs.at(0), env);
+        val v = try this.ct_expr(try this.garg_value(args.at(0)), null);
+        return this.ct_bitcast(&v, to, span);
+    }
+    if (name == "field_default") {
+        if (args.len != 2) {
+            return fails(span, FIELD_DEFAULT_ARGS);
+        }
+        val t = try this.ct_ty_arg(args.at(0), env);
+        val n = try this.garg_value(args.at(1));
+        val d = try this.default_field(t, try this.ct_expr(n, STR), n.span, span);
+        if (d.f.fallback == null) {
+            return this.ct_zero(d.f.ty, span); // an optional's null
+        }
+        return this.ct_default(d.sid, &d.f, span);
     }
     if (name == "panic") {
         return fails(span, "@panic reached at compile time");

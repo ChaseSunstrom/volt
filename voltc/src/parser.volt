@@ -159,6 +159,7 @@ struct parser {
     // around it asks again for every argument inside, which doubles the work at each level
     not_types: std::map<usize, bool> = {};
     not_args: std::map<usize, bool> = {};
+    arm_at: u32 = 0; // where the match arm's pattern being parsed begins
 }
 
 // how deep a file's syntax tree may go. The checker and the backends recurse over it, so past this

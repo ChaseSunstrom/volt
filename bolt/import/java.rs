@@ -87,7 +87,7 @@ pub fn import(r: &Req) -> Result<(), String> {
     }
 
     let (classes, left) = read(&desc);
-    let volt = generate(&r.alias, &classes, left, &cp, &jni.join("jni.h"), &home.join("bin").join("server").join("jvm.dll"));
+    let volt = generate(&r.alias, &classes, left, &cp, &jni.join("jni.h"), &home.join("bin"));
     let lib = home.join("lib").join("server");
     // (Windows has no rpath: the glue loads the JDK's jvm.dll by its path)
     let flags = if cfg!(windows) { Vec::new() } else { vec![format!("-L{}", lib.display()), format!("-Wl,-rpath,{}", lib.display()), "-ljvm".to_string()] };
@@ -833,7 +833,7 @@ impl Gen<'_> {
 }
 
 /// the Volt side: java_rt, the error type, a struct (or enum) per class with its functions
-fn generate(alias: &str, classes: &[Class], mut left: Vec<String>, cp: &[String], jni_h: &Path, jvm_dll: &Path) -> String {
+fn generate(alias: &str, classes: &[Class], mut left: Vec<String>, cp: &[String], jni_h: &Path, bin: &Path) -> String {
     let bins: Vec<&str> = classes.iter().map(|c| c.bin.as_str()).collect();
     let volt = super::type_names(&bins, '/', volt_class, &["java_rt", "java_error", "java_object"]);
     let names = classes.iter().map(|c| (c.bin.clone(), (volt[&c.bin].clone(), c.kind == "enum"))).collect();
@@ -912,7 +912,9 @@ fn generate(alias: &str, classes: &[Class], mut left: Vec<String>, cp: &[String]
     left.extend(g.left);
 
     let cps = cp.iter().map(|p| format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>();
-    let mut rt = RUNTIME.replace("{JNI}", &jni_h.display().to_string().replace('\\', "\\\\")).replace("{N}", &cps.len().to_string()).replace("{CP}", &cps.join(", ")).replace("{JVM}", &jvm_dll.display().to_string().replace('\\', "\\\\"));
+    let text = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+    let mut rt = RUNTIME.replace("{JNI}", &text(jni_h)).replace("{N}", &cps.len().to_string()).replace("{CP}", &cps.join(", "));
+    rt = rt.replace("{BIN}", &text(bin)).replace("{JVM}", &text(&bin.join("server").join("jvm.dll")));
     rt.push_str(&kinds());
     rt.push_str(&boxes());
     rt.push_str(COPIES);
@@ -1113,12 +1115,20 @@ const RUNTIME: &str = r#"    use { "{JNI}" } as jni;
     extern "C" fn LoadLibraryExW(path: u16*, file: void*, flags: u32) -> void*;
     extern "C" fn GetProcAddress(lib: void*, name: cstr) -> void*;
 
-    fn jvm_fn(name: cstr) -> void* {
-        var w = wide("{JVM}");
+    // (LOAD_WITH_ALTERED_SEARCH_PATH: what it needs may be next to it)
+    fn load_dll(path: str) -> void* {
+        var w = wide(path);
         w.push(0) catch @panic("out of memory");
-        // (LOAD_WITH_ALTERED_SEARCH_PATH: what it needs is next to it)
-        val lib = LoadLibraryExW(w.items().ptr, null, 8);
-        val f = GetProcAddress(lib, name);
+        return LoadLibraryExW(w.items().ptr, null, 8);
+    }
+
+    fn jvm_fn(name: cstr) -> void* {
+        // the C runtime jvm.dll needs is in the JDK's bin, not next to it, and not every Windows has its
+        // own: loaded first, as java.exe does, it's there when jvm.dll asks (one that's missing is Windows's)
+        load_dll("{BIN}\\vcruntime140.dll");
+        load_dll("{BIN}\\vcruntime140_1.dll");
+        load_dll("{BIN}\\msvcp140.dll");
+        val f = GetProcAddress(load_dll("{JVM}"), name);
         if (f == null) {
             @panic("Java: the JDK's jvm.dll didn't load ({JVM})");
         }

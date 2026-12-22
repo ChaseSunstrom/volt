@@ -10,4 +10,5 @@ v=$("${J}javac" -version 2>&1 | sed 's/^javac //; s/\..*//')
 GREET="$PWD/../greet/target/debug"
 (cd ../greet && "${BOLT:-bolt}" build -q)
 "${J}javac" -d classes "$GREET/bindings/greet.java" Main.java
-LD_LIBRARY_PATH="$GREET" DYLD_LIBRARY_PATH="$GREET" "${J}java" --enable-native-access=ALL-UNNAMED -cp classes Main
+# (Windows finds greet.dll on PATH)
+LD_LIBRARY_PATH="$GREET" DYLD_LIBRARY_PATH="$GREET" PATH="$GREET:$PATH" "${J}java" --enable-native-access=ALL-UNNAMED -cp classes Main

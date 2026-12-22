@@ -1,0 +1,17 @@
+error: alternatives (a | b) go at the top of a match arm, not inside a pattern
+  ┌─ tests/diag/match_nested_or.volt:6:19
+  │
+6 │         .CIRCLE(1 | 2) => true,
+  │                   ^
+  │
+  = help: write the whole pattern for each: .CIRCLE(1) | .CIRCLE(2)
+
+error: alternatives (a | b) go at the top of a match arm, not inside a pattern
+   ┌─ tests/diag/match_nested_or.volt:13:35
+   │
+13 │         (.POINT, _) | (.RECT(1, 2 | 3..=5), 0) if p.1 == 0 => true,
+   │                                   ^
+   │
+   = help: write the whole pattern for each: (.RECT(1, 2), 0) | (.RECT(1, 3..=5), 0)
+
+error: aborting due to 2 errors

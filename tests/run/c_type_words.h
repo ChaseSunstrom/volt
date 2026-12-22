@@ -1,6 +1,5 @@
 /* types as real headers write them: chains of reserved typedefs, arrays as parameters, an attribute
    that sets the size, a packed enum and one with a type, lengths only the compiler works out */
-#include <signal.h>
 #include <stddef.h>
 #include <wchar.h>
 

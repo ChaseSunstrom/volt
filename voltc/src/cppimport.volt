@@ -27,6 +27,7 @@ use std::fmt;
 
 // what clang says of an imported class (see probe)
 struct cpp_traits {
+    unread: bool = false;       // clang couldn't say what it can do
     trivial: bool = false;      // trivially copyable: Volt holds it by value, else by handle
     destructible: bool = false; // its destructor can be called from outside, so Volt can own one
     copyable: bool = false;     // it can be made from a const& (it isn't abstract, its copy constructor is public)
@@ -281,7 +282,9 @@ attach fn skip(this: cpp_gen&, c: clang::CXCursor) -> bool {
 }
 
 // a declaration of the C++ library the use names (std_stems): a public name (no _Reserved one, no
-// __detail namespace) in a file implementing one of the named headers (<map>: bits/stl_map.h)
+// __detail namespace) in a file implementing one of the named headers: one with its name in it
+// (<map>: libstdc++'s bits/stl_map.h), or one in libc++'s directory for it (<charconv>:
+// __charconv/to_chars_integral.h, <locale>: __locale_dir/)
 attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     if (this.std_stems.len == 0) {
         return false;
@@ -297,7 +300,15 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     val full = f.as_str();
     var from: usize = 0;
     for (i) in 0..full.len {
-        if (full[i] == '/') {
+        if (full[i] == '/' || full[i] == '\\') {
+            if (starts_with(full[from..i], "__")) {
+                val dir = full[from + 2..i];
+                for (st&) in this.std_stems.items() {
+                    if (starts_with(dir, st.as_str()) && (dir.len == st.len() || dir[st.len()..dir.len] == "_dir")) {
+                        return true;
+                    }
+                }
+            }
             from = i + 1;
         }
     }
@@ -1605,6 +1616,7 @@ attach fn inst_traits(this: cpp_gen&, cpp: str) -> cpp_traits {
         // clang couldn't say: destructible (a wrong guess fails loudly in the wrappers, while
         // "not destructible" would leak each object quietly)
         tr.destructible = true;
+        tr.unread = true;
         return tr;
     }
     for (ns&) in children(this.inst_tu.root()).items() {
@@ -3853,6 +3865,9 @@ attach fn cpp_can_default(this: checker&, sid: u32, span: span) -> compile_error
     val g = &this.cpp_ctxs.at(k).gen;
     g.ensure_traits(q);
     val tr = g.traits.get(q) ?? return;
+    if (tr->unread) {
+        return fail(span, fmt("clang couldn't read the headers to work out what C++'s {} can do", replace_all(q, " >", ">")));
+    }
     if (!tr->defaults || !tr->destructible) {
         return fail(span, fmt("C++'s {} can't be made from nothing: make one with T::new(...)", replace_all(q, " >", ">")));
     }
@@ -9025,7 +9040,7 @@ attach fn probe_head(this: cpp_gen&) -> void {
         }
         // (an empty probe: is it one clang takes?)
         val main = "volt_cpp_inst.cpp";
-        var tu = clang_parse_opts(main, "", &with, 0);
+        var tu = clang_parse_once(main, "", &with, 0, null);
         if (tu.tu != null && tu.first_error() == null) {
             this.inst_tu = move tu;
             this.inst_src = {};

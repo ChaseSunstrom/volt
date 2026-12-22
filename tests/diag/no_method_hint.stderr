@@ -1,0 +1,23 @@
+error: std::vec<i32>& has no method 'append'
+  ┌─ tests/diag/no_method_hint.volt:5:39
+  │
+5 │ fn first(v: std::vec<i32>&) -> void { v.append(1); }
+  │                                       ^^^^^^^^^^^
+  │
+  = help: did you mean 'push'?
+
+error: std::vec<i32>& has no method 'joined'
+  ┌─ tests/diag/no_method_hint.volt:6:40
+  │
+6 │ fn second(v: std::vec<i32>&) -> void { v.joined(); }
+  │                                        ^^^^^^^^^^
+  │
+  = help: it's a method of std::vec<str>
+
+error: i32 has no method 'append'
+  ┌─ tests/diag/no_method_hint.volt:7:28
+  │
+7 │ fn third(n: i32) -> void { n.append("a"); }
+  │                            ^^^^^^^^^^^^^
+
+error: aborting due to 3 errors

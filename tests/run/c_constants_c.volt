@@ -6,7 +6,7 @@
 // expect: SHIFTED i32 -2147483648
 // expect: BELL i32 7
 // expect: NUL_CHAR i32 0
-// expect: HIGH_CHAR i32 -1
+// expect: HIGH_CHAR bool true
 // expect: TWO_CHARS i32 24930
 // expect: CUT u8 44
 // expect: CUT_TYPEDEF u8 1

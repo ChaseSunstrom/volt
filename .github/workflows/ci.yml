@@ -62,10 +62,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # a JDK 22 or later for the Java tests, which skip an older one, as the runner's own is
+      # a JDK 22 or later for the Java tests, which skip an older one, as the runner's own is (Temurin
+      # has no 25 for Windows on arm64)
       - uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'microsoft' || 'temurin' }}
           java-version: '25'
 
       # LLVM and libclang for voltc's LLVM backend and C imports; clang, llvm-nm and ld.lld for the
