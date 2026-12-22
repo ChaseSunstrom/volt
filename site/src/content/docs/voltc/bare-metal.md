@@ -47,9 +47,10 @@ under qemu.
   work. Memory comes from a heap between two addresses the linker script gives. What
   needs an OS (files, threads, sockets, the clock, the process's arguments) isn't there: calling it
   fails to link, naming the function.
-- **What LLVM's code calls**: `memcpy`, `memset` and the like, 64-bit division (and on a Cortex-M0,
-  which has no divide instruction, 32-bit division and 64-bit shifts and multiplies: `std::softint`),
-  and floating point where the core has no unit for it, written in Volt too (`std/bare.volt`).
+- **What LLVM's code calls**: `memcpy`, `memset` and the like, 64-bit and 128-bit division (and on a
+  Cortex-M0, which has no divide instruction, 32-bit division and 64-bit shifts and multiplies:
+  `std::softint`), and floating point where the core has no unit for it, written in Volt too
+  (`std/bare.volt`).
   Floating point without hardware is `std::softfloat`: integer code that rounds exactly as IEEE 754
   hardware does (a test compares it with the CPU, bit for bit, on millions of values). It covers `f32`
   and `f64` on `riscv32-none`, `thumbv6m-none` and `thumbv7m-none`, and `f64` on `thumbv7em-none`,
