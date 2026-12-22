@@ -1,8 +1,11 @@
 // Fuzzing, seeded so a failure repeats. checker_survives_mutants: broken variants of the test
 // programs (a token deleted, doubled or swapped, lines swapped or dropped, the file cut short) must
-// get diagnostics, never a crash or a hang. VOLT_FUZZ=N checks N mutants (default 1500) and
-// VOLT_FUZZ_SEED=S starts elsewhere; what fails is saved under target/tmp/fuzz.
+// get diagnostics, never a crash or a hang. backends_agree: random programs print the same through
+// both backends, debug and release. VOLT_FUZZ=N checks N mutants (default 1500) and N/20 programs, and
+// VOLT_FUZZ_SEED=S starts elsewhere; what fails is saved under target/tmp/fuzz and fuzz-backends.
 mod common;
+#[path = "fuzz/wide.rs"]
+mod wide;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -326,7 +329,7 @@ impl Gen {
 
 #[test]
 fn backends_agree() {
-    let n = (env_num("VOLT_FUZZ", 1500) / 40).max(1);
+    let n = (env_num("VOLT_FUZZ", 1500) / 20).max(1);
     let seed = env_num("VOLT_FUZZ_SEED", 0x5eed);
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz-backends");
     let _ = std::fs::remove_dir_all(&out);
@@ -340,10 +343,13 @@ fn backends_agree() {
             let (out, voltc, std_dir, bad) = (&out, &voltc, &std_dir, &bad);
             sc.spawn(move || {
                 for i in (t..n).step_by(threads as usize) {
-                    let src = Gen::program(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ (i + 1));
+                    // the two kinds of program take turns
+                    let own = seed.wrapping_mul(0x9E3779B97F4A7C15) ^ (i + 1);
+                    let (src, may_panic) = if i % 2 == 0 { (Gen::program(own), false) } else { wide::Wide::program(own) };
                     let f = out.join(format!("p{i}.volt"));
                     std::fs::write(&f, &src).unwrap();
                     let mut runs = Vec::new();
+                    let mut panicked = false;
                     for (backend, release) in [("c", false), ("llvm", false), ("c", true), ("llvm", true)] {
                         let mut c = Command::new(voltc);
                         c.args(["run"]).arg(&f).arg("--std").arg(std_dir).args(["--backend", backend]);
@@ -353,10 +359,18 @@ fn backends_agree() {
                         let o = common::run_for(&mut c, 60);
                         let what = format!("{backend}{}", if release { " --release" } else { "" });
                         let code = if o.timed_out { Some(124) } else { o.code };
-                        let text = if o.success() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { format!("exit {code:?}: {}", String::from_utf8_lossy(&o.stderr).lines().take(3).collect::<Vec<_>>().join(" / ")) };
+                        let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if !o.success() {
+                            let err = String::from_utf8_lossy(&o.stderr).lines().take(3).collect::<Vec<_>>().join(" / ");
+                            panicked |= !release && err.contains("panic: integer overflow");
+                            text += &format!("\nexit {code:?}: {err}");
+                        }
                         runs.push((what, text));
                     }
-                    if runs.iter().any(|r| r.1 != runs[0].1) || runs[0].1.starts_with("exit") {
+                    // (release doesn't check for the overflow that stopped the debug build: it goes on)
+                    let stopped = may_panic && panicked;
+                    let release_differs = runs[2].1 != runs[3].1 || (!stopped && runs[2].1 != runs[0].1);
+                    if runs[0].1 != runs[1].1 || release_differs || runs[2].1.contains("\nexit ") {
                         let all: Vec<String> = runs.iter().map(|(w, t)| format!("  {w}: {t}")).collect();
                         bad.lock().unwrap().push(format!("{} (program {i}):\n{}", f.display(), all.join("\n")));
                     } else {
