@@ -122,9 +122,11 @@ struct cpp_gen {
     forms: std::map<str, cpp_form> = {};
     variants: std::map<str, str> = {};
     pending: std::vec<std::string> = {};
-    inst_src: std::string = {};   // the headers and clang's arguments, for the instances' traits
-    inst_args: std::vec<str> = {};
-    inst_tu: clang_tu = { index: null, tu: null }; // where they're asked (its preamble the headers)
+    inst_src: std::string = {};   // the headers and clang's arguments, for the probes (once probe_head
+    inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
+    head_asked: bool = false;
+    inst_opts: u32 = 260;         // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse
+    inst_tu: clang_tu = { index: null, tu: null }; // where the instances' traits and forms are asked
     classes: std::map<str, str> = {};
     // the classes and class templates prune left out (no Volt layout, no handle): nothing that names
     // one gets a form
@@ -185,6 +187,9 @@ struct cpp_gen {
     // a foreign template's instance by its leading arguments (map<int, int>) -> the whole type a
     // header wrote that way (its defaults filled in): what Volt's name for it stands for
     defaulted: std::map<str, str> = {};
+    // a template's first parameter with a default, by USR, when finding it took a look at every
+    // declaration of it (first_default)
+    late_defaults: std::map<str, usize?> = {};
     // what clang says of each class (C++ qualified names): one that isn't trivially copyable Volt
     // holds by handle
     traits: std::map<str, cpp_traits> = {};
@@ -547,7 +552,7 @@ attach fn record_form(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
     // (tcur is this parse's: cursors may hold an earlier one's)
     var count = @cast<u32>(n);
     if (this.cursors.get(tq.as_str()) != null) {
-        val tps = template_params(defaults_decl(primary_of(tcur)), false) ?? return null;
+        val tps = this.template_params(this.named_decl(primary_of(tcur)), false) ?? return null;
         if (@cast<u32>(tps.len) < count) {
             count = @cast<u32>(tps.len);
         }
@@ -696,7 +701,7 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
         // is for its own reason (a type of no form). One with a value parameter (fixed<int, 3>) is:
         // record_form spells type arguments only
         val tc = clang::clang_getSpecializedCursorTemplate(decl);
-        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null && template_params(defaults_decl(tc), false) != null) {
+        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null && this.template_params(this.named_decl(tc), false) != null) {
             return null;
         }
     }
@@ -751,6 +756,7 @@ attach fn pre_instances(this: cpp_gen&, root: clang::CXCursor) -> void {
     if (found.len == 0) {
         return;
     }
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_RREF);
@@ -910,6 +916,7 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         this.forms.put(this.c.intern(copy sp), none);
         return none;
     }
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_FORM_HEAD);
@@ -940,9 +947,9 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         }
     }
     text.append("};\n}\n");
-    val main = "volt_cpp_form.cpp";
+    val main = "volt_cpp_inst.cpp"; // (inst_traits' too: one parse)
     if (this.inst_tu.tu == null || !this.inst_tu.reparse(main, text.as_str())) {
-        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, 260);
+        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
     }
     var f: cpp_form = {};
     if (this.inst_tu.tu == null || this.inst_tu.errors_text(main) != null) {
@@ -983,11 +990,14 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         f.kind = form_kind::VARIANT;
     } else if (flag(&vals, "o") != 0) {
         f.kind = form_kind::OPTIONAL;
-    } else if (seq) {
+    } else if (seq && flag(&vals, "v") != 0) {
+        f.kind = form_kind::VIEW;
+        f.from_len = flag(&vals, "fl") != 0;
+        f.from_range = flag(&vals, "fr") != 0;
+    } else if (seq && flag(&vals, "e") != 0) {
+        // (every container has empty(); a matrix, which has data() and size() too, doesn't, and a
+        // std::vec would lose its shape)
         f.kind = form_kind::OWNED;
-        if (flag(&vals, "v") != 0) {
-            f.kind = form_kind::VIEW;
-        }
         f.from_len = flag(&vals, "fl") != 0;
         f.from_range = flag(&vals, "fr") != 0;
     }
@@ -1247,7 +1257,7 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     }
     // the arguments Volt passes (the defaulted rest are C++'s; tc is this parse's, cursors may have
     // an earlier one's)
-    val tps = template_params(defaults_decl(tc), false) ?? return false;
+    val tps = this.template_params(this.named_decl(tc), false) ?? return false;
     var n = clang::clang_Type_getNumTemplateArguments(ct);
     if (@cast<i32>(tps.len) < n) {
         n = @cast<i32>(tps.len);
@@ -1274,6 +1284,16 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     return *known == full.as_str();
 }
 
+// t, a type as a call has it (box<double>), says what the arguments it leaves out are, when it's an
+// instance of a template held by handle: the canonical type (box<double, plain<double>>) is then
+// that template's, though no header wrote the instance (foreign_instance)
+attach fn note_defaults(this: cpp_gen&, t: clang::CXType) -> void {
+    val tc = clang::clang_getSpecializedCursorTemplate(clang::clang_getTypeDeclaration(clang::clang_getCanonicalType(t)));
+    if (clang::clang_Cursor_isNull(tc) == 0 && this.tmpl_handles.get(cpp_qual(tc).as_str()) != null) {
+        val known = this.foreign_instance(t);
+    }
+}
+
 // what reference or pointer t refers to, as written (through a typedef of one: as clang has it)
 fn pointee(t: clang::CXType) -> clang::CXType {
     if (t.kind == clang::CXType_LValueReference || t.kind == clang::CXType_RValueReference || t.kind == clang::CXType_Pointer) {
@@ -1282,32 +1302,16 @@ fn pointee(t: clang::CXType) -> clang::CXType {
     return clang::clang_getPointeeType(clang::clang_getCanonicalType(t));
 }
 
-// class template tc's declaration that has the defaults (a redeclaration doesn't repeat them): the
-// fewest parameters Volt passes
-fn defaults_decl(tc: clang::CXCursor) -> clang::CXCursor {
-    // a declaration whose parameters have no names (a forward declaration, template <class, class>
-    // class vector;) can't be read: the definition says the same with its names
-    var dc = tc;
-    var have = false;
-    var n: usize = 0;
-    val own = template_params(tc, false);
-    if (own) {
-        have = true;
-        n = own.len;
-    }
-    val others: clang::CXCursor[2] = { clang::clang_getCanonicalCursor(tc), clang::clang_getCursorDefinition(tc) };
-    for (o) in others {
-        if (clang::clang_Cursor_isNull(o) != 0) {
-            continue;
-        }
-        val ot = template_params(o, false) ?? continue;
-        if (!have || ot.len < n) {
-            have = true;
-            n = ot.len;
-            dc = o;
+// class template tc's declaration to read its parameters from: one that names them (a forward
+// declaration, template <class, class> class vector;, may not)
+attach fn named_decl(this: cpp_gen&, tc: clang::CXCursor) -> clang::CXCursor {
+    val all: clang::CXCursor[3] = { tc, clang::clang_getCanonicalCursor(tc), clang::clang_getCursorDefinition(tc) };
+    for (d) in all {
+        if (clang::clang_Cursor_isNull(d) == 0 && this.template_params(d, false) != null) {
+            return d;
         }
     }
-    return dc;
+    return tc;
 }
 
 // does C++ type t come back to C++ from its Volt type as itself: no plain char, wchar_t or charN_t in
@@ -1342,8 +1346,8 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
     if (!this.instancing || clang::clang_getCursorKind(tc) != clang::CXCursor_ClassTemplate || this.templates.get(q.as_str()) != null || this.own_type(tc)) {
         return false;
     }
-    val dc = defaults_decl(tc);
-    val tps = template_params(dc, false) ?? return false;
+    val dc = this.named_decl(tc);
+    val tps = this.template_params(dc, false) ?? return false;
     if (tps.len == 0) {
         return false;
     }
@@ -1386,10 +1390,10 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
     this.tmpl_handles.put(this.c.intern(copy q), this.c.intern(copy path));
     this.cursors.put(this.c.intern(copy q), dc);
     // written with the instances, in its namespaces
-    var saved = copy this.out;
+    var saved: std::string = {};
+    swap(&saved, &this.out);
     val depth = this.depth;
     val scope = copy this.scope;
-    this.out = {};
     this.depth = 0;
     this.scope = copy path;
     i = parts.len;
@@ -1445,7 +1449,7 @@ attach fn special_twin(this: cpp_gen&, c: clang::CXCursor) -> void {
 // methods too, with `fields`)
 attach fn handle_struct(this: cpp_gen&, c: clang::CXCursor, path: str, fields: bool) -> void {
     val q = cpp_qual(c);
-    val tps = template_params(c, true) ?? return;
+    val tps = this.template_params(c, true) ?? return;
     val names = pnames(&tps);
     val vn = last_part(path, "");
     val gen = generics_text(&tps);
@@ -1546,6 +1550,7 @@ attach fn special_instance(this: cpp_gen&, sp: str) -> bool {
     if (have) {
         return *have;
     }
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD); // (int32_t and the rest Volt's types are spelled with)
     text.append("\nnamespace volt_spec {\ntypedef ");
@@ -1553,7 +1558,7 @@ attach fn special_instance(this: cpp_gen&, sp: str) -> bool {
     text.append(" t;\nenum { n = sizeof(t) };\n}\n");
     val main = "volt_cpp_spec.cpp";
     if (this.spec_tu.tu == null || !this.spec_tu.reparse(main, text.as_str())) {
-        this.spec_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, 260);
+        this.spec_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
     }
     var yes = false;
     if (this.spec_tu.tu != null) {
@@ -1576,6 +1581,7 @@ attach fn special_instance(this: cpp_gen&, sp: str) -> bool {
 // an instance's traits: destructible, copyable, made from nothing (held by handle, so not trivial)
 attach fn inst_traits(this: cpp_gen&, cpp: str) -> cpp_traits {
     var tr: cpp_traits = {};
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_RREF);
@@ -1593,8 +1599,7 @@ attach fn inst_traits(this: cpp_gen&, cpp: str) -> cpp_traits {
     text.append(");\n}\n");
     val main = "volt_cpp_inst.cpp";
     if (this.inst_tu.tu == null || !this.inst_tu.reparse(main, text.as_str())) {
-        // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse: the headers once
-        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, 260);
+        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
     }
     if (this.inst_tu.tu == null) {
         // clang couldn't say: destructible (a wrong guess fails loudly in the wrappers, while
@@ -3582,10 +3587,7 @@ attach fn cpp_special_twin(this: checker&, d: u32, args: std::vec<gval>&) -> u32
         }
         val sp = this.cpp_inst_text(q ?? continue, args) ?? return null;
         val g = &this.cpp_ctxs.at(k).gen;
-        if (g.inst_args.len == 0) {
-            g.inst_src = copy this.cpp_ctxs.at(k).src;
-            g.inst_args = copy this.cpp_ctxs.at(k).args;
-        }
+        this.cpp_probe_src(k);
         if (g.special_instance(sp)) {
             return *t;
         }
@@ -3701,6 +3703,13 @@ attach fn cpp_handle_method(this: checker&, sid: u32, r: tval, name: str, gargs:
             return this.cpp_use_call(k, this.intern(fmt(".{}", S(name[4..name.len]))), false, true, name, r, gargs, args, want, span) catch |e2| {
                 return this.cpp_member_error(e2, sid, name[4..name.len]);
             };
+        }
+        // a public field's getter, as a class the import declares has one
+        if (args.len == 0 && gargs.len == 0) {
+            val f = this.cpp_handle_field(sid, r, name, span);
+            if (f) {
+                return f;
+            }
         }
         return this.cpp_member_error(e, sid, name);
     };
@@ -3930,13 +3939,19 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
             if (contains(canon(pt).as_str(), "type-parameter")) {
                 why = S("depends on the template's parameters");
             }
-            this.note.append(fmt2(" (worked out per use: {} {})", type_spelling(pt), move why).as_str());
+            // (a derive makes the Volt side first, which a call made per use can't: it's left out)
+            val derive = r.volt.len() > 0;
+            this.note.append(fmt3(" ({}{} {})", S(if (derive) "" else "worked out per use: "), type_spelling(pt), move why).as_str());
             this.kept_ok = false;
             this.str_refs = {};
             this.str_refs_on = false;
             this.str_alias = false;
             this.cstr_refs = {};
-            this.per_use(head, call, self_arg != null);
+            if (derive) {
+                this.line(fmt("// left out: a derive by {}", copy this.note).as_str());
+            } else {
+                this.per_use(head, call, self_arg != null);
+            }
             this.note = {};
             return;
         }
@@ -4138,8 +4153,7 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
         // an alias is written aside, for flush_aliases
         var saved: std::string = {};
         if (suffix) {
-            saved = copy this.out;
-            this.out = {};
+            swap(&saved, &this.out);
             this.note = cpp_decl_text(fn_cursor);
         }
         var rp = with_pres(&r, &args, count);
@@ -4836,52 +4850,123 @@ fn tp_holes(spelling: str, tp: std::vec<str>&) -> std::string {
     return out;
 }
 
-// a template's parameters, the ones Volt passes: up to the first with a default, which C++ fills
-// in (typename = std::enable_if_t<...>); none when one Volt can't pass comes first (a template
-// parameter, an unnamed one without a default, a value one unless `values`). With `values` (a class
-// template's: function templates stay per use) a value parameter is its name and Volt type,
-// "N: i32", as generics_text writes it (pnames has the names)
-fn template_params(c: clang::CXCursor, values: bool) -> std::vec<std::string>? {
-    var out: std::vec<std::string> = {};
-    // the defaults can be on another declaration of it (libc++ puts std::map's on a forward
-    // declaration): the first one's parameters, by position
-    var first: std::vec<clang::CXCursor> = {};
-    val canon = clang::clang_getCanonicalCursor(c);
-    if (clang::clang_equalCursors(canon, c) == 0) {
-        for (ch&) in children(canon).items() {
-            if (clang::clang_getCursorKind(*ch) == clang::CXCursor_TemplateTypeParameter) {
-                put(&first, *ch);
-            }
-        }
-    }
+// the place of the first parameter with a default on this declaration of a template
+fn default_here(c: clang::CXCursor) -> usize? {
     var at: usize = 0;
     for (ch&) in children(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (k == clang::CXCursor_TemplateTypeParameter) {
             // a default shows up as what's under the parameter
-            val i = at;
-            at += 1;
-            if (children(*ch).len > 0 || (i < first.len && children(*first.at(i)).len > 0)) {
-                break;
+            if (children(*ch).len > 0) {
+                return at;
             }
-            val name = cursor_name(*ch);
-            if (name.len() == 0) {
-                return null;
-            }
-            put(&out, move name);
         } else if (k == clang::CXCursor_NonTypeTemplateParameter || k == clang::CXCursor_TemplateTemplateParameter) {
             // a default is an expression (or a template's name) under it; its own type's parts
             // (int (*F)(int)'s parameter) and parameters aren't
             for (d&) in children(*ch).items() {
                 val dk = clang::clang_getCursorKind(*d);
                 if (clang::clang_isExpression(dk) != 0 || dk == clang::CXCursor_TemplateRef) {
-                    return out;
+                    return at;
                 }
             }
+        } else {
+            continue;
+        }
+        at += 1;
+    }
+    return null;
+}
+
+// ...and on the other declarations of the template canon first declares, among the children of
+// scope: the namespaces in path (innermost first, `depth` of them still to go into) hold them
+fn default_among(scope: clang::CXCursor, canon: clang::CXCursor, path: std::vec<clang::CXCursor>&, depth: usize) -> usize? {
+    var least: usize? = null;
+    for (ch&) in children(scope).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        var got: usize? = null;
+        if (k == clang::CXCursor_LinkageSpec) {
+            got = default_among(*ch, canon, path, depth);
+        } else if (depth > 0) {
+            if (k == clang::CXCursor_Namespace && clang::clang_equalCursors(clang::clang_getCanonicalCursor(*ch), *path.at(depth - 1)) != 0) {
+                got = default_among(*ch, canon, path, depth - 1);
+            }
+        } else if (k == clang::clang_getCursorKind(canon) && clang::clang_equalCursors(clang::clang_getCanonicalCursor(*ch), canon) != 0) {
+            got = default_here(*ch);
+        }
+        val g = got ?? continue;
+        val l = least ?? g;
+        least = if (g < l) g else l;
+    }
+    return least;
+}
+
+// the place of template c's first parameter with a default, which any of its declarations can have:
+// libc++ puts std::map's on a forward declaration, and std::vector's (19) between a first
+// declaration without it, a friend, and the definition
+attach fn first_default(this: cpp_gen&, c: clang::CXCursor) -> usize? {
+    val canon = clang::clang_getCanonicalCursor(c);
+    val def = clang::clang_getCursorDefinition(c);
+    val here = default_here(c);
+    if (here) {
+        return here;
+    }
+    if (clang::clang_equalCursors(canon, c) == 0) {
+        val first = default_here(canon);
+        if (first) {
+            return first;
+        }
+    }
+    // (a template declared once, or a member of a class, has no others to look through)
+    if (clang::clang_Cursor_isNull(def) != 0 || clang::clang_equalCursors(canon, def) != 0) {
+        return null;
+    }
+    val usr = cx_str(clang::clang_getCursorUSR(c));
+    val known = this.late_defaults.get(usr.as_str());
+    if (known) {
+        return *known;
+    }
+    var found = default_here(def);
+    var path: std::vec<clang::CXCursor> = {};
+    var p = clang::clang_getCursorSemanticParent(canon);
+    while (clang::clang_getCursorKind(p) == clang::CXCursor_Namespace) {
+        put(&path, clang::clang_getCanonicalCursor(p));
+        p = clang::clang_getCursorSemanticParent(p);
+    }
+    if (found == null && clang::clang_getCursorKind(p) == clang::CXCursor_TranslationUnit) {
+        found = default_among(p, canon, &path, path.len);
+    }
+    this.late_defaults.put(this.c.intern(move usr), found);
+    return found;
+}
+
+// a template's parameters, the ones Volt passes: up to the first with a default, which C++ fills
+// in (typename = std::enable_if_t<...>); none when one Volt can't pass comes first (a template
+// parameter, an unnamed one without a default, a value one unless `values`). With `values` (a class
+// template's: function templates stay per use) a value parameter is its name and Volt type,
+// "N: i32", as generics_text writes it (pnames has the names)
+attach fn template_params(this: cpp_gen&, c: clang::CXCursor, values: bool) -> std::vec<std::string>? {
+    var out: std::vec<std::string> = {};
+    val stop = this.first_default(c);
+    for (ch&) in children(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k != clang::CXCursor_TemplateTypeParameter && k != clang::CXCursor_NonTypeTemplateParameter && k != clang::CXCursor_TemplateTemplateParameter) {
+            continue;
+        }
+        if (stop) {
+            if (stop == out.len) {
+                break;
+            }
+        }
+        val name = cursor_name(*ch);
+        if (k == clang::CXCursor_TemplateTypeParameter) {
+            if (name.len() == 0) {
+                return null;
+            }
+            put(&out, move name);
+        } else {
             if (!values || k != clang::CXCursor_NonTypeTemplateParameter) {
                 return null;
             }
-            val name = cursor_name(*ch);
             val vt = value_param_type(clang::clang_getCursorType(*ch)) ?? return null;
             if (name.len() == 0) {
                 return null;
@@ -5153,6 +5238,28 @@ attach fn pads(this: cpp_gen&, from: u64, to: u64, big: bool, n: u32&, align: u6
     }
 }
 
+// the Volt type of a field of C++ type t, laid out as C++ lays it out: an array by its
+// elements; none for a class held by handle, or one of the C++ library's inside an array
+attach fn field_type(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&) -> std::string? {
+    val ct = clang::clang_getCanonicalType(t);
+    if (ct.kind != clang::CXType_ConstantArray) {
+        if (this.handle_of(t) != null) {
+            return null;
+        }
+        return this.vtype(t, tparams);
+    }
+    // (the element as written: a class template's T by its name)
+    val et = clang::clang_getArrayElementType(if (t.kind == clang::CXType_ConstantArray) t else ct);
+    val n = clang::clang_getArraySize(ct);
+    if (n <= 0 || std_template(et) != null || (clang::clang_getCanonicalType(et).kind == clang::CXType_Enum && !this.enum_fits(et))) {
+        return null;
+    }
+    var v = this.field_type(et, tparams) ?? return null;
+    // (the outermost length last: C++'s T f[2][3] is T[3][2])
+    v.append(fmt("[{}]", unum(@cast<u64>(n))).as_str());
+    return v;
+}
+
 // a class's struct: its public fields at their offsets, padding around them (so Volt's layout is
 // C++'s); false when that can't be done (its alignment comes from something padding can't copy, or
 // a field sits where Volt's alignment of its type wouldn't put it: an aligned typedef's)
@@ -5178,10 +5285,15 @@ attach fn class_struct(this: cpp_gen&, c: clang::CXCursor, vname_: str, q: str) 
         }
         val ft = clang::clang_getCursorType(*f);
         // (a class held by handle isn't laid out as C++ lays it out: its bytes are padding)
-        if (ft.kind == clang::CXType_LValueReference || ft.kind == clang::CXType_RValueReference || this.handle_of(ft) != null) {
+        var form: std::string? = null;
+        if (ft.kind != clang::CXType_LValueReference && ft.kind != clang::CXType_RValueReference) {
+            form = this.field_type(ft, &none);
+        }
+        if (form == null) {
+            this.line(fmt2("// left out: field {} ({} has no Volt form; @cpp reads it)", cpp_qual(*f), type_spelling(ft)).as_str());
             continue;
         }
-        val vt = this.vtype(ft, &none) ?? continue;
+        val vt = form ?? continue;
         val bits = clang::clang_Cursor_getOffsetOfField(*f);
         // the canonical type's alignment is the one Volt gives the field's type (vtype maps that):
         // an aligned typedef's, past or below it, isn't (T-0627)
@@ -5263,10 +5375,7 @@ attach fn class(this: cpp_gen&, c: clang::CXCursor, tps: std::vec<std::string>?)
         for (ch&) in children(c).items() {
             if (clang::clang_getCursorKind(*ch) == clang::CXCursor_FieldDecl) {
                 // a class held by handle isn't laid out as C++ lays it out
-                var vt: std::string? = null;
-                if (this.handle_of(clang::clang_getCursorType(*ch)) == null) {
-                    vt = this.vtype(clang::clang_getCursorType(*ch), &tp);
-                }
+                val vt = this.field_type(clang::clang_getCursorType(*ch), &tp);
                 if (vt) {
                     this.line(fmt2("{}: {};", vname(cursor_name(*ch).as_str()), copy vt).as_str());
                 } else {
@@ -5615,7 +5724,12 @@ attach fn field_accessors(this: cpp_gen&, f: clang::CXCursor, vn: str, at: str, 
         return;
     }
     val fv = vname(cursor_name(f).as_str());
-    var r = this.result(ft, tp) ?? return;
+    val got = this.result(ft, tp);
+    if (got == null) {
+        this.line(fmt2("// left out: field {} ({} has no Volt form as a result; @cpp reads it)", cpp_qual(f), type_spelling(ft)).as_str());
+        return;
+    }
+    var r = got ?? return;
     // the getter gives a copy of it
     if (this.copies_out(ft) && this.first_time(fmt2("attach fn {}(this: {}&", copy fv, S(vn)).as_str(), "")) {
         this.fn_text(gen, fmt3("attach fn {}(this: {}&) -> {}", copy fv, S(vn), copy r.vty).as_str(), &r, at, fmt(", {}", S(self)).as_str(), extra);
@@ -5734,7 +5848,7 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
             if (clang::clang_getTemplateCursorKind(*ch) != clang::CXCursor_CXXMethod) {
                 continue;
             }
-            val got = template_params(*ch, false);
+            val got = this.template_params(*ch, false);
             if (got == null || constrained(*ch) || gen.len > 0) {
                 // the Volt name as for any method (operators by their op_ names)
                 val cn = cursor_name(*ch);
@@ -5833,7 +5947,12 @@ attach fn static_member(this: cpp_gen&, v: clang::CXCursor, self_ty: str, cpp_se
     val name = cursor_name(v);
     val vn = vname(name.as_str());
     val at = fmt2("{}::{}", S(cpp_self), copy name);
-    var r = this.result(vt, &none) ?? return;
+    val got = this.result(vt, &none);
+    if (got == null) {
+        this.line(fmt2("// left out: {} ({} has no Volt form)", copy at, type_spelling(vt)).as_str());
+        return;
+    }
+    var r = got ?? return;
     if (this.copies_out(vt) && this.first_time(fmt2("attach fn {}(static this: {}", copy vn, S(self_ty)).as_str(), "")) {
         this.fn_text("", fmt3("attach fn {}(static this: {}) -> {}", copy vn, S(self_ty), copy r.vty).as_str(), &r, at.as_str(), "", "");
     }
@@ -5857,7 +5976,7 @@ attach fn template_ok(this: cpp_gen&, c: clang::CXCursor) -> bool {
     if (clang::clang_isCursorDefinition(c) == 0) {
         return false; // a primary declared only (scan): held by handle
     }
-    val tps = template_params(c, true) ?? return false;
+    val tps = this.template_params(c, true) ?? return false;
     val names = pnames(&tps);
     val tp = str_views(&names);
     for (ch&) in children(c).items() {
@@ -5871,7 +5990,7 @@ attach fn template_ok(this: cpp_gen&, c: clang::CXCursor) -> bool {
         }
         if (k == clang::CXCursor_FieldDecl) {
             val ft = clang::clang_getCursorType(*ch);
-            if (!is_public(*ch) || this.handle_of(ft) != null || this.vtype(ft, &tp) == null || layout_attr_field(*ch)) {
+            if (!is_public(*ch) || this.field_type(ft, &tp) == null || layout_attr_field(*ch)) {
                 return false;
             }
         }
@@ -5988,7 +6107,7 @@ attach fn prune(this: cpp_gen&) -> void {
                 this.templates.remove(*q);
                 continue;
             }
-            val tps = template_params(c, true);
+            val tps = this.template_params(c, true);
             val path = *(this.templates.get(*q) ?? continue);
             val vn = last_part(path, "");
             val special = vn.as_str() == "unique_ptr" || vn.as_str() == "shared_ptr" || vn.as_str() == "function";
@@ -6082,6 +6201,8 @@ attach fn library_roots(this: cpp_gen&, headers: std::vec<std::string>&, tu: cla
 attach fn probe(this: cpp_gen&, tu: clang_tu&, main: str, base: str, args: std::vec<str>&) -> bool {
     var names: std::vec<str> = {};
     var text = S(base);
+    // (a declaration first: the preamble ends there, as it does without the probe's own macros)
+    text.append("namespace volt_probe {}\n");
     // clang's builtins, which every standard has (C++98's library has no <type_traits>)
     text.append(CPP_RREF);
     text.append("namespace volt_probe {\n");
@@ -6257,19 +6378,29 @@ attach fn copy_failures(this: cpp_gen&, cands: std::vec<str>&, lines: std::vec<u
 attach fn copy_check(this: cpp_gen&, base: str, args: std::vec<str>&, cands0: std::vec<str>, subs0: std::vec<str>) -> void {
     var cands = move cands0;
     var subs = move subs0;
+    // (a module's interface is read as its own text, not as what a probe includes)
+    var own = S(base);
+    var with = copy *args;
+    var opts: u32 = 260;
+    if (this.module_file.len() == 0) {
+        this.probe_head();
+        own = copy this.inst_src;
+        with = copy this.inst_args;
+        opts = this.inst_opts;
+    }
     // a parse of its own: the import's skips function bodies, and a copy's errors are in them
     val main = "volt_cpp_copies.cpp";
     var tu: clang_tu = { index: null, tu: null };
     var round: u32 = 0;
     while ((cands.len > 0 || subs.len > 0) && round < 8) {
         round += 1;
-        var text = S(base);
+        var text = copy own;
         val names = copy cands;
         val first = copies_text(&text, &names, false);
         val snames = copy subs;
         val sfirst = sub_copies_text(&text, &snames);
         if (tu.tu == null || !tu.reparse(main, text.as_str())) {
-            tu = clang_parse_opts(main, text.as_str(), args, 260);
+            tu = clang_parse_opts(main, text.as_str(), &with, opts);
         }
         val lines = tu.error_lines(main);
         val a = this.copy_failures(&cands, &lines, first, &names, false);
@@ -6466,9 +6597,9 @@ attach fn virt_reader(this: cpp_gen&, t: clang::CXType, r: cpp_ret&) -> std::str
     val name = fmt("volt_read_{}", unum(@cast<u64>(this.inst_count)));
     this.inst_count += 1;
     this.readers.put(this.c.intern(copy cpp), this.c.intern(copy name));
-    var saved = copy this.out;
+    var saved: std::string = {};
+    swap(&saved, &this.out);
     val depth = this.depth;
-    this.out = {};
     this.depth = 0;
     this.fn_text("", fmt2("fn {}(p: void*) -> {}", copy name, copy r.vty).as_str(), r, fmt("(*({} *){{0}})", copy cpp).as_str(), ", p", "");
     put(&this.pending, copy this.out);
@@ -6782,7 +6913,8 @@ attach fn director(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str, maps: st
             rty = S("void*"); // (a T& has no function-pointer form)
         }
         this.line("<T: type>");
-        this.line(fmt4("fn {}_volt_{}({}) -> {} {{", S(vn), copy m.vname, move ps, move rty).as_str());
+        // (call_ apart from the subclass's own fns, C_volt_name and the like, whatever a method's name)
+        this.line(fmt4("fn {}_volt_call_{}({}) -> {} {{", S(vn), copy m.vname, move ps, move rty).as_str());
         this.depth += 1;
         this.line(fmt2("comptime if (@has_method(T, \"{}\", {}&)) {{", copy m.vname, S(vn)).as_str());
         this.depth += 1;
@@ -6877,7 +7009,7 @@ attach fn director(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str, maps: st
     var targs = S("decltype(&{&1}), &{&1}, decltype(&{&2}), &{&2}, decltype(&{&3}), &{&3}");
     for (k) in 0..maps.len {
         val m = maps.at(k);
-        lead.append(fmt3(", {}_volt_{}<T>, @has_method(T, \"{}\", ", S(vn), copy m.vname, copy m.vname).as_str());
+        lead.append(fmt3(", {}_volt_call_{}<T>, @has_method(T, \"{}\", ", S(vn), copy m.vname, copy m.vname).as_str());
         lead.append(fmt("{}&)", S(vn)).as_str());
         val fh = unum(@cast<u64>(4 + 2 * k));
         targs.append(fmt2(", decltype(&{{&{}}}), &{{&{}}}, {{=", copy fh, copy fh).as_str());
@@ -7232,23 +7364,62 @@ attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
     this.line(fmt2("enum {}: {} {{", copy vn, move tag).as_str());
     this.depth += 1;
     var names: std::vec<std::string> = {};
+    var values: std::vec<i128> = {};
+    // an enumerator repeating a value (enum class color { red, first = red }) is no variant of its
+    // own: a constant of the first one's
+    var again: std::vec<(std::string, std::string)> = {};
     for (ch&) in children(c).items() {
         if (clang::clang_getCursorKind(*ch) == clang::CXCursor_EnumConstantDecl) {
             val cn = vname(cursor_name(*ch).as_str());
-            this.line(fmt2("{} = {},", copy cn, num(enum_value(*ch))).as_str());
-            put(&names, move cn);
+            val x = enum_value(*ch);
+            var seen = false;
+            for (k) in 0..values.len {
+                if (*values.at(k) == x) {
+                    put(&again, (copy cn, copy *names.at(k)));
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                this.line(fmt2("{} = {},", copy cn, num(x)).as_str());
+                put(&names, move cn);
+                put(&values, x);
+            }
         }
     }
     this.depth -= 1;
     this.line("}");
     // an unscoped enum's names are in the enclosing namespace too (one inside a class: the class's,
     // so only through the enum here: Outer_Mode::Low)
-    val parent = clang::clang_getCursorKind(clang::clang_getCursorSemanticParent(c));
-    if (clang::clang_EnumDecl_isScoped(c) == 0 && parent != clang::CXCursor_ClassDecl && parent != clang::CXCursor_StructDecl) {
+    val scope = clang::clang_getCursorSemanticParent(c);
+    val parent = clang::clang_getCursorKind(scope);
+    val beside = clang::clang_EnumDecl_isScoped(c) == 0 && parent != clang::CXCursor_ClassDecl && parent != clang::CXCursor_StructDecl;
+    if (beside) {
         for (cn&) in names.items() {
             this.line(fmt4("val {}: {} = {}::{};", copy *cn, copy vn, copy vn, copy *cn).as_str());
         }
     }
+    for (a&) in again.items() {
+        // (a scoped one's, after its enum's name: color_first, unless the header has a name like it)
+        var own = copy a.0;
+        if (!beside) {
+            own = fmt2("{}_{}", copy vn, copy a.0);
+            if (has_child(scope, own.as_str())) {
+                continue;
+            }
+        }
+        this.line(fmt4("val {}: {} = {}::{};", move own, copy vn, copy vn, copy a.1).as_str());
+    }
+}
+
+// does c declare something named n itself?
+fn has_child(c: clang::CXCursor, n: str) -> bool {
+    for (ch&) in children(c).items() {
+        if (cursor_name(*ch).as_str() == n) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------- walking the headers ----------
@@ -7397,7 +7568,7 @@ attach fn scan(this: cpp_gen&, c: clang::CXCursor, vpath: str) -> void {
             this.templates.put(q, this.c.intern(move p));
             this.cursors.put(q, *ch);
             this.note_enum_params(*ch, q);
-        } else if (k == clang::CXCursor_ClassTemplate && clang::clang_Cursor_isNull(clang::clang_getCursorDefinition(*ch)) != 0 && template_params(*ch, false) == null && template_params(*ch, true) != null) {
+        } else if (k == clang::CXCursor_ClassTemplate && clang::clang_Cursor_isNull(clang::clang_getCursorDefinition(*ch)) != 0 && this.template_params(*ch, false) == null && this.template_params(*ch, true) != null) {
             // a primary with a value parameter that's only declared (glm's vec<L, T, Q>: each
             // partial specialization is a definition): held by handle, members per use (prune).
             // Each scan puts its cursor again: the scan after the probe's reparse must replace
@@ -7446,7 +7617,10 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
             this.class(*ch, null);
             this.nested(*ch);
         } else if (k == clang::CXCursor_VarDecl) {
-            this.constant(*ch);
+            // (not a class's static member, defined out here: <locale>'s collate<C>::id)
+            if (clang::clang_equalCursors(clang::clang_getCursorSemanticParent(*ch), clang::clang_getCursorLexicalParent(*ch)) != 0) {
+                this.constant(*ch);
+            }
         } else if (k == clang::CXCursor_TypedefDecl || k == clang::CXCursor_TypeAliasDecl) {
             // `using json = basic_json<>;`: a Volt alias for what it names, when that has a Volt
             // form (a class template's instance has one: its handle)
@@ -7465,7 +7639,7 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
         } else if (k == clang::CXCursor_ClassTemplate && clang::clang_isCursorDefinition(*ch) != 0 && this.templates.get(cpp_qual(*ch).as_str()) != null) {
             // one whose parameters all have defaults has nothing for Volt's generics (and one
             // prune left out isn't declared)
-            val tps = template_params(*ch, true);
+            val tps = this.template_params(*ch, true);
             var n: usize = 0;
             if (tps) {
                 n = tps.len;
@@ -7479,11 +7653,14 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enum_decl(*ch);
         } else if ((k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) && this.first_decl(*ch)) {
+            if (clang::clang_getCursorAvailability(*ch) == clang::CXAvailability_NotAvailable) {
+                continue; // (deleted: <charconv>'s to_chars of a bool)
+            }
             if (k == clang::CXCursor_FunctionDecl) {
                 val none: std::vec<std::string> = {};
                 this.free_fn(*ch, &none);
             } else {
-                val tps = template_params(*ch, false);
+                val tps = this.template_params(*ch, false);
                 var typed = false;
                 if (tps) {
                     if (!constrained(*ch)) {
@@ -7599,8 +7776,8 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
     // its try_ form, the call made in catch mode (cpp_dyn_call): written aside, for flush_aliases to
     // leave out when the header declares the name itself
     val th = try_named(head);
-    var saved = copy this.out;
-    this.out = {};
+    var saved: std::string = {};
+    swap(&saved, &this.out);
     if (this.class_gen.len() > 0) {
         this.line(this.class_gen.as_str());
     }
@@ -8140,6 +8317,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         }
         var line: std::string = {};
         if (local) {
+            this.note_dep(local.as_str());
             val text = std::fs::read_file(local.as_str()) catch |e| {
                 return fail(span, fmt("can't read {}", copy local));
             };
@@ -8215,7 +8393,17 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         bad = tu.first_error();
     }
     if (bad) {
-        return fail(span, fmt("libclang couldn't read these C++ headers: {}", copy bad));
+        // (at voltc's own #include line, the message alone)
+        var said = bad.as_str();
+        if (starts_with(said, main.as_str())) {
+            val (place, what) = said.split_once("error: ") ?? ("", said);
+            said = what;
+        }
+        return fail(span, fmt("libclang couldn't read these C++ headers: {}", S(said)));
+    }
+    val own = tu.user_headers();
+    for (f&) in own.items() {
+        this.note_dep(f.as_str());
     }
     var g: cpp_gen = { c: this, kinds: fmt("volt_cpp_kinds_{}", unum(@cast<u64>(this.cpp_items.len))) };
     g.below17 = below_cpp17(std_name);
@@ -8624,7 +8812,118 @@ val CPP_RREF: str = "#if __cplusplus >= 201103L\n#define VOLT_MOVES(...) __is_co
 // library declares for them (void when a type has none)
 val CPP_FORM_HEAD: str = "\n#if __cplusplus >= 201703L && defined(__has_include)\n#if __has_include(<variant>)\n#include <variant>\n#define VOLT_FORM_VARIANT 1\n#endif\n#endif\nnamespace volt_form {\ntemplate <bool B> struct when {};\ntemplate <> struct when<true> { typedef void type; };\ntemplate <class U, class = void> struct tsize { enum { v = 0 }; };\ntemplate <__SIZE_TYPE__ I, class U, class = void> struct telem { typedef void type; };\ntemplate <class U, class = void> struct vsize { enum { v = 0 }; };\ntemplate <__SIZE_TYPE__ I, class U, class = void> struct valt { typedef void type; };\n#if __cplusplus >= 201103L\ntemplate <class U> struct tsize<U, typename when<(std::tuple_size<U>::value > 0)>::type> { enum { v = std::tuple_size<U>::value }; };\ntemplate <__SIZE_TYPE__ I, class U> struct telem<I, U, typename when<(std::tuple_size<U>::value > I)>::type> { typedef typename std::tuple_element<I, U>::type type; };\n#else\n// (no std::tuple_size before C++11: a std::pair is the tuple-like there is)\ntemplate <class A, class B> struct tsize<std::pair<A, B> > { enum { v = 2 }; };\ntemplate <class A, class B> struct telem<0, std::pair<A, B> > { typedef A type; };\ntemplate <class A, class B> struct telem<1, std::pair<A, B> > { typedef B type; };\n#endif\n#ifdef VOLT_FORM_VARIANT\ntemplate <class U> struct vsize<U, typename when<(std::variant_size<U>::value > 0)>::type> { enum { v = std::variant_size<U>::value }; };\ntemplate <__SIZE_TYPE__ I, class U> struct valt<I, U, typename when<(std::variant_size<U>::value > I)>::type> { typedef typename std::variant_alternative<I, U>::type type; };\n#endif\n}\n";
 // ...and the rest, of type x with its type arguments a0, a1...: optional-like, contiguous
-val CPP_FORM_PROBE: str = "template <class U> char (&opt(typename volt_form::when<__is_same(__decay(__decltype(*volt_lv<U>())), a0) && __is_constructible(U, const a0 &) && __is_constructible(U)>::type *, char (*)[sizeof(volt_lv<U>() ? 1 : 0)]))[2];\ntemplate <class U> char opt(...);\ntemplate <class U> char (&seq(typename volt_form::when<__is_same(__remove_cv(__remove_pointer(__decltype(volt_lv<U>().data()))), __remove_cv(a0))>::type *, char (*)[sizeof(volt_lv<U>().size())]))[2];\ntemplate <class U> char seq(...);\nenum {\n    o = sizeof(opt<x>(0, 0)) == 2,\n    s = sizeof(seq<x>(0, 0)) == 2,\n    v = __is_trivially_copyable(x) && sizeof(x) <= 2 * sizeof(void *),\n    fl = __is_constructible(x, __remove_cv(a0) *, __SIZE_TYPE__),\n    fr = __is_constructible(x, __remove_cv(a0) *, __remove_cv(a0) *),\n    t = volt_form::tsize<x>::v,\n    w = volt_form::vsize<x>::v,\n";
+val CPP_FORM_PROBE: str = "template <class U> char (&opt(typename volt_form::when<__is_same(__decay(__decltype(*volt_lv<U>())), a0) && __is_constructible(U, const a0 &) && __is_constructible(U)>::type *, char (*)[sizeof(volt_lv<U>() ? 1 : 0)]))[2];\ntemplate <class U> char opt(...);\ntemplate <class U> char (&seq(typename volt_form::when<__is_same(__remove_cv(__remove_pointer(__decltype(volt_lv<U>().data()))), __remove_cv(a0))>::type *, char (*)[sizeof(volt_lv<U>().size())]))[2];\ntemplate <class U> char seq(...);\ntemplate <class U> char (&emp(char (*)[sizeof(volt_lv<U>().empty() ? 1 : 1)]))[2];\ntemplate <class U> char emp(...);\nenum {\n    o = sizeof(opt<x>(0, 0)) == 2,\n    s = sizeof(seq<x>(0, 0)) == 2,\n    e = sizeof(emp<x>(0)) == 2,\n    v = __is_trivially_copyable(x) && sizeof(x) <= 2 * sizeof(void *),\n    fl = __is_constructible(x, __remove_cv(a0) *, __SIZE_TYPE__),\n    fr = __is_constructible(x, __remove_cv(a0) *, __remove_cv(a0) *),\n    t = volt_form::tsize<x>::v,\n    w = volt_form::vsize<x>::v,\n";
+
+// what the probes include besides the import's headers, as CPP_PROBE_HEAD and CPP_FORM_HEAD do (so
+// it's precompiled with them)
+val CPP_HEAD_INCLUDES: str = "#include <cstddef>\n#include <functional>\n#include <iterator>\n#include <new>\n#include <stdint.h>\n#include <string>\n#include <utility>\n#include <vector>\n#if __cplusplus >= 201103L\n#include <cstdint>\n#include <type_traits>\n#endif\n#if __cplusplus >= 201703L\n#include <string_view>\n#include <variant>\n#endif\n";
+
+// before a probe: the import's headers precompiled, in inst_args, so each parse a probe takes reads
+// only its own text (nlohmann's json.hpp takes seconds, and an import can ask eight times). The file
+// is kept in Volt's cache by what it includes and how; clang finds it out of date when a header
+// changed (validate-system-headers: a library's too), and it's made again. Without one (no cache, a
+// module, headers clang can't save) inst_src is still the headers, read by each parse
+attach fn probe_head(this: cpp_gen&) -> void {
+    if (this.head_asked) {
+        return;
+    }
+    this.head_asked = true;
+    val base = cache_base();
+    if (this.inst_args.len < 2 || base.as_str() == "/tmp/volt-cache" || !this.inst_src.as_str().starts_with("#include ")) {
+        return;
+    }
+    for (a) in this.inst_args.items() {
+        if (starts_with(a, "-fmodule")) {
+            return;
+        }
+    }
+    var text = copy this.inst_src;
+    text.append(CPP_HEAD_INCLUDES);
+    var args = copy this.inst_args;
+    put(&args, "-Xclang");
+    put(&args, "-fmodules-validate-system-headers");
+    var key = copy text;
+    for (v&) in libclang_view(true).items() {
+        key.append(v.as_str());
+        key.push(' ');
+    }
+    for (a) in args.items() {
+        key.append(a);
+        key.push(' ');
+    }
+    key.append(cx_str(clang::clang_getClangVersion()).as_str());
+    val dir = fmt("{}/cpp-headers", copy base);
+    var path = std::fmt::format("{}/{:x}.pch", dir.as_str(), std::digest::fnv1a(key.as_str()));
+    var with = copy args;
+    put(&with, "-include-pch");
+    put(&with, this.c.intern(copy path));
+    for (round) in 0..2 {
+        if (round == 1 || !std::fs::exists(path.as_str())) {
+            if (!save_headers(text.as_str(), &args, dir.as_str(), path.as_str())) {
+                return;
+            }
+        }
+        // (an empty probe: is it one clang takes?)
+        val main = "volt_cpp_inst.cpp";
+        var tu = clang_parse_opts(main, "", &with, 0);
+        if (tu.tu != null && tu.first_error() == null) {
+            this.inst_tu = move tu;
+            this.inst_src = {};
+            this.inst_args = move with;
+            this.inst_opts = 0;
+            return;
+        }
+    }
+}
+
+// how many precompiled headers Volt's cache keeps: past it, all of them go
+val MAX_PCH: usize = 32;
+
+// text's headers precompiled at path (in dir); false when they can't be
+fn save_headers(text: str, args: std::vec<str>&, dir: str, path: str) -> bool {
+    std::fs::create_dir_all(dir) catch |e| { return false; };
+    val had = std::fs::list_dir(dir) catch |e| { return false; };
+    if (had.len >= MAX_PCH) {
+        for (f&) in had.items() {
+            if (ends_with(f.as_str(), ".pch")) {
+                std::fs::remove_file(fmt2("{}/{}", S(dir), copy *f).as_str()) catch |e| {};
+            }
+        }
+    }
+    var as_header = copy *args;
+    for (a&) in as_header.items() {
+        if (*a == "c++") {
+            *a = "c++-header";
+        }
+    }
+    // CXTranslationUnit_ForSerialization
+    val tu = clang_parse_opts("volt_cpp_headers.hpp", text, &as_header, 16);
+    if (tu.tu == null || tu.first_error() != null) {
+        return false;
+    }
+    // (by rename, so a build running alongside never reads half a file)
+    var part = std::fmt::format("{}.{}.part", path, process_id());
+    if (clang::clang_saveTranslationUnit(tu.tu, part.c_str(), 0) != 0) {
+        std::fs::remove_file(part.as_str()) catch |e| {};
+        return false;
+    }
+    std::fs::rename(part.as_str(), path) catch |e| {
+        std::fs::remove_file(part.as_str()) catch |x| {};
+        return false;
+    };
+    return true;
+}
+
+// the text a probe of context k starts with: its headers', or nothing when they're precompiled
+attach fn cpp_probe_src(this: checker&, k: usize) -> std::string {
+    val x = this.cpp_ctxs.at(k);
+    if (x.gen.inst_args.len == 0) {
+        x.gen.inst_src = copy x.src;
+        x.gen.inst_args = copy x.args;
+    }
+    x.gen.probe_head();
+    return copy x.gen.inst_src;
+}
 
 // the C++ context namespace ns (or one it's in) has, by its index: its import's, or the one a
 // clang-typed @cpp made for its own namespace when there was no import (cpp_typed_by_clang). So
@@ -8998,7 +9297,7 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
         i += 1;
     }
     val pname = fmt("volt_probe_{}", unum(n));
-    var text = copy this.cpp_ctxs.at(k).src;
+    var text = this.cpp_probe_src(k);
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_FN_CAST);
     text.append(this.cpp_mirror_decls().as_str());
@@ -9013,8 +9312,7 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     val main = "volt_cpp_call.cpp";
     val x = this.cpp_ctxs.at(k);
     if (x.probe.tu == null || !x.probe.reparse(main, text.as_str())) {
-        // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse: the headers once
-        x.probe = clang_parse_opts(main, text.as_str(), &x.args, 260);
+        x.probe = clang_parse_opts(main, text.as_str(), &x.gen.inst_args, x.gen.inst_opts);
     }
     val tu = &x.probe;
     val errs = tu.errors_text(main);
@@ -9076,12 +9374,13 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     } else {
         g.unnamed_as = fmt("std::remove_reference<decltype({})>::type", copy unit_expr);
     }
-    if (g.inst_args.len == 0) {
-        g.inst_src = copy this.cpp_ctxs.at(k).src;
-        g.inst_args = copy this.cpp_ctxs.at(k).args;
-    }
     g.instancing = true;
     g.inst_any = true;
+    g.note_defaults(clang::clang_getCursorResultType(fc));
+    val taken = params_of(fc);
+    for (c&) in taken.items() {
+        g.note_defaults(clang::clang_getNonReferenceType(clang::clang_getCursorType(*c)));
+    }
     val r = g.result(rt, &none);
     g.unnamed_as = {};
     var why: std::string? = null;
@@ -9113,6 +9412,13 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
         val a = g.param(pt, an.as_str(), j, &none);
         if (a == null && why == null) {
             why = fmt("{} has no Volt form yet", type_spelling(pt));
+            val hc = g.handle_of(pt);
+            if (hc) {
+                val tr = g.traits.get(hc.as_str());
+                if (tr != null && !tr->copyable && !tr->movable) {
+                    why = fmt("{} can't be copied or moved, so it isn't passed by value: pass a reference to it (&x)", type_spelling(pt));
+                }
+            }
         }
         if (a) {
             if (j > 0) {
@@ -9265,14 +9571,14 @@ attach fn cpp_range(this: checker&, t: u32, span: span) -> compile_error!bool {
     }
     // the iterators' sizes, and whether Volt can hold them
     val x = this.cpp_ctxs.at(k);
-    var text = copy x.src;
+    var text = this.cpp_probe_src(k);
     text.append(CPP_PROBE_HEAD);
     text.append("namespace volt_range_q {\n");
     text.append(fmt2("typedef volt_range_of<{} >::it it;\ntypedef volt_range_of<{} >::end end;\n", S(q), S(q)).as_str());
     text.append("enum {\n    ok = __is_trivially_copyable(it) && __is_trivially_destructible(it) && __is_trivially_copyable(end) && __is_trivially_destructible(end) && __alignof(it) <= 8 && __alignof(end) <= 8,\n    wide = __alignof(it) > 8 || __alignof(end) > 8,\n    newer = __cplusplus >= 201703L,\n    si = sizeof(it),\n    se = sizeof(end),\n};\n}\n");
     val main = "volt_cpp_call.cpp";
     if (x.probe.tu == null || !x.probe.reparse(main, text.as_str())) {
-        x.probe = clang_parse_opts(main, text.as_str(), &x.args, 260);
+        x.probe = clang_parse_opts(main, text.as_str(), &x.gen.inst_args, x.gen.inst_opts);
     }
     val errs = x.probe.errors_text(main);
     if (errs) {
@@ -9692,7 +9998,7 @@ attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried
         put(&hs, move h);
     }
     expr.push(')');
-    val made = this.cpp_instance_on(k, expr.as_str(), &types, rv != null, macro, tried, by_value, span) catch |e| {
+    val made = this.cpp_instance_text(k, expr.as_str(), &types, holes, args, rv != null, macro, tried, by_value, span) catch |e| {
         return this.cpp_cast_failed(e, args, &hs);
     };
     var cands: std::vec<u32> = {};
@@ -9704,6 +10010,31 @@ attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried
         this.lsp_fn_use_as(made, null, span, name);
     }
     return r;
+}
+
+// cpp_instance_on for a call of args (their holes from first): a cstr is C++'s const char *, and when
+// no overload takes that, its char * (as a declared fn's parameter takes it: std::to_chars(buf, end, n))
+attach fn cpp_instance_text(this: checker&, k: usize, expr: str, types: std::vec<u32>&, first: usize, args: std::vec<expr>&, recv: bool, value: bool, tried: bool, by_value: u32?, span: span) -> compile_error!u32 {
+    val made = this.cpp_instance_on(k, expr, types, recv, value, tried, by_value, span) catch |e| {
+        var chars = S(expr);
+        for (j) in 0..args.len {
+            val t = *types.at(first + j);
+            var lit = false;
+            match (args.at(j).kind) {
+                .STR(s) => { lit = true; },
+                default => {},
+            }
+            if (!lit && (t == CSTR || (this.t.opt_inner(t) ?? VOID) == CSTR)) {
+                val hole = fmt("{{{}}}", unum(@cast<u64>(first + j)));
+                chars = replace_all(chars.as_str(), hole.as_str(), fmt("(char *)({})", copy hole).as_str());
+            }
+        }
+        if (chars.as_str() == expr) {
+            return e;
+        }
+        return this.cpp_instance_on(k, chars.as_str(), types, recv, value, tried, by_value, span) catch |e2| { return e; };
+    };
+    return made;
 }
 
 // cpp_instance for a call on a receiver of struct type by_value (null: none): a method only an

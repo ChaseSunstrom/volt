@@ -3919,7 +3919,7 @@ attach fn import_outside(this: lg&) -> void {
 // own runtime is strong on Windows: GNU ld for PE leaves the program object's references to another
 // object's weak definitions undefined (lld resolves them)
 fn llvm_runtime_c(chk: checker&, hdr: std::vec<str>&, runtime: bool) -> std::string {
-    var out = S("");
+    var out = S(chk.c_first);
     if (runtime) {
         out.append("#ifdef _WIN32\n#define VOLT_RT_LINKAGE\n#else\n#define VOLT_RT_LINKAGE __attribute__((weak))\n#endif\n");
     } else {

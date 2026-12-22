@@ -2893,6 +2893,7 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     g.type_defs();
     var files: std::vec<c_file> = {};
     var h = S("// volt.h: what every part of the program needs: the runtime prelude, C headers, the types,\n// and the declarations of every function and global\n");
+    h.append(this.c_first);
     if (!this.opts.release) {
         h.append("#define VOLT_DEBUG_ALLOC 1\n");
     }

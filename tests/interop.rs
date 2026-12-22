@@ -1999,15 +1999,6 @@ fn cpp_derive_any() {
     // with or without RTTI
     let e = Env::new("cpp-derive-any");
     let want = "31 10 701 140 4\ncopy 1031 1001\nsummer 1001 gone\n7 summer\nsink 109 top 5\nmid -1 plain true\nsame 1 summer\npassed 1031 summer\nsummer 1001 gone\nsummer 1 gone\n";
-    // macOS x86-64 (the job's own LLVM with Apple's libc++): v.push_back on the std::vector a
-    // virtual is handed misses its instance (T-0660): reported, not failed, until that's fixed
-    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        let o = e.voltc(&["run", "cpp_derive2.volt", "--backend", "c"]);
-        if !o.status.success() {
-            common::known_failure("cpp_derive_any: fails on macOS x86-64 (T-0660)", &String::from_utf8_lossy(&o.stderr));
-            return;
-        }
-    }
     for backend in ["c", "llvm"] {
         assert_eq!(ok(e.voltc(&["run", "cpp_derive2.volt", "--backend", backend]), "voltc run cpp_derive2.volt"), want, "C++ derive, any types ({backend})");
     }
@@ -3052,6 +3043,8 @@ fn cpp_leftout() {
     let shown = Command::new(&e.voltc).args(["check", "cpp_leftout.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let src = String::from_utf8_lossy(&shown.stderr);
     assert!(src.contains("@cpp_handle(\"lo::vec8\")") && src.contains("@cpp_handle(\"lo::guarded\")") && !src.contains("a field's type isn't one Volt can use") && !src.contains("attach fn delete(this: session&"), "vec8 and guarded handles (no partial struct), session never deleted by Volt: {src}");
+    // a handle class's field with no form as a result says so, with the way to it
+    assert!(src.contains("// left out: field lo::vec8::v (float[8] has no Volt form as a result; @cpp reads it)"), "vec8's array field: {src}");
     // below C++17 there's no aligned new: left out, saying so
     let shown = Command::new(&e.voltc).args(["check", "cpp_leftout14.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let err = String::from_utf8_lossy(&shown.stderr);
@@ -3246,5 +3239,180 @@ fn libraries_link_after_archives() {
             .unwrap();
         ok(o, &format!("{name} build with --as-needed"));
         assert_eq!(ok(Command::new(&exe).output().unwrap(), &format!("{name}'s program")), "42\n");
+    }
+}
+
+#[test]
+fn c_libs() {
+    // C libraries as installed: SQLite's queries and callbacks, zlib's round trip through a macro
+    // that calls its function, libcurl's varargs; one that isn't installed is skipped
+    let e = Env::new("c-libs");
+    let libs = [
+        ("sqlite3.h", "libs/sqlite3.volt", "-lsqlite3", "true\ntrue\ntrue\nname=ann n=1\nname=bo n=11\n2 rows\n12 6 bo\ntrue\n"),
+        ("zlib.h", "libs/zlib.volt", "-lz", "true\ntrue\ntrue 39\ntrue\nvolt volt volt volt volt volt volt volt true\ntrue\n"),
+        ("curl/curl.h", "libs/curl.volt", "-lcurl", "true\ntrue\ntrue\ntrue Unsupported protocol\nexample.com\n"),
+    ];
+    for (header, file, lib, want) in libs {
+        // (Debian keeps curl's in its target's directory)
+        if !installed(header) && !installed(&format!("{}-linux-gnu/{header}", std::env::consts::ARCH)) {
+            eprintln!("skipped {file}: {header} isn't installed");
+            continue;
+        }
+        for backend in ["c", "llvm"] {
+            assert_eq!(ok(e.voltc(&["run", file, "--backend", backend, "--cc", lib]), file), want, "{file} ({backend})");
+        }
+    }
+}
+
+#[test]
+fn c_header_mistake() {
+    // a mistake in a header's inline function, which the import reads past: the C compiler's error
+    // is the header's, and voltc says so instead of calling it a bug of its own
+    let e = Env::new("c-mistake");
+    std::fs::write(e.dir.join("half.h"), "static inline int half(int x) { return x / two; }\n").unwrap();
+    std::fs::write(e.dir.join("half.volt"), "use std::io;\nuse { \"half.h\" } as h;\nfn main() -> void { std::println(\"{}\", h::half(4)); }\n").unwrap();
+    for backend in ["c", "llvm"] {
+        let o = e.voltc(&["run", &e.path("half.volt"), "--backend", backend]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("can't compile a header the program imports: ") && err.contains("half.h:1") && !err.contains("voltc bug"), "{backend}: {err}");
+    }
+}
+
+#[test]
+fn cpp_std_alone() {
+    // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
+    // to_chars writes into a char array a cstr would hide the constness of
+    let e = Env::new("cpp-std-alone");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), "4 1234\nC\ntrue\n", "C++ headers alone ({backend})");
+    }
+}
+
+#[test]
+fn cpp_cxx_flags() {
+    // $CXX's own words reach the import too: the C++ library -stdlib= names is the one read, wrapped
+    // and linked, and a -D holds in the headers (the struct's size)
+    let e = Env::new("cpp-cxx-flags");
+    let run = |cxx: Option<&str>| e.voltc_cxx(&["run", "cpp_cxx_flags.volt"], cxx);
+    if !cfg!(any(target_os = "macos", windows)) {
+        assert_eq!(ok(run(None), "voltc run cpp_cxx_flags.volt"), "libstdc++ 1\n123\n");
+    }
+    assert!(ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2").ends_with("+ 2\n123\n"));
+    let clang = common::llvm_tool("clang++");
+    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped libc++: {clang} -stdlib=libc++ has no headers");
+        return;
+    }
+    assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    // a C++ library named in place of the compiler's own is the only one read, not one of two
+    if cfg!(target_os = "linux") {
+        let said = Command::new(&clang).args(["-stdlib=libc++", "-E", "-v", "-x", "c++", "/dev/null"]).output().unwrap();
+        let said = String::from_utf8_lossy(&said.stderr).into_owned();
+        let dir = said.lines().map(str::trim).find(|l| l.ends_with("c++/v1")).expect("libc++'s directory");
+        std::fs::write(e.dir.join("one.hpp"), "#include <vector>\n#if __has_include(<bits/c++config.h>)\n#error libstdc++ is here too\n#endif\ninline int one() { return 1; }\n").unwrap();
+        std::fs::write(e.dir.join("one.volt"), "use cpp { \"one.hpp\" } as cpp;\nfn main() -> void { val x = cpp::one(); }\n").unwrap();
+        ok(e.voltc_cxx(&["check", &e.path("one.volt")], Some(&format!("{clang} -nostdinc++ -isystem {dir}"))), "with clang++ -nostdinc++ -isystem DIR");
+    }
+}
+
+#[test]
+fn cpp_header_changed() {
+    // an import's probes read its headers precompiled once (kept in Volt's cache): a header that
+    // changes is read again, by the same program
+    let e = Env::new("cpp-changed");
+    let cache = e.path("cache");
+    std::fs::write(e.dir.join("p.volt"), "use std::io;\nuse cpp { \"p.hpp\" } as p;\nfn main() -> void {\n    val b = p::pick::Box<i32>::new(4);\n    std::println(\"{}\", b.twice());\n}\n").unwrap();
+    for k in [2, 3] {
+        std::fs::write(e.dir.join("p.hpp"), format!("#include <vector>\nnamespace pick {{ template <class T> class Box {{ T v; public: Box(T x) : v(x) {{}} T twice() const {{ return v * {k}; }} }}; }}\n")).unwrap();
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").arg(e.path("p.volt")).arg("--std").arg(Path::new(ROOT).join("std")).env("VOLT_CACHE", &cache);
+        assert_eq!(ok(c.output().unwrap(), "voltc run p.volt"), format!("{}\n", 4 * k), "times {k}");
+    }
+}
+
+#[test]
+fn cpp_enum_again() {
+    // enumerators with a value an earlier one has (color::first = red): constants of that one, so
+    // the enum has a variant per value and a match over it is whole
+    let e = Env::new("cpp-enum-again");
+    let want = "red true blue\nred of 3\n4 true\nblue ON\n7 large\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_enum_again.volt", "--backend", backend]), "voltc run cpp_enum_again.volt"), want, "enumerators sharing a value ({backend})");
+    }
+}
+
+#[test]
+fn imported_headers_are_deps() {
+    // the program's own headers an import read, the ones they include too, are in OUT.deps, so a
+    // build tool (bolt) remakes the program when one changes; the system's aren't
+    let e = Env::new("header-deps");
+    std::fs::create_dir_all(e.dir.join("inc")).unwrap();
+    std::fs::write(e.dir.join("v.h"), "#include <stdio.h>\n#include \"inner.h\"\nstatic inline int v(void) { return INNER; }\n").unwrap();
+    std::fs::write(e.dir.join("inner.h"), "#include <from_flag.h>\n#define INNER 1\n").unwrap();
+    std::fs::write(e.dir.join("inc/from_flag.h"), "#define FLAGGED 1\n").unwrap();
+    std::fs::write(e.dir.join("w.hpp"), "#include <vector>\n#include \"deep.hpp\"\ninline int w() { return deep(); }\n").unwrap();
+    std::fs::write(e.dir.join("deep.hpp"), "#pragma once\ninline int deep() { return 2; }\n").unwrap();
+    std::fs::write(e.dir.join("main.volt"), "use std::io;\nuse { \"v.h\" } as c;\nuse cpp { \"w.hpp\" } as cpp;\nfn main() -> void { std::println(\"{} {}\", c::v(), cpp::w()); }\n").unwrap();
+    for backend in ["c", "llvm"] {
+        let exe = e.path(&format!("prog-{backend}{}", std::env::consts::EXE_SUFFIX));
+        ok(e.voltc(&["build", &e.path("main.volt"), "--backend", backend, "--cc", &format!("-I{}", e.path("inc")), "-o", &exe]), "voltc build main.volt");
+        assert_eq!(ok(Command::new(&exe).output().unwrap(), "main.volt's program"), "1 2\n");
+        let deps = std::fs::read_to_string(format!("{exe}.deps")).expect("OUT.deps");
+        let mut names: Vec<_> = deps.lines().map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["deep.hpp", "from_flag.h", "inner.h", "v.h", "w.hpp"], "{backend}: {deps}");
+        assert!(deps.lines().all(|l| Path::new(l).is_absolute()), "{deps}");
+    }
+}
+
+#[test]
+fn cpp_default_between() {
+    // a class template's default argument on a declaration that's neither the first (a friend) nor
+    // the definition, as libc++ 19 has std::vector's: its instances are the template's
+    let e = Env::new("cpp-default-between");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_default_between.volt", "--backend", backend]), "voltc run cpp_default_between.volt"), "15 4\n8\n1.5 8\n12 12\n", "{backend}");
+    }
+}
+
+#[test]
+fn cpp_array_fields() {
+    // array members (numbers, text, enums, pointers, classes, arrays of arrays) are the Volt
+    // struct's fields, in a class and in a class template
+    let e = Env::new("cpp-array-fields");
+    let want = "97 2 60 9\nBLUE 8 5\n84\n1.25 120 8\n15 98\nn 6\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_array_fields.volt", "--backend", backend]), "voltc run cpp_array_fields.volt"), want, "{backend}");
+    }
+}
+
+#[test]
+fn cpp_matrix() {
+    // a class with data() and size() that isn't a container (Eigen's matrices) is held by handle,
+    // its shape and methods kept, where it came back as a std::vec of its numbers
+    let e = Env::new("cpp-matrix");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_matrix.volt", "--backend", backend]), "voltc run cpp_matrix.volt"), "2 3 6 3\n3 2 5\n5\n3 3\n", "{backend}");
+    }
+}
+
+#[test]
+fn cpp_derive7() {
+    // virtual methods called name and drop, which the fns the import makes a subclass from were
+    // called too ("'part_volt_name' is overloaded")
+    let e = Env::new("cpp-derive7");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_derive7.volt", "--backend", backend]), "voltc run cpp_derive7.volt"), "bolt 21 7\npart 3 2\n", "{backend}");
+    }
+}
+
+#[test]
+fn cpp_use_field() {
+    // a public field of an instance whose members are worked out per use (a std::map's pair) has a
+    // getter too, as a declared class's field has: kv.first(), and kv.first as before
+    let e = Env::new("cpp-use-field");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_use_field.volt", "--backend", backend]), "voltc run cpp_use_field.volt"), "ann 30\nbo 4\nann 30\nbo 4\n", "{backend}");
     }
 }

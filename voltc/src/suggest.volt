@@ -246,6 +246,12 @@ attach fn unknown(this: checker&, span: span, what: str, ns: u32, p: path&, loca
             return with_fix(helped, fmt("change to '{}'", copy below), { file: span.file, lo: span.lo, hi: at.hi }, copy below);
         }
     }
+    if ((from ?? 0) != 0) {
+        val why = this.c_why(from ?? 0, missing) ?? "";
+        if (why.len > 0) {
+            return with_help(fail(span, fmt2("unknown {} '{}'", S(what), S(missing))), S(why));
+        }
+    }
     val e = fail(span, fmt2("unknown {} '{}'", S(what), S(missing)));
     if (p.segs.len == 1) {
         // another language's name for it (int, printf)

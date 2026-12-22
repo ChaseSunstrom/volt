@@ -1007,8 +1007,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -1069,8 +1072,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -1176,8 +1182,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -1361,8 +1370,9 @@ fn fresh_dir() -> std::string {
     return dir;
 }
 
-// OUT.deps: the files other than the Volt sources that out was made from (what use rust and the
-// like read), one a line, for a build tool deciding whether to remake out; none: no file
+// OUT.deps: the files other than the Volt sources that out was made from (the C and C++ headers it
+// imports, but the system's, and what use rust and the like read), one a line, for a build tool
+// deciding whether to remake out; none: no file
 fn write_deps(out: str, deps: std::vec<std::string>&) -> void {
     var f = S(out);
     f.append(".deps");
@@ -1420,17 +1430,34 @@ fn cc(src: str, out: str, c: cli&, object: bool) -> void {
     cc_run(&inputs, out, c, object);
 }
 
-// whether the program links the C++ library for its C++ imports: not when $CXX says -nostdlib++ or
-// -nostdlib (no C++ library, or a bare-metal C++), where the wrapper units bring new and delete
-fn links_cxx_lib() -> bool {
+// the C++ library a program with C++ imports links, $CXX's (a clang $CC takes -lstdc++ for the
+// system's own, libc++ on macOS): none when $CXX says -nostdlib++ or -nostdlib (no C++ library, or
+// a bare-metal C++), where the wrapper units bring new and delete
+fn cxx_lib() -> std::string? {
     var argv: std::vec<str> = {};
     cxx_command(&argv);
+    var libcxx = false;
     for (a&) in argv.items() {
         if (*a == "-nostdlib++" || *a == "-nostdlib") {
-            return false;
+            return null;
+        }
+        libcxx = libcxx || *a == "-stdlib=libc++";
+    }
+    if (!libcxx) {
+        return S("-lstdc++");
+    }
+    // (Linux: the file $CXX links, a script that brings libc++abi too; $CC might find a bare .so)
+    comptime if (@cfg("os", "linux")) {
+        put(&argv, "-print-file-name=libc++.so");
+        val r = std::process::capture(argv.items(), "") catch |e| {
+            return S("-lc++");
+        };
+        val path = r.out.as_str().trim();
+        if (r.code == 0 && path.contains("/")) {
+            return S(path);
         }
     }
-    return true;
+    return S("-lc++");
 }
 
 // the imports' own objects: a C++ unit per standard, and a C unit per standard Volt's C can't
@@ -2044,6 +2071,11 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
         }
         if (msg.contains("ld returned") || msg.contains("linker command failed")) {
             die(fmt("linking {} failed (the linker's errors are above): a C library or extern function may be missing; if not, this is a voltc bug", S(out)));
+        }
+        // (one in the body of a header's inline function, which the import reads past)
+        val (place, what) = first_error(msg).split_once(": ") ?? ("", "");
+        if (place.contains(".h:")) {
+            die(fmt("the C compiler can't compile a header the program imports: {} (above)", S(place)));
         }
         die(fmt("the C compiler failed on {} (this is a voltc bug)", S(*inputs.at(0))));
     }

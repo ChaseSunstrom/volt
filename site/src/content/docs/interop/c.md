@@ -89,16 +89,25 @@ How C's types come in:
 
 A struct Volt can only partly read still works: voltc asks libclang for its size, alignment and
 field offsets, and skips what it can't name. What's left C's: a `long double` member, an `_Atomic`
-struct (C may pad it to a size its atomics take), a `_BitInt` over 128 bits, `_Float32x` and the
-like, and a type the parser can't read (`__typeof__(...)`).
+struct (C may pad it to a size its atomics take), a `_BitInt` over 128 bits, and `_Float32x` and
+the like. A C name that's a Volt keyword gets a `_` after it: a member `in` is `in_`, a function
+`match` is `match_`.
 
 ### Constants and variables
 
-A numeric or string `#define` is a constant (a string one is a `str`: adjacent literals joined,
-escapes decoded). A `#define` naming a variable is that variable (macOS's
-`#define stderr __stderrp`), and one that's a call of a header function is a value of its result
-type, which C works out each time it's read (Windows' `#define stdout (__acrt_iob_func(1))`):
-`c::stdout` is a `FILE*` everywhere, though it can't be assigned.
+A `#define` comes in as what its text is in C:
+
+- a constant, with C's value and type, when it's one: a number, a character, an expression of them,
+  a cast, `sizeof`, another macro's call (`#define FOURCC MAKE4('N', 'V', '1', '2')`). A string is a
+  `str`: adjacent literals joined, escapes decoded.
+- the function, variable or type it names (macOS's `#define stderr __stderrp`, Windows'
+  `#define MessageBox MessageBoxA`).
+- anything else with a value (`errno`, `stdout`, `NULL`, a call, a pointer) is read by C each time
+  it's used, and one that's a place in C can be assigned (`c::errno = 0`), unless it's a struct. So
+  are a header's own `static` variables; a `const` one of a constant value is a constant.
+
+One that's none of these (a statement, half an expression, nothing at all) isn't there, and the
+error for its name says why.
 
 Every `typedef` is a type name you can write: `c::size_t`, `c::pthread_t`, a pointer typedef like
 Node-API's `napi_env`, a function-pointer typedef (a callback type), or a struct's second name. A

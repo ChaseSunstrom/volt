@@ -63,11 +63,16 @@ fn libclang_tool(name: str) -> std::string {
 
 // where libclang's own headers (stddef.h, stdarg.h...) are: $VOLT_CLANG_RESOURCE_DIR, else what
 // libclang's clang says with -print-resource-dir (libclang doesn't always find them from where it's
-// installed)
+// installed). Asked once a process
+var resource_dir: std::string? = null;
+
 fn clang_resource_dir() -> std::string? {
     val env = std::process::env("VOLT_CLANG_RESOURCE_DIR");
     if (env) {
         return S(env);
+    }
+    if (resource_dir != null) {
+        return copy resource_dir;
     }
     val clang = libclang_tool("clang");
     val argv: str[2] = { clang.as_str(), "-print-resource-dir" };
@@ -81,6 +86,7 @@ fn clang_resource_dir() -> std::string? {
     while (out.len() > 0 && (*out.bytes.at(out.len() - 1) == '\n' || *out.bytes.at(out.len() - 1) == ' ')) {
         out.bytes.pop();
     }
+    resource_dir = copy out;
     return out;
 }
 
@@ -108,17 +114,18 @@ fn clang_sysroot() -> std::string? {
     return out;
 }
 
-// Windows: libclang's own target is MSVC's, with MSVC's headers, but the program's C and C++ are
-// compiled by MinGW's gcc or llvm-mingw's clang (libstdc++ or libc++, the GNU ABI), so libclang
-// parses for that compiler's target, with its include directories; found once a process each
+// the program's C and C++ are $CC's and $CXX's: another target than libclang's own on Windows (MSVC's,
+// with MSVC's headers, where they're MinGW's gcc or llvm-mingw's clang), and on Linux maybe another
+// C++ library than the newest gcc's (an older g++'s, clang++ -stdlib=libc++) or a cross compiler's. So
+// libclang parses for that compiler's target, with its include directories; found once a process each
 var c_view: std::vec<std::string> = {};
 var cxx_view: std::vec<std::string> = {};
 
-// compiler_view of $CXX (cxx) or $CC, found once a process, on Windows; nothing elsewhere. What
+// compiler_view of $CXX (cxx) or $CC, found once a process, on Windows and Linux; nothing elsewhere. What
 // libclang parses with, and so what clang++ precompiles a module it reads with (module_pcm)
 fn libclang_view(cxx: bool) -> std::vec<std::string> {
     var view: std::vec<std::string> = {};
-    comptime if (@cfg("os", "windows")) {
+    comptime if (@cfg("os", "windows") || @cfg("os", "linux")) {
         if (cxx) {
             if (cxx_view.len == 0) {
                 cxx_view = compiler_view(true);
@@ -136,7 +143,8 @@ fn libclang_view(cxx: bool) -> std::vec<std::string> {
 
 // what libclang adds to see what $CC (or, cxx, $CXX) sees: --target=its triple, its C++ library's
 // directories ahead of libclang's own headers and its C library's after them (its own builtin
-// headers are libclang's to give), the defaults off. Empty when the compiler doesn't answer
+// headers are libclang's to give), the defaults off, and what the command itself defines (CXX="c++
+// -DNDEBUG"). Empty when the compiler doesn't answer
 fn compiler_view(cxx: bool) -> std::vec<std::string> {
     var view: std::vec<std::string> = {};
     // the compiler's library directories even when it's told to leave them out (-nostdinc++): libclang
@@ -151,37 +159,40 @@ fn compiler_view(cxx: bool) -> std::vec<std::string> {
         c_command(&given);
     }
     var argv: std::vec<str> = {};
+    var bare = false;
     for (a&) in given.items() {
-        if (!(*a == "-nostdinc++" || *a == "-nostdinc")) {
+        if (*a == "-nostdinc++" || *a == "-nostdinc") {
+            bare = true;
+        } else {
             put(&argv, *a);
         }
     }
-    var ask = copy argv;
-    put(&ask, "-dumpmachine");
-    val m = std::process::capture(ask.items(), "") catch |e| {
-        return view;
-    };
-    if (m.code != 0) {
-        return view;
+    val flags = preprocessor_flags(&given);
+    // (told of another in its place, -nostdinc++ -isystem DIR: that one alone)
+    var other = false;
+    for (f) in flags.items() {
+        val dir = if (starts_with(f, "-I")) f[2..f.len] else f;
+        other = other || (bare && std::fs::exists(fmt("{}/vector", S(dir)).as_str()));
     }
-    put(&view, fmt("--target={}", S(m.out.as_str().trim())));
-    put(&view, S("-nostdlibinc"));
-    put(&view, S("-nostdinc++"));
-    // `cc -E -v -x c -` on no input lists the directories between these lines, one a line
-    var list = copy argv;
-    put(&list, "-E");
-    put(&list, "-v");
-    put(&list, "-x");
-    put(&list, lang);
-    put(&list, "-");
-    val r = std::process::capture(list.items(), "") catch |e| {
+    // `cc -E -v -x c -` on no input names its target, and lists the directories between these lines,
+    // one a line
+    put(&argv, "-E");
+    put(&argv, "-v");
+    put(&argv, "-x");
+    put(&argv, lang);
+    put(&argv, "-");
+    val r = std::process::capture(argv.items(), "") catch |e| {
         return view;
     };
+    var target = "";
+    var dirs: std::vec<std::string> = {};
     var inside = false;
     val lines = r.err.as_str().lines();
     for (line) in lines.items() {
         val l = line.trim();
-        if (starts_with(l, "#include <...> search starts here")) {
+        if (starts_with(l, "Target: ")) {
+            target = l[8..l.len];
+        } else if (starts_with(l, "#include <...> search starts here")) {
             inside = true;
         } else if (starts_with(l, "End of search list")) {
             inside = false;
@@ -196,13 +207,34 @@ fn compiler_view(cxx: bool) -> std::vec<std::string> {
             }
             val d = dir.as_str();
             if (contains(d, "/c++")) {
-                put(&view, S("-isystem"));
-                put(&view, copy dir);
+                if (other) {
+                    continue; // (its -isystem is among the flags)
+                }
+                put(&dirs, S("-isystem"));
+                put(&dirs, copy dir);
             } else if (!contains(d, "/lib/gcc/") && !contains(d, "/lib/clang/")) {
-                put(&view, S("-idirafter"));
-                put(&view, copy dir);
+                put(&dirs, S("-idirafter"));
+                put(&dirs, copy dir);
             }
         }
+    }
+    if (r.code != 0 || target.len == 0 || dirs.len == 0) {
+        return view;
+    }
+    put(&view, fmt("--target={}", S(target)));
+    for (k) in 1..given.len {
+        val a = *given.at(k);
+        if (a == "-m32" || a == "-m64" || a == "-mx32") {
+            put(&view, S(a)); // (gcc -m32 still names its 64-bit target)
+        }
+    }
+    put(&view, S("-nostdlibinc"));
+    put(&view, S("-nostdinc++"));
+    for (f) in flags.items() {
+        put(&view, S(f));
+    }
+    for (d&) in dirs.items() {
+        put(&view, copy *d);
     }
     return view;
 }
@@ -228,7 +260,7 @@ fn clang_parse_opts(name: str, text: str, args: std::vec<str>&, opts: u32) -> cl
     }
     var cxx = false;
     for (a&) in args.items() {
-        cxx = cxx || *a == "c++" || *a == "c++-module";
+        cxx = cxx || *a == "c++" || *a == "c++-module" || *a == "c++-header";
     }
     for (v&) in libclang_view(cxx).items() {
         put(&owned, copy *v);
@@ -452,6 +484,29 @@ attach fn included_files(this: clang_tu&) -> std::vec<std::string> {
     return out;
 }
 
+struct user_files {
+    tu: clang::CXTranslationUnitImpl*;
+    names: std::vec<std::string> = {};
+}
+
+// the visitor behind user_headers
+extern "C" fn volt_clang_user_file(f: clang::CXFile, stack: clang::CXSourceLocation*, n: u32, data: void*) -> void {
+    val out = @cast<user_files*>(data);
+    if (n > 0 && clang::clang_Location_isInSystemHeader(clang::clang_getLocationForOffset(out->tu, f, 0)) == 0) {
+        put(&out->names, cx_str(clang::clang_getFileName(f)));
+    }
+}
+
+// the program's own headers the translation unit read (not the system's or the C++ library's),
+// however deep
+attach fn user_headers(this: clang_tu&) -> std::vec<std::string> {
+    var out: user_files = { tu: this.tu };
+    if (this.tu != null) {
+        clang::clang_getInclusions(this.tu, volt_clang_user_file, @cast<void*>(&out));
+    }
+    return copy out.names;
+}
+
 // the file a cursor is in (empty for none)
 fn cursor_file(c: clang::CXCursor) -> std::string {
     var f: clang::CXFile = null;
@@ -539,31 +594,6 @@ fn children(c: clang::CXCursor) -> std::vec<clang::CXCursor> {
 }
 
 // ---------- C struct layouts ----------
-
-// the record type a C name means in tu: a typedef's (canonical) type, or `struct tag`'s definition
-attach fn record_type(this: clang_tu&, c_name: str) -> clang::CXType? {
-    val is_tag = starts_with(c_name, "struct ") || starts_with(c_name, "union ");
-    var want = c_name;
-    if (starts_with(c_name, "struct ")) {
-        want = c_name[7..c_name.len];
-    } else if (starts_with(c_name, "union ")) {
-        want = c_name[6..c_name.len];
-    }
-    for (c&) in children(this.root()).items() {
-        val k = clang::clang_getCursorKind(*c);
-        val name = cursor_name(*c);
-        if (name.as_str() != want) {
-            continue;
-        }
-        if (!is_tag && k == clang::CXCursor_TypedefDecl) {
-            return clang::clang_getCanonicalType(clang::clang_getTypedefDeclUnderlyingType(*c));
-        }
-        if (is_tag && (k == clang::CXCursor_StructDecl || k == clang::CXCursor_UnionDecl) && clang::clang_isCursorDefinition(*c) != 0) {
-            return clang::clang_getCursorType(*c);
-        }
-    }
-    return null;
-}
 
 // the size of field `name`'s vector (of record rt, or of an anonymous member), or of its array's
 // vectors (vector_size, ext_vector_type); 0 when it isn't one

@@ -71,7 +71,7 @@ fn c_lex(src: str) -> std::vec<ctok> {
             put(&out, ctok::ID(src[s..i]));
         } else if (is_digit(c) || (c == '.' && i + 1 < src.len && is_digit(src[i + 1]))) {
             val s = i;
-            while (i < src.len && (c_is_alnum(src[i]) || src[i] == '.' || src[i] == '_' || ((src[i] == '+' || src[i] == '-') && (src[i - 1] == 'e' || src[i - 1] == 'E' || src[i - 1] == 'p' || src[i - 1] == 'P')))) {
+            while (i < src.len && (c_is_alnum(src[i]) || src[i] == '.' || src[i] == '_' || ((src[i] == '+' || src[i] == '-') && (src[i - 1] == 'e' || src[i - 1] == 'E' || src[i - 1] == 'p' || src[i - 1] == 'P')) || (src[i] == '\'' && i + 1 < src.len && c_is_alnum(src[i + 1])))) {
                 i += 1;
             }
             put(&out, ctok::NUM(src[s..i]));
@@ -94,7 +94,12 @@ fn c_lex(src: str) -> std::vec<ctok> {
             if (c == '"') {
                 put(&out, ctok::STR(body));
             } else {
-                put(&out, ctok::CHR(char_value(body)));
+                val v = char_value(body);
+                if (v) {
+                    put(&out, ctok::CHR(v));
+                } else {
+                    put(&out, ctok::ID("'")); // (a name nothing has: the C compiler works it out)
+                }
             }
         } else {
             var found: str? = null;
@@ -214,49 +219,27 @@ fn c_unescape(body: str) -> std::string? {
     return out;
 }
 
-// the value of a character literal's body (the text between the quotes)
-fn char_value(body: str) -> u32 {
-    if (body.len == 0) {
-        return 0;
+// the value of a character literal's body (the text between the quotes); none for one whose value
+// is the compiler's to say (several characters, one past 127: char is signed on some systems)
+fn char_value(body: str) -> u32? {
+    val s = c_unescape(body) ?? return null;
+    if (s.len() != 1 || s.as_str()[0] > 127) {
+        return null;
     }
-    if (body[0] != '\\' || body.len < 2) {
-        return @cast<u32>(body.ptr[0]);
-    }
-    val c = body[1];
-    if (c == 'n') {
-        if (body.len == 2) {
-            return 10;
-        }
-    } else if (c == 't') {
-        if (body.len == 2) {
-            return 9;
-        }
-    } else if (c == 'r') {
-        if (body.len == 2) {
-            return 13;
-        }
-    }
-    if (c >= '0' && c <= '7') {
-        return @cast<u32>(parse_radix(body[1..body.len], 8) ?? 0);
-    }
-    if (c == 'x') {
-        return @cast<u32>(parse_radix(body[2..body.len], 16) ?? 0);
-    }
-    if (body.len == 2) {
-        return @cast<u32>(c);
-    }
-    return @cast<u32>(body.ptr[0]);
+    return @cast<u32>(s.as_str()[0]);
 }
 
 // ---------- constant expressions (enum values, #defines, array lengths) ----------
 
-// a C constant: an int with its unsigned/long suffixes, or a float
+// a C constant with its type: an int's by its sign and size (long: 64 bits), a double's, or the one a
+// cast or a suffix gave it (tn: a Volt type narrower than int, or f32)
 struct cnum {
     is_float: bool = false;
     v: i128 = 0;
     unsigned: bool = false;
     long: bool = false;
     f: f64 = 0.0;
+    tn: str = "";
 }
 
 fn cint(v: i128, u: bool, l: bool) -> cnum {
@@ -267,14 +250,73 @@ fn cfloat(f: f64) -> cnum {
     return { is_float: true, f: f };
 }
 
+// f as C's float holds it
+fn cfloat32(f: f64) -> cnum {
+    return { is_float: true, f: @cast<f64>(@cast<f32>(f)), tn: "f32" };
+}
 
-// a C number literal: an int with its u/l suffixes, or a float; none if it isn't one
-fn parse_cnum(s: str) -> cnum? {
+fn int_bits(long: bool) -> u32 {
+    if (long) {
+        return 64;
+    }
+    return 32;
+}
+
+// n as C's arithmetic sees it: an integer narrower than int is an int
+fn promoted(n: cnum) -> cnum {
+    if (n.is_float) {
+        return n;
+    }
+    return cint(n.v, n.unsigned && n.tn.len == 0, n.long);
+}
+
+// n cast to the Volt number type tn (bool too); none for a value the C compiler has to work out (a
+// float past the integer's range)
+fn cast_num(n: cnum, tn: str) -> cnum? {
+    if (tn == "f64" || tn == "f32") {
+        var f = n.f;
+        if (!n.is_float) {
+            f = @cast<f64>(n.v);
+        }
+        if (tn == "f32") {
+            return cfloat32(f);
+        }
+        return cfloat(f);
+    }
+    if (tn == "bool") {
+        return { v: b2i((n.is_float && n.f != 0.0) || (!n.is_float && n.v != 0)), tn: "bool" };
+    }
+    val bytes: u64 = if (tn == "usize" || tn == "isize") 8 else prim_bytes(tn);
+    if (bytes == 0 || tn == "f16") {
+        return null;
+    }
+    val bits = @cast<u32>(bytes * 8);
+    val unsigned = tn[0] == 'u';
+    var v = n.v;
+    if (n.is_float) {
+        if (!(n.f > -2147483648.0 && n.f < 2147483647.0)) {
+            return null;
+        }
+        v = @cast<i128>(@cast<i64>(n.f));
+        if (wrap_bits(v, bits, !unsigned) != v) {
+            return null;
+        }
+    }
+    v = wrap_bits(v, bits, !unsigned);
+    if (bits < 32) {
+        return { v: v, unsigned: unsigned, tn: tn };
+    }
+    return cint(v, unsigned, bits == 64);
+}
+
+// a C number literal: an int (of the first of C's types its base and suffixes allow that holds it),
+// or a float; none if it isn't one. long32: long is 32 bits (cdecls)
+fn parse_cnum(s: str, long32: bool) -> cnum? {
     var l: std::string = {};
     for (c) in s {
         if (c >= 'A' && c <= 'Z') {
             l.push(c + 32);
-        } else {
+        } else if (c != '\'') {
             l.push(c);
         }
     }
@@ -305,6 +347,9 @@ fn parse_cnum(s: str) -> cnum? {
         if (end == 0 || used != end || hex) {
             return null;
         }
+        if (end < t.len && t[end] == 'f') {
+            return cfloat32(f);
+        }
         return cfloat(f);
     }
     var dend = t.len;
@@ -313,9 +358,10 @@ fn parse_cnum(s: str) -> cnum? {
     }
     val digits = t[0..dend];
     val suffix = t[dend..t.len];
-    val unsigned = contains(suffix, "u");
-    val long = contains(suffix, "l");
+    var unsigned = contains(suffix, "u");
+    var long = contains(suffix, "ll") || (contains(suffix, "l") && !long32);
     var v: i128 = 0;
+    var decimal = false;
     if (hex) {
         v = parse_radix(digits[2..digits.len], 16) ?? return null;
     } else if (digits.len >= 2 && digits[0] == '0' && digits[1] == 'b') {
@@ -324,15 +370,35 @@ fn parse_cnum(s: str) -> cnum? {
         v = parse_radix(digits[1..digits.len], 8) ?? return null;
     } else {
         v = parse_radix(digits, 10) ?? return null;
+        decimal = true;
+    }
+    // (0x80000000 is an unsigned int, 2147483648 a long)
+    if (!long && !unsigned && v > 2147483647) {
+        if (!decimal && v <= 4294967295) {
+            unsigned = true;
+        } else {
+            long = true;
+        }
+    }
+    long = long || v > 4294967295;
+    if (long && !unsigned && v > 9223372036854775807) {
+        if (decimal) {
+            return null;
+        }
+        unsigned = true;
+    }
+    if (v > 18446744073709551615) {
+        return null;
     }
     return cint(v, unsigned, long);
 }
 
-// precedence climbing over a constant expression's tokens; env holds the constants known so far
+// precedence climbing over a constant expression's tokens; d holds the constants and typedefs known
+// so far
 struct ceval {
     t: ctok[..];
     i: usize;
-    env: std::map<str, cnum>&;
+    d: cdecls&;
 }
 
 // a binary operator's precedence (higher binds tighter); none if it isn't one
@@ -375,6 +441,41 @@ attach fn peek(this: ceval&) -> ctok* {
     return null;
 }
 
+attach fn eat(this: ceval&, p: str) -> bool {
+    if (is_p(this.peek(), p)) {
+        this.i += 1;
+        return true;
+    }
+    return false;
+}
+
+// a whole expression: c ? a : b, or one without it
+attach fn whole(this: ceval&) -> cnum? {
+    val c = this.expr(0) ?? return null;
+    if (!this.eat("?")) {
+        return c;
+    }
+    val a = promoted(this.whole() ?? return null);
+    if (!this.eat(":")) {
+        return null;
+    }
+    val b = promoted(this.whole() ?? return null);
+    var x = a;
+    if ((c.is_float && c.f == 0.0) || (!c.is_float && c.v == 0)) {
+        x = b;
+    }
+    // (of the type a + b has)
+    if (a.is_float || b.is_float) {
+        if ((a.is_float && a.tn.len == 0) || (b.is_float && b.tn.len == 0)) {
+            return cast_num(x, "f64");
+        }
+        return cast_num(x, "f32");
+    }
+    val u = common_unsigned(a, b);
+    val l = a.long || b.long;
+    return cint(wrap_bits(x.v, int_bits(l), !u), u, l);
+}
+
 // an expression whose operators bind at least as tight as `min`
 attach fn expr(this: ceval&, min: u32) -> cnum? {
     var lhs = this.unary() ?? return null;
@@ -396,92 +497,82 @@ attach fn expr(this: ceval&, min: u32) -> cnum? {
     return lhs;
 }
 
-// type names that can start a cast in a constant expression
-fn is_type_word(n: str) -> bool {
-    val words: str[13] = { "int", "unsigned", "signed", "long", "short", "char", "float", "double", "size_t", "int32_t", "uint32_t", "int64_t", "uint64_t" };
-    for (w) in words {
-        if (w == n) {
-            return true;
-        }
+// the number type a parenthesized type names, from its `(` on (a cast's, sizeof's), as a Volt type's
+// name; none for another type, or when it isn't one (this then stays where it was)
+attach fn type_name(this: ceval&) -> str? {
+    if (!is_p(this.peek(), "(") || this.i + 1 >= this.t.len) {
+        return null;
     }
-    return false;
+    match (this.t[this.i + 1]) {
+        .ID(n) => {
+            if (n == "struct" || n == "union" || n == "enum" || (!is_param_word(n) && n != "bool" && known_typedef(n) == null && this.d.typedefs.get(n) == null)) {
+                return null;
+            }
+        },
+        default => { return null; },
+    }
+    var p: cparser = { t: this.t, i: this.i + 1, d: this.d };
+    var stat = false;
+    val t = p.specs(&stat) ?? return null;
+    if (!p.is(")")) {
+        return null;
+    }
+    val tn = this.d.number_type(&t) ?? return null;
+    this.i = p.i + 1;
+    return tn;
 }
 
 attach fn unary(this: ceval&) -> cnum? {
+    // a cast to a number type
+    val to = this.type_name();
+    if (to) {
+        return cast_num(this.unary() ?? return null, to);
+    }
     val t = this.peek() ?? return null;
     this.i += 1;
     match (*t) {
-        .NUM(s) => { return parse_cnum(s); },
+        .NUM(s) => { return parse_cnum(s, this.d.long32); },
         .CHR(c) => { return cint(@cast<i128>(c), false, false); },
         .ID(n) => {
-            val v = this.env.get(n) ?? return null;
+            if (n == "sizeof" || n == "_Alignof") {
+                // (of a number type: its alignment is its size too)
+                val s = this.type_name() ?? return null;
+                val bytes: u64 = if (s == "usize" || s == "isize") 8 else if (s == "bool") 1 else prim_bytes(s);
+                if (bytes == 0) {
+                    return null;
+                }
+                return cint(@cast<i128>(bytes), true, true);
+            }
+            val v = this.d.env.get(n) ?? return null;
             return *v;
         },
         .P(p) => {
-            if (p == "-") {
-                val x = this.unary() ?? return null;
-                if (x.is_float) {
-                    return cfloat(-x.f);
-                }
-                return cint(-x.v, x.unsigned, x.long);
-            }
-            if (p == "+") {
-                return this.unary();
-            }
-            if (p == "~") {
-                val x = this.unary() ?? return null;
-                if (x.is_float) {
-                    return null;
-                }
-                return cint(~x.v, x.unsigned, x.long);
-            }
-            if (p == "!") {
-                val x = this.unary() ?? return null;
-                if (x.is_float) {
-                    return null;
-                }
-                if (x.v == 0) {
-                    return cint(1, false, false);
-                }
-                return cint(0, false, false);
-            }
             if (p == "(") {
-                // a cast like (int) or (unsigned long): skip it
-                var cast = false;
-                val nt = this.peek();
-                if (nt) {
-                    match (*nt) {
-                        .ID(n) => { cast = is_type_word(n); },
-                        default => {},
-                    }
-                }
-                if (cast) {
-                    loop {
-                        val q = this.peek() ?? break;
-                        var id = false;
-                        match (*q) {
-                            .ID(n) => { id = true; },
-                            default => {},
-                        }
-                        if (!id) {
-                            break;
-                        }
-                        this.i += 1;
-                    }
-                    if (!is_p(this.peek(), ")")) {
-                        return null;
-                    }
-                    this.i += 1;
-                    return this.unary();
-                }
-                val v = this.expr(0) ?? return null;
-                if (!is_p(this.peek(), ")")) {
+                val v = this.whole() ?? return null;
+                if (!this.eat(")")) {
                     return null;
                 }
-                this.i += 1;
                 return v;
             }
-            return null;
+            if (p != "-" && p != "+" && p != "~" && p != "!") {
+                return null;
+            }
+            val x = this.unary() ?? return null;
+            if (p == "!") {
+                return cint(b2i((x.is_float && x.f == 0.0) || (!x.is_float && x.v == 0)), false, false);
+            }
+            val y = promoted(x);
+            if (p == "+") {
+                return y;
+            }
+            if (y.is_float) {
+                if (p == "~") {
+                    return null;
+                }
+                return { is_float: true, f: -y.f, tn: y.tn };
+            }
+            val v = if (p == "~") ~y.v else -y.v;
+            return typed_int(v, y.unsigned, y.long);
         },
         default => { return null; },
     }
@@ -494,44 +585,72 @@ fn b2i(b: bool) -> i128 {
     return 0;
 }
 
-// a C operator on two constants: ints in i128 (none on overflow or division by zero), unsigned or long
-// if either side is; anything with a float as f64 (+ - * / only)
-fn cbinop(op: str, a: cnum, b: cnum) -> cnum? {
+// v as an integer of this type: an unsigned one wraps, one a signed type can't hold is none (C
+// doesn't say)
+fn typed_int(v: i128, u: bool, l: bool) -> cnum? {
+    val w = wrap_bits(v, int_bits(l), !u);
+    if (!u && w != v) {
+        return null;
+    }
+    return cint(w, u, l);
+}
+
+// is the type C's arithmetic gives a and b (integers, promoted) unsigned? The 64-bit one's sign, or
+// either's when they're as wide
+fn common_unsigned(a: cnum, b: cnum) -> bool {
+    if (a.long == b.long) {
+        return a.unsigned || b.unsigned;
+    }
+    return (a.long && a.unsigned) || (b.long && b.unsigned);
+}
+
+// a C operator on two constants, in the type C's arithmetic gives them; none on an overflow C
+// leaves undefined, or a division by zero
+fn cbinop(op: str, a0: cnum, b0: cnum) -> cnum? {
+    val a = promoted(a0);
+    val b = promoted(b0);
+    if (op == "&&" || op == "||") {
+        val p = (a.is_float && a.f != 0.0) || (!a.is_float && a.v != 0);
+        val q = (b.is_float && b.f != 0.0) || (!b.is_float && b.v != 0);
+        return cint(b2i((p && q) || (op == "||" && (p || q))), false, false);
+    }
     if (!a.is_float && !b.is_float) {
-        val x = a.v;
-        val y = b.v;
-        val u = a.unsigned || b.unsigned;
+        if (op == "<<" || op == ">>") {
+            // (in the left one's type)
+            val bits = int_bits(a.long);
+            if (b.v < 0 || b.v >= @cast<i128>(bits)) {
+                return null;
+            }
+            var v = shl_i128(a.v, b.v) ?? return null;
+            if (op == ">>") {
+                v = shr_i128(a.v, b.v) ?? return null;
+            }
+            return cint(wrap_bits(v, bits, !a.unsigned), a.unsigned, a.long);
+        }
+        val u = common_unsigned(a, b);
         val l = a.long || b.long;
+        val x = wrap_bits(a.v, int_bits(l), !u);
+        val y = wrap_bits(b.v, int_bits(l), !u);
         var v: i128 = 0;
         if (op == "+") { v = add_i128(x, y) ?? return null; }
         else if (op == "-") { v = sub_i128(x, y) ?? return null; }
         else if (op == "*") { v = mul_i128(x, y) ?? return null; }
         else if (op == "/") { v = div_i128(x, y) ?? return null; }
         else if (op == "%") { v = rem_i128(x, y) ?? return null; }
-        else if (op == "<<") {
-            if (y < 0 || y > 4294967295) {
-                return null;
-            }
-            v = shl_i128(x, y) ?? return null;
-        } else if (op == ">>") {
-            if (y < 0 || y > 4294967295) {
-                return null;
-            }
-            v = shr_i128(x, y) ?? return null;
-        }
         else if (op == "&") { v = x & y; }
         else if (op == "|") { v = x | y; }
         else if (op == "^") { v = x ^ y; }
-        else if (op == "&&") { v = b2i(x != 0 && y != 0); }
-        else if (op == "||") { v = b2i(x != 0 || y != 0); }
-        else if (op == "==") { v = b2i(x == y); }
-        else if (op == "!=") { v = b2i(x != y); }
-        else if (op == "<") { v = b2i(x < y); }
-        else if (op == ">") { v = b2i(x > y); }
-        else if (op == "<=") { v = b2i(x <= y); }
-        else if (op == ">=") { v = b2i(x >= y); }
-        else { return null; }
-        return cint(v, u, l);
+        else {
+            if (op == "==") { v = b2i(x == y); }
+            else if (op == "!=") { v = b2i(x != y); }
+            else if (op == "<") { v = b2i(x < y); }
+            else if (op == ">") { v = b2i(x > y); }
+            else if (op == "<=") { v = b2i(x <= y); }
+            else if (op == ">=") { v = b2i(x >= y); }
+            else { return null; }
+            return cint(v, false, false);
+        }
+        return typed_int(v, u, l);
     }
     var x = a.f;
     if (!a.is_float) {
@@ -541,17 +660,24 @@ fn cbinop(op: str, a: cnum, b: cnum) -> cnum? {
     if (!b.is_float) {
         y = @cast<f64>(b.v);
     }
-    if (op == "+") { return cfloat(x + y); }
-    if (op == "-") { return cfloat(x - y); }
-    if (op == "*") { return cfloat(x * y); }
-    if (op == "/") { return cfloat(x / y); }
-    return null;
+    var r = 0.0;
+    if (op == "+") { r = x + y; }
+    else if (op == "-") { r = x - y; }
+    else if (op == "*") { r = x * y; }
+    else if (op == "/") { r = x / y; }
+    else { return null; }
+    // (a float unless one of them is a double)
+    if ((!a.is_float || a.tn == "f32") && (!b.is_float || b.tn == "f32")) {
+        return cfloat32(r);
+    }
+    return cfloat(r);
 }
 
-// value of a C constant expression (numbers, enum constants, operators); none if it isn't one
-fn const_eval(t: ctok[..], env: std::map<str, cnum>&) -> cnum? {
-    var e: ceval = { t: t, i: 0, env: env };
-    val v = e.expr(0) ?? return null;
+// value of a C constant expression (numbers, enum constants, operators, casts to number types,
+// sizeof one); none if it isn't one, or is one only the C compiler can work out
+fn const_eval(t: ctok[..], d: cdecls&) -> cnum? {
+    var e: ceval = { t: t, i: 0, d: d };
+    val v = e.whole() ?? return null;
     if (e.i != t.len) {
         return null;
     }
@@ -626,17 +752,21 @@ struct cconst {
     in_enum: str? = null; // an enumerator: its enum's tag
 }
 
-// a C enum's enumerators that have values, by tag (anonymous ones get a made-up tag)
+// a C enum's enumerators, by tag (anonymous ones get a made-up tag); one whose value voltc couldn't
+// work out has none until libclang gives it (c_fill)
 struct cenum {
     tag: str;
     names: std::vec<str> = {};
-    values: std::vec<i128> = {};
+    values: std::vec<i128?> = {};
+    base: str? = null; // its integer type, when the header gives it: C23's enum e : unsigned char
+    small: bool = false; // packed: the smallest integer type its values fit
 }
 
 // everything read from the preprocessed headers
 struct cdecls {
     typedefs: std::map<str, ctype> = {};
     structs: std::vec<cstruct> = {};
+    struct_at: std::map<str, usize> = {}; // struct tag -> its place in structs
     typedef_of: std::map<str, str> = {}; // struct tag -> first typedef naming it
     typedef_order: std::vec<str> = {};   // typedef names in the order they're declared
     // consts: enum constants and numeric #defines, in order; env: every constant by name, for
@@ -648,6 +778,7 @@ struct cdecls {
     enum_typedef_of: std::map<str, str> = {}; // enum tag -> first typedef naming it
     fns: std::vec<cfn> = {};
     vars: std::vec<cvar> = {};
+    unread: bool = false; // something above is only libclang's to say (an enumerator's value, a type): c_fill
     layout_attrs: bool = false; // packed, aligned, _Alignas or #pragma pack in the text: a struct's layout may not be Volt's own
     // counter for made-up tags of anonymous structs
     anon: u32 = 0;
@@ -656,6 +787,7 @@ struct cdecls {
     long32: bool = false;                // long is 32 bits (Windows' LLP64: __SIZEOF_LONG__ 4)
     label: str? = null;                  // the asm label read last (the declared fn's)
     vsize: u64? = null;                  // a vector_size(N) read last (the declarator's)
+    mode: u64 = 0;                       // the bytes of a mode(...) read last (the declarator's; 0: none)
     names: std::vec<std::string> = {}; // made-up names (anonymous tags) the others point into
     anon_in: std::map<str, anon_field> = {}; // anonymous tag -> the named field it types
     fn_macros: std::vec<str> = {};     // function-like #defines (MAX(a, b)): called per use
@@ -663,6 +795,18 @@ struct cdecls {
     hidden_vars: std::vec<cvar> = {};    // variables with reserved names, which only an alias reaches
     hidden_fns: std::vec<cvar> = {};     // functions with reserved names and their result types
     call_macros: std::vec<cdefine> = {}; // #define NAME (f(args)) (UCRT's stdout): read through C
+    probes: std::vec<str> = {};          // the object-like #defines left and the statics, which libclang works out (cfill.volt)
+    statics: std::map<str, bool> = {};   // the variables the header defines, and thread_local ones: no symbol to name
+    reads: std::vec<cread> = {};         // the ones it made neither a constant nor a type
+    fn_aliases: std::vec<(str, str)> = {}; // #define NAME f, a function
+    whys: std::map<str, str> = {}; // a name with no Volt form -> why (c_why; "": C has none)
+}
+
+// a #define that isn't a constant: C reads it each time it's used, or it has no value to read
+struct cread {
+    name: str;
+    ty: ctype;
+    how: str; // r: read; a: the pointer C makes of an array or a function; l: a place
 }
 
 // a made-up tag for an anonymous struct or enum: prefix and a number
@@ -676,20 +820,60 @@ attach fn made_up(this: cdecls&, prefix: str) -> str {
 
 // records a struct tag; a later definition fills in the fields of an earlier declaration
 attach fn define_struct(this: cdecls&, tag: str, fields: std::vec<cfield_decl>?, is_union: bool) -> void {
-    var at: usize? = null;
-    for (i) in 0..this.structs.len {
-        if (this.structs.at(i).tag == tag) {
-            at = i;
-        }
-    }
+    val at = this.struct_at.get(tag);
     if (at) {
         if (fields != null) {
-            this.structs.at(at).fields = move fields;
-            this.structs.at(at).is_union = is_union;
+            this.structs.at(*at).fields = move fields;
+            this.structs.at(*at).is_union = is_union;
         }
         return;
     }
+    this.struct_at.put(tag, this.structs.len);
     put(&this.structs, { tag: tag, fields: move fields, is_union: is_union });
+}
+
+// a type at the end of its typedef names (known_typedef's stay names); none for a name nothing declared
+attach fn chase(this: cdecls&, t: ctype&) -> ctype* {
+    var at: ctype* = t;
+    for (k) in 0..32 {
+        match (*at) {
+            .NAMED(n) => {
+                if (known_typedef(n) != null) {
+                    return at;
+                }
+                at = this.typedefs.get(n) ?? return null;
+            },
+            default => { return at; },
+        }
+    }
+    return null;
+}
+
+// a variable the header defines (static const int LIMIT = 8;): C reads it, as a macro of its name
+attach fn own_var(this: cdecls&, name: str) -> void {
+    if (this.statics.get(name) == null) {
+        this.statics.put(name, true);
+        put(&this.probes, name);
+    }
+}
+
+// is t an array of no size (extern const char version[])?
+attach fn sizeless(this: cdecls&, t: ctype&) -> bool {
+    match (*(this.chase(t) ?? return false)) {
+        .ARRAY(e, n) => { return n == null; },
+        default => { return false; },
+    }
+}
+
+// t as a Volt number type's name (bool too), when it's one
+attach fn number_type(this: cdecls&, t: ctype&) -> str? {
+    match (*(this.chase(t) ?? return null)) {
+        .BOOL => { return "bool"; },
+        .CHAR => { return "i8"; },
+        .PRIM(p) => { return p; },
+        .NAMED(n) => { return known_typedef(n); },
+        default => { return null; },
+    }
 }
 
 // tokens as C text (a bitfield's type, for its accessors); none if one has no text kept
@@ -717,6 +901,7 @@ struct cparser {
     i: usize;
     d: cdecls&;
     body: bool = false; // a function body follows (a K&R definition's names are its parameters)
+    param: bool = false; // a parameter's declaration: its outer array length means nothing (int a[n])
 }
 
 attach fn peek(this: cparser&) -> ctok* {
@@ -813,6 +998,13 @@ attach fn skip_noise(this: cparser&) -> bool? {
         // the type is one only C knows)
         val g = this.t[start..this.i];
         for (k) in 0..g.len {
+            // mode(DI), mode(__word__)...: the integer (or float) of that size, not the one declared
+            if ((is_id(&g[k], "mode") || is_id(&g[k], "__mode__")) && k + 2 < g.len && is_p(&g[k + 1], "(")) {
+                match (g[k + 2]) {
+                    .ID(m) => { this.d.mode = mode_bytes(m); },
+                    default => {},
+                }
+            }
             if ((is_id(&g[k], "vector_size") || is_id(&g[k], "__vector_size__")) && k + 1 < g.len && is_p(&g[k + 1], "(")) {
                 var depth: usize = 0;
                 var nums: usize = 0;
@@ -831,7 +1023,7 @@ attach fn skip_noise(this: cparser&) -> bool? {
                         match (g[j]) {
                             .NUM(x) => {
                                 nums += 1;
-                                val v = parse_cnum(x) ?? cfloat(0.0);
+                                val v = parse_cnum(x, false) ?? cfloat(0.0);
                                 if (!v.is_float && v.v > 0) {
                                     size = @cast<u64>(v.v);
                                 }
@@ -856,6 +1048,47 @@ attach fn skip_noise(this: cparser&) -> bool? {
     return false;
 }
 
+// the bytes of GCC's machine mode m (mode(DI)); 0 for one voltc doesn't know
+fn mode_bytes(m: str) -> u64 {
+    var n = m;
+    if (n.len > 4 && starts_with(n, "__") && ends_with(n, "__")) {
+        n = n[2..n.len - 2];
+    }
+    if (n == "QI" || n == "byte") { return 1; }
+    if (n == "HI" || n == "HF") { return 2; }
+    if (n == "SI" || n == "SF") { return 4; }
+    if (n == "DI" || n == "DF" || n == "word" || n == "pointer" || n == "unwind_word") { return 8; }
+    if (n == "TI") { return 16; }
+    return 0;
+}
+
+// number type t in `bytes` bytes, as a mode attribute asks (its sign kept); another type as it is
+fn in_mode(t: ctype, bytes: u64) -> ctype {
+    var p: str = "";
+    match (t) {
+        .CHAR => { p = "i8"; },
+        .PRIM(x) => { p = x; },
+        default => { return t; },
+    }
+    val us: str[5] = { "u8", "u16", "u32", "u64", "u128" };
+    val is: str[5] = { "i8", "i16", "i32", "i64", "i128" };
+    val fs: str[5] = { "", "f16", "f32", "f64", "" };
+    var at: usize = 0;
+    while (at < 4 && (@cast<u64>(1) << @cast<u32>(at)) < bytes) {
+        at += 1;
+    }
+    if (p[0] == 'u') {
+        return ctype::PRIM(us[at]);
+    }
+    if (p[0] == 'f') {
+        if (fs[at].len > 0) {
+            return ctype::PRIM(fs[at]);
+        }
+        return t;
+    }
+    return ctype::PRIM(is[at]);
+}
+
 // C typedef names with an exact Volt type (checked before following typedef chains)
 fn known_typedef(n: str) -> str? {
     if (n == "size_t") { return "usize"; }
@@ -877,7 +1110,12 @@ fn known_typedef(n: str) -> str? {
 // declaration specifiers -> base type; sets `stat` for static/thread-local storage
 attach fn specs(this: cparser&, stat: bool&) -> ctype? {
     this.d.vsize = null; // (none left over from the declaration before)
-    val t = this.specs_in(stat) ?? return null;
+    this.d.mode = 0;
+    var t = this.specs_in(stat) ?? return null;
+    if (this.d.mode > 0) {
+        t = in_mode(move t, this.d.mode);
+        this.d.mode = 0;
+    }
     val vs = this.d.vsize ?? return t;
     this.d.vsize = null;
     return vector_of(move t, vs);
@@ -930,7 +1168,7 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
             this.i += 2;
             match (*(this.peek() ?? return null)) {
                 .NUM(x) => {
-                    val cn = parse_cnum(x) ?? return null;
+                    val cn = parse_cnum(x, false) ?? return null;
                     bitint = @cast<u64>(cn.v);
                 },
                 default => { return null; },
@@ -1001,6 +1239,7 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
             base = ctype::STRUCT(tag);
             continue;
         } else if (n == "enum") {
+            val at_enum = this.i;
             this.i += 1;
             while (this.skip_noise() ?? return null) {}
             var tag: str = "";
@@ -1011,9 +1250,44 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
             } else {
                 tag = this.d.made_up("#enum");
             }
+            while (this.skip_noise() ?? return null) {}
+            // C23's enum e : type (not a bitfield's width: enum e : 3)
+            var under: str? = null;
+            val colon = this.i;
+            if (this.eat(":")) {
+                var st = false;
+                val ut = this.specs_in(&st);
+                if (ut) {
+                    under = this.d.number_type(&ut);
+                } else {
+                    this.i = colon;
+                }
+            }
             if (this.is("{")) {
                 if (!this.enumerators(tag)) {
                     return null;
+                }
+                val e = this.d.enums.at(this.d.enums.len - 1);
+                e.base = under;
+                // (an attribute's before its tag or after its })
+                var to = this.i;
+                while (to < this.t.len && (is_id(&this.t[to], "__attribute__") || is_id(&this.t[to], "__attribute"))) {
+                    var depth: i32 = 0;
+                    to += 1;
+                    while (to < this.t.len) {
+                        if (is_p(&this.t[to], "(")) {
+                            depth += 1;
+                        } else if (is_p(&this.t[to], ")")) {
+                            depth -= 1;
+                        }
+                        to += 1;
+                        if (depth <= 0) {
+                            break;
+                        }
+                    }
+                }
+                for (k) in at_enum..to {
+                    e.small = e.small || is_id(&this.t[k], "packed") || is_id(&this.t[k], "__packed__");
                 }
             }
             base = ctype::ENUM(tag);
@@ -1146,6 +1420,7 @@ attach fn fields(this: cparser&, tag: str) -> std::vec<cfield_decl>? {
                 val got = sub.declarator(copy b);
                 if (got == null) {
                     put(&out, { name: "", ty: ctype::BAD });
+                    this.d.unread = true;
                     break;
                 }
                 val dc = got ?? break;
@@ -1191,14 +1466,16 @@ attach fn fields(this: cparser&, tag: str) -> std::vec<cfield_decl>? {
                     put(&out, { name: dc.name ?? "", ty: copy dc.ty });
                 } else {
                     put(&out, { name: "", ty: ctype::BAD }); // dropped: the layout is partial
+                    this.d.unread = true;
                 }
                 if (!sub.eat(",")) {
                     break;
                 }
             }
         } else {
-            // a type Volt can't read (__typeof__, _Atomic(T), ...): the layout is partial
+            // a type voltc can't read (__typeof__, ...): the layout is partial
             put(&out, { name: "", ty: ctype::BAD });
+            this.d.unread = true;
         }
         i = stop + 1;
     }
@@ -1212,12 +1489,12 @@ attach fn enumerators(this: cparser&, tag: str) -> bool {
     }
     put(&this.d.enums, { tag: tag });
     val at = this.d.enums.len - 1;
-    var next = cint(0, false, false);
+    var next: cnum? = cint(0, false, false); // (none after one voltc can't work out)
     while (!this.eat("}")) {
         val name = this.peek_id() ?? return false;
         this.i += 1;
         while (this.skip_noise() ?? return false) {}
-        var value: cnum? = next;
+        var value = next;
         if (this.eat("=")) {
             val s = this.i;
             var depth = 0;
@@ -1241,18 +1518,34 @@ attach fn enumerators(this: cparser&, tag: str) -> bool {
                 }
                 this.i += 1;
             }
-            value = const_eval(this.t[s..this.i], &this.d.env);
+            value = const_eval(this.t[s..this.i], this.d);
         }
+        put(&this.d.enums.at(at).names, name);
         if (value) {
-            this.d.env.put(name, value);
-            put(&this.d.consts, { name: name, v: value, in_enum: tag });
-            put(&this.d.enums.at(at).names, name);
-            put(&this.d.enums.at(at).values, value.v);
-            next = cbinop("+", value, cint(1, false, false)) ?? return false;
+            val v = enumerator(value.v);
+            this.d.env.put(name, v);
+            put(&this.d.consts, { name: name, v: v, in_enum: tag });
+            put(&this.d.enums.at(at).values, v.v);
+            next = enumerator(v.v + 1);
+        } else {
+            put(&this.d.enums.at(at).values, null);
+            this.d.unread = true;
+            next = null;
         }
         this.eat(",");
     }
     return true;
+}
+
+// an enumerator of value v as C types it: an int, or the first wider one that holds it
+fn enumerator(v: i128) -> cnum {
+    if (v >= -2147483648 && v <= 2147483647) {
+        return cint(v, false, false);
+    }
+    if (v >= 0 && v <= 4294967295) {
+        return cint(v, true, false);
+    }
+    return cint(v, v > 9223372036854775807, true);
 }
 
 // a declarator's name (none for an abstract one) and type
@@ -1286,9 +1579,11 @@ attach fn declarator(this: cparser&, base: ctype) -> cdecl? {
             return null;
         }
         val close = this.i;
+        val was = this.param;
+        this.param = false; // (int (*a)[n]: a pointer to an array, whose length matters)
         val outer = this.suffixes(move ty) ?? return null;
         val after = this.i;
-        var inner: cparser = { t: this.t[open + 1..close - 1], i: 0, d: this.d };
+        var inner: cparser = { t: this.t[open + 1..close - 1], i: 0, d: this.d, param: was };
         val r = inner.declarator(move outer) ?? return null;
         if (inner.peek() != null) {
             return null;
@@ -1305,11 +1600,16 @@ attach fn declarator(this: cparser&, base: ctype) -> cdecl? {
     // base type the vector already)
     val vs = this.d.vsize;
     this.d.vsize = null;
+    if (this.d.mode > 0) {
+        ty = in_mode(move ty, this.d.mode); // (as a mode one does)
+        this.d.mode = 0;
+    }
     if (vs) {
         ty = vector_of(move ty, vs);
     }
     val t = this.suffixes(move ty) ?? return null;
     this.d.vsize = null; // (one after a function's parameters isn't the next declaration's)
+    this.d.mode = 0;
     return { name: name, ty: move t };
 }
 
@@ -1355,9 +1655,12 @@ attach fn suffixes(this: cparser&, ty: ctype) -> ctype? {
         }
         val len_toks = this.t[s..this.i - 1];
         var len: u64? = null;
-        if (len_toks.len > 0) {
-            val n = const_eval(len_toks, &this.d.env) ?? return ctype::BAD;
+        if (this.param) {
+            this.param = false; // (regexec's regmatch_t m[n], main's char *argv[restrict]: a pointer)
+        } else if (len_toks.len > 0) {
+            val n = const_eval(len_toks, this.d) ?? cfloat(0.0);
             if (n.is_float || n.v < 0) {
+                this.d.unread = true;
                 return ctype::BAD;
             }
             len = @cast<u64>(n.v);
@@ -1366,6 +1669,7 @@ attach fn suffixes(this: cparser&, ty: ctype) -> ctype? {
         return ctype::ARRAY(bx(move inner), len);
     }
     if (this.is("(")) {
+        this.param = false;
         var variadic = false;
         val params = this.params(&variadic) ?? return null;
         while (this.skip_noise() ?? return null) {}
@@ -1528,16 +1832,16 @@ attach fn params(this: cparser&, variadic: bool&) -> std::vec<cparam>? {
             *variadic = true;
             continue;
         }
-        var sub: cparser = { t: part, i: 0, d: this.d };
+        var sub: cparser = { t: part, i: 0, d: this.d, param: true };
         var stat = false;
         val base = sub.specs(&stat) ?? return null;
         val dc = sub.declarator(move base) ?? return null;
         if (sub.peek() != null) {
             return null;
         }
-        // arrays and functions as params are pointers
+        // arrays and functions as params are pointers (typedefs of them too: jmp_buf, uuid_t)
         var ty = copy dc.ty;
-        match (dc.ty) {
+        match (*(this.d.chase(&dc.ty) ?? &dc.ty)) {
             .ARRAY(inner, n) => { ty = ctype::PTR(copy inner); },
             .FUNC(ps, r, v) => { ty = ctype::PTR(bx(copy dc.ty)); },
             default => {},
@@ -1578,29 +1882,45 @@ attach fn top(this: cparser&) -> void {
         this.i += 1;
     }
     var stat = false;
-    val base = this.specs(&stat) ?? return;
+    var base = ctype::BAD;
+    val b = this.specs(&stat);
+    if (b) {
+        base = copy b;
+    } else {
+        this.d.unread = this.d.unread || this.t.len > 0;
+        return;
+    }
     loop {
         if (this.peek() == null || this.is(";")) {
             return;
         }
         this.d.label = null;
-        var dc = this.declarator(copy base) ?? return;
+        val got = this.declarator(copy base);
+        if (got == null) {
+            this.d.unread = true;
+        }
+        var dc = got ?? return;
         val name = dc.name ?? return;
         if (this.eat("=")) {
             if (is_constexpr) {
-                val v = const_eval(this.t[this.i..this.t.len], &this.d.env);
+                val v = const_eval(this.t[this.i..this.t.len], this.d);
                 if (v) {
                     this.d.env.put(name, v);
                     put(&this.d.consts, { name: name, v: v });
+                    return;
                 }
             }
-            return; // initialized variables in headers are static data, not imports
+            if (!starts_with(name, "__")) {
+                this.d.own_var(name);
+            }
+            return;
         }
         if (this.d.kr) {
             this.kr_params(&dc);
         }
         if (is_typedef) {
-            match (dc.ty) {
+            // (through the typedefs it's written with: glibc's typedef __sigset_t sigset_t)
+            match (*(this.d.chase(&dc.ty) ?? &dc.ty)) {
                 .STRUCT(tag) => {
                     // the struct's Volt name: its first public typedef (FILE, not __FILE)
                     val e = this.d.typedef_of.get(tag);
@@ -1611,8 +1931,11 @@ attach fn top(this: cparser&) -> void {
                     }
                 },
                 .ENUM(tag) => {
-                    if (this.d.enum_typedef_of.get(tag) == null) {
+                    val e = this.d.enum_typedef_of.get(tag);
+                    if (e == null) {
                         this.d.enum_typedef_of.put(tag, name);
+                    } else if (starts_with(*e, "__") && !starts_with(name, "__")) {
+                        *e = name;
                     }
                 },
                 default => {},
@@ -1649,6 +1972,8 @@ attach fn top(this: cparser&) -> void {
                 default => {
                     if (!stat) {
                         put(&this.d.vars, { name: name, ty: copy dc.ty });
+                    } else {
+                        this.d.own_var(name);
                     }
                 },
             }
@@ -2317,7 +2642,7 @@ attach fn va_wrapper(this: cmapper&, f: cfn&, c_names: std::map<str, str>&) -> s
         out.append(fmt4("extern {} {}({}) {} VOLT_CW_WEAK;\n", copy ret, copy callee, move orig, move sym).as_str());
         body = fmt3("VOLT_CW_CHECK({}, \"{}\") {}", copy callee, S(f.name), move body);
     }
-    out.append(fmt4("static {} volt_cv_{}({}) {{ {} }}", copy ret, S(f.name), move params, move body).as_str());
+    out.append(fmt4("static __inline__ {} volt_cv_{}({}) {{ {} }}", copy ret, S(f.name), move params, move body).as_str());
     return out;
 }
 
@@ -2400,7 +2725,8 @@ fn command_from(argv: std::vec<str>&, var_name: str, dflt: str) -> str {
     return text;
 }
 
-// the first "error: ..." line of the C compiler's messages, without its prefix
+// the first "error: ..." line of the C compiler's messages, without its prefix; one in a file it read
+// (not what voltc gave it, <stdin>) keeps its place: bad.h:7:10: fatal error: ...
 fn first_error(msg: str) -> str {
     var i: usize = 0;
     while (i < msg.len) {
@@ -2411,7 +2737,7 @@ fn first_error(msg: str) -> str {
         val line = msg[i..e];
         if (contains(line, "error")) {
             // what follows the last "error: "
-            var at: usize? = null;
+            var at: usize = 0;
             var k: usize = 0;
             while (k + 7 <= line.len) {
                 if (starts_at(line, k, "error: ")) {
@@ -2420,7 +2746,7 @@ fn first_error(msg: str) -> str {
                 k += 1;
             }
             var rest = line;
-            if (at) {
+            if (starts_with(line, "<stdin>") || !contains(line[0..at], ".")) {
                 rest = line[at..line.len];
             }
             return trim(rest);
@@ -2466,6 +2792,14 @@ fn preprocessor_flags(cc_args: std::vec<str>&) -> std::vec<str> {
     return out;
 }
 
+// record rt's member Volt calls n: n itself, or the keyword c_vname gave a _
+fn c_member_name(rt: clang::CXType, n: str) -> str {
+    if (n.len > 1 && n[n.len - 1] == '_' && is_keyword(n[0..n.len - 1]) && field_layout(rt, n).0 == 0) {
+        return n[0..n.len - 1];
+    }
+    return n;
+}
+
 // the structs with members Volt can't read (a bitfield, a type it can't parse), and any whose
 // layout an attribute or #pragma pack may change: libclang says where the readable fields are and
 // how big and aligned the struct is. One whose layout is Volt's own is left alone; otherwise padding
@@ -2474,25 +2808,11 @@ fn preprocessor_flags(cc_args: std::vec<str>&) -> std::vec<str> {
 // the LLVM backend places them in a block of C's size. One libclang can't lay out, or one that
 // needs that block aligned past 16, stays partial (only C knows its layout: the LLVM backend
 // refuses it)
-attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usize>&, src: str, span: span) -> void {
-    if (items.len == 0) {
-        return;
-    }
-    var args: std::vec<str> = {};
-    put(&args, "-x");
-    put(&args, "c");
-    put(&args, this.intern(fmt("-std={}", S(this.c_import_std))));
-    for (f&) in this.opts.pp_flags.items() {
-        put(&args, *f);
-    }
-    var tu = clang_parse("volt_c_import.c", src, &args);
-    if (tu.first_error() != null) {
-        return;
-    }
+attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usize>&, unit: c_unit&, span: span) -> void {
     for (k&) in items.items() {
         match (res.items.at(*k).kind) {
             .STRUCT(sd&) => {
-                val rt = tu.record_type(sd.c_name ?? continue) ?? continue;
+                val rt = unit.record_type(sd.c_name ?? continue) ?? continue;
                 val size = clang::clang_Type_getSizeOf(rt);
                 if (size <= 0) {
                     continue;
@@ -2509,7 +2829,7 @@ attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usiz
                         var big: i64 = 0;
                         var most: i64 = 1;
                         for (f&) in sd.fields.items() {
-                            val (fsize, falign) = field_layout(rt, f.name);
+                            val (fsize, falign) = field_layout(rt, c_member_name(rt, f.name));
                             big = if (fsize > big) fsize else big;
                             most = if (falign > most) falign else most;
                         }
@@ -2541,9 +2861,10 @@ attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usiz
                 var same = true; // Volt's own offsets (each field at the next multiple of its alignment)
                 var own_end: u64 = 0;
                 for (f&) in sd.fields.items() {
-                    var n = S(f.name);
+                    val cn = c_member_name(rt, f.name);
+                    var n = S(cn);
                     val bits = clang::clang_Type_getOffsetOf(rt, n.c_str());
-                    val (fsize, falign) = field_layout(rt, f.name);
+                    val (fsize, falign) = field_layout(rt, cn);
                     if (bits < 0 || bits % 8 != 0 || fsize <= 0 || falign <= 0) {
                         known = false;
                         break;
@@ -2553,7 +2874,7 @@ attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usiz
                     natural = natural && off % @cast<u64>(falign) == 0;
                     // a vector C aligns below its size (AArch64 aligns a 32-byte one to 16) is one
                     // Volt's own layout aligns to its size: C's offsets place the struct
-                    natural = natural && falign >= field_vector(rt, f.name);
+                    natural = natural && falign >= field_vector(rt, cn);
                     if (falign > most) {
                         most = falign;
                     }
@@ -2623,7 +2944,9 @@ attach fn preprocess(this: checker&, src: str, run: str, extra: str, span: span)
     val std_flag = fmt("-std={}", S(this.c_import_std));
     val rest: str[6] = { "-E", extra, std_flag.as_str(), "-x", "c", "-" };
     for (a) in rest {
-        put(&args, a);
+        if (a.len > 0) {
+            put(&args, a);
+        }
     }
     var key = S("");
     if (this.opts.running) {
@@ -2862,24 +3185,62 @@ attach fn import_headers(this: checker&, headers: std::vec<std::string>&, dir: s
         built.push('\n');
         put(&res.includes, move line);
     }
-    val decls = try this.preprocess(src.as_str(), built.as_str(), "-P", span);
+    val decls = try this.preprocess(src.as_str(), built.as_str(), "", span);
+    this.c_deps(decls.as_str());
     val macros = try this.preprocess(src.as_str(), built.as_str(), "-dM", span);
     // the token texts point into these, and so do the items made from them
     put(&this.c_texts, move decls);
     val dtext = this.c_texts.at(this.c_texts.len - 1).as_str();
     put(&this.c_texts, move macros);
     val mtext = this.c_texts.at(this.c_texts.len - 1).as_str();
+    if (contains(mtext, "#define _GNU_SOURCE ")) {
+        // (a header that asks for glibc's extensions itself: Volt's C has to before it includes any other)
+        this.c_first = "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n";
+    }
     var d: cdecls = {};
     d.long32 = contains(mtext, "#define __SIZEOF_LONG__ 4\n");
     parse_decls(dtext, &d);
     try this.c_macros(&d, mtext);
     this.c_items(&d, &res, span);
-    if (res.per_use.len > 0) {
-        // what its per-use calls map types with (import_c says where it is: c_per_use)
-        put(&this.c_ctxs, { ns: 0, src: move built, standard: this.c_import_std, keep: false, kept: 0, d: move d, names: copy res.names, c_names: copy res.c_names, enum_names: copy res.enum_names, enum_ints: copy res.enum_ints, complex: copy res.complex, cf32: res.cf32, cf64: res.cf64 });
-        res.ctx = this.c_ctxs.len - 1;
-    }
+    // what its per-use calls map types with (import_c says where it is: c_per_use)
+    put(&this.c_ctxs, { ns: 0, src: move built, standard: this.c_import_std, keep: false, kept: 0, d: move d, names: copy res.names, c_names: copy res.c_names, enum_names: copy res.enum_names, enum_ints: copy res.enum_ints, complex: copy res.complex, cf32: res.cf32, cf64: res.cf64 });
+    res.ctx = this.c_ctxs.len - 1;
     return res;
+}
+
+// the headers preprocessed text came from, by its line markers (# 1 "FILE" 1, a 3 after it for a
+// system's), noted for the build tool: the program's own ones, however deep
+attach fn c_deps(this: checker&, text: str) -> void {
+    for (l) in text.lines().items() {
+        if (!starts_with(l, "# ")) {
+            continue;
+        }
+        val (n, rest) = l.split_once(" \"") ?? continue;
+        var path = S("");
+        var i: usize = 0;
+        while (i < rest.len && rest[i] != '"') {
+            if (rest[i] == '\\' && i + 1 < rest.len) {
+                i += 1; // (a C string's: \\ for a Windows path's \)
+            }
+            path.push(rest[i]);
+            i += 1;
+        }
+        // (1: the file starts here; <built-in> and <stdin> are no files)
+        if (i < rest.len && contains(rest[i..rest.len], " 1") && !contains(rest[i..rest.len], " 3") && !starts_with(path.as_str(), "<")) {
+            this.note_dep(path.as_str());
+        }
+    }
+}
+
+// a file out is made from, for OUT.deps, once each
+attach fn note_dep(this: checker&, path: str) -> void {
+    var full = real_file(path) ?? return;
+    for (d&) in this.import_deps.items() {
+        if (d.as_str() == full.as_str()) {
+            return;
+        }
+    }
+    put(&this.import_deps, move full);
 }
 
 // reads C declarations (preprocessed) into d; function bodies are skipped
@@ -2979,7 +3340,7 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
             if (known.get(df.name) != null || d.env.get(df.name) != null) {
                 continue;
             }
-            val v = const_eval(df.body.items(), &d.env);
+            val v = const_eval(df.body.items(), d);
             if (v) {
                 known.put(df.name, true);
                 d.env.put(df.name, v);
@@ -3050,6 +3411,57 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
             put(&d.call_macros, copy *df);
         }
     }
+    // and what's left of the rest is libclang's to work out: casts to pointers, calls of other
+    // macros, types, places (errno)
+    var bodies: std::map<str, usize> = {};
+    for (i) in 0..defs.len {
+        bodies.put(defs.at(i).name, i);
+    }
+    for (df&) in defs.items() {
+        if (starts_with(df.name, "_") || d.env.get(df.name) != null || texts.get(df.name) != null) {
+            continue;
+        }
+        if (df.body.len == 0) {
+            d.whys.put(df.name, "the header defines it as nothing");
+        } else if (whole_c(&defs, &bodies, df.body.items(), 0)) {
+            put(&d.probes, df.name);
+        } else {
+            d.whys.put(df.name, "it's a macro whose text is no expression or type by itself");
+        }
+    }
+}
+
+// could a macro's body be an expression or a type by itself: its brackets close, it has no ; or
+// assembler, and it doesn't start as a declaration does (extern "C" {)? The macros it names the same
+fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32) -> bool {
+    var open: i32 = 0;
+    for (i) in 0..t.len {
+        match (t[i]) {
+            .P(p) => {
+                if (p == "(" || p == "[" || p == "{") {
+                    open += 1;
+                } else if (p == ")" || p == "]" || p == "}") {
+                    open -= 1;
+                    if (open < 0) {
+                        return false;
+                    }
+                } else if (p == ";") {
+                    return false;
+                }
+            },
+            .ID(n) => {
+                if (n == "extern" || n == "static" || n == "typedef" || n == "return" || n == "do" || n == "if" || n == "else" || n == "for" || n == "while" || n == "goto" || n == "asm" || n == "__asm__") {
+                    return false;
+                }
+                val at = bodies.get(n);
+                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1)) {
+                    return false;
+                }
+            },
+            default => {},
+        }
+    }
+    return open == 0;
 }
 
 // the function a macro body calls when the body is that call, maybe parenthesized: f(...) or (f(...))
@@ -3081,6 +3493,14 @@ fn called_in(t: ctok[..]) -> str? {
     }
 }
 
+// a C name as Volt declares it: a Volt keyword's gets a _ (in_, error_, match_), as a C++ one's does
+attach fn c_vname(this: checker&, n: str) -> str {
+    if (!is_keyword(n)) {
+        return n;
+    }
+    return this.intern(fmt("{}_", S(n)));
+}
+
 // one Volt item per C struct, fn, variable and constant
 attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> void {
     var m: cmapper = { d: d, span: span };
@@ -3110,12 +3530,25 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
             cn.append(s.tag);
             c = this.intern(move cn);
         }
+        name = this.c_vname(name);
         if (starts_with(name, "__") || taken.get(name) != null) {
             continue;
         }
         taken.put(name, true);
         m.names.put(s.tag, name);
         c_names.put(s.tag, c);
+    }
+    var renamed: std::map<str, bool> = {}; // members Volt names with a _ (c_items' fields)
+    for (s&) in d.structs.items() {
+        if (s.fields) {
+            for (f&) in s.fields.items() {
+                if (is_keyword(f.name) && renamed.get(f.name) == null) {
+                    renamed.put(f.name, true);
+                    // Volt's C names the member as Volt does
+                    put(&res.includes, fmt2("#define {}_ {}", S(f.name), S(f.name)));
+                }
+            }
+        }
     }
     // an anonymous struct or union typing a named field is OUTER_FIELD: a typedef of the field's
     // __typeof__ in the generated C (outer ones first, so nested ones can name them)
@@ -3153,22 +3586,53 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
             break;
         }
     }
+    // libclang sees what the C compiler will, the headers then the typedefs above: it lays out the
+    // structs only it can (lay_out_partial), and says what the parser and c_macros couldn't
+    this.c_drop_named(d);
+    var need = d.unread || d.layout_attrs || d.probes.len > 0;
+    for (s&) in d.structs.items() {
+        if (need || m.names.get(s.tag) == null) {
+            continue;
+        }
+        if (s.fields) {
+            for (f&) in s.fields.items() {
+                need = need || f.name.len == 0 || m.ty_of(&f.ty) == null || m.wide_vector(&f.ty);
+            }
+        }
+    }
+    var unit: c_unit? = null;
+    if (need) {
+        unit = this.c_ask(d, res);
+    }
     // a named enum (by its first typedef, else its tag) is a Volt enum of C's values and integer
     // type, each enumerator a constant of it (one repeating a value names the first one's variant);
     // an anonymous one's stay integer constants
     for (e&) in d.enums.items() {
         var lo: i128 = 0;
         var hi: i128 = 0;
-        for (x&) in e.values.items() {
-            if (*x < lo) {
-                lo = *x;
+        // (one libclang couldn't give a value either isn't there)
+        var names: std::vec<str> = {};
+        var values: std::vec<i128> = {};
+        for (i) in 0..e.names.len {
+            val x = *e.values.at(i) ?? continue;
+            put(&names, this.c_vname(*e.names.at(i)));
+            put(&values, x);
+            if (x < lo) {
+                lo = x;
             }
-            if (*x > hi) {
-                hi = *x;
+            if (x > hi) {
+                hi = x;
             }
         }
         var int: str = "i32";
-        if (lo < -2147483648 || hi > 2147483647) {
+        val base = e.base;
+        if (base) {
+            int = base;
+        } else if (e.small && lo >= -128 && hi <= 255 && (lo >= 0 || hi <= 127)) {
+            int = if (lo < 0) "i8" else "u8";
+        } else if (e.small && lo >= -32768 && hi <= 65535 && (lo >= 0 || hi <= 32767)) {
+            int = if (lo < 0) "i16" else "u16";
+        } else if (lo < -2147483648 || hi > 2147483647) {
             if (lo >= 0 && hi <= 4294967295) {
                 int = "u32";
             } else if (hi <= 9223372036854775807) {
@@ -3189,34 +3653,35 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         } else if (anon) {
             continue;
         }
-        if (e.names.len == 0 || starts_with(name, "__") || taken.get(name) != null) {
+        name = this.c_vname(name);
+        if (names.len == 0 || starts_with(name, "__") || taken.get(name) != null) {
             continue;
         }
         taken.put(name, true);
         m.enum_names.put(e.tag, name);
         var variants: std::vec<variant> = {};
         var firsts: std::vec<str> = {};
-        for (i) in 0..e.names.len {
-            var first = *e.names.at(i);
+        for (i) in 0..names.len {
+            var first = *names.at(i);
             var dup = false;
             for (k) in 0..i {
-                if (!dup && *e.values.at(k) == *e.values.at(i)) {
-                    first = *e.names.at(k);
+                if (!dup && *values.at(k) == *values.at(i)) {
+                    first = *names.at(k);
                     dup = true;
                 }
             }
             if (!dup) {
-                put(&variants, { name: first, payload: null, value: c_int_expr(*e.values.at(i), span), span: span });
+                put(&variants, { name: first, payload: null, value: c_int_expr(*values.at(i), span), span: span });
             }
             put(&firsts, first);
         }
         put(&res.items, m.citem(item_kind::ENUM({ name: name, backing: m.path_ty(int), variants: move variants, is_error: false, c_enum: true })));
-        for (i) in 0..e.names.len {
+        for (i) in 0..names.len {
             var segs: std::vec<path_seg> = {};
             put(&segs, { name: name, args: null });
             put(&segs, { name: *firsts.at(i), args: null });
             var init: expr = { kind: expr_kind::PATH({ segs: move segs, span: span }), span: span };
-            val pt: pat = { kind: pat_kind::BIND(*e.names.at(i)), span: span };
+            val pt: pat = { kind: pat_kind::BIND(*names.at(i)), span: span };
             put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: m.path_ty(name), init: move init, span: span, c_name: null })));
         }
     }
@@ -3312,7 +3777,7 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 // a vector wider than 16 bytes: C may align it below its size (AArch64 to 16), so
                 // libclang lays the struct out (lay_out_partial)
                 wide = wide || m.wide_vector(&f.ty);
-                put(&fields, { name: f.name, ty: t ?? @panic("ty"), fallback: null, vis: vis::PUBLIC, span: span });
+                put(&fields, { name: this.c_vname(f.name), ty: t ?? @panic("ty"), fallback: null, vis: vis::PUBLIC, span: span });
             }
         }
         put(&res.items, m.citem(item_kind::STRUCT({ name: *name, spec: null, fields: move fields, is_extern: true, is_comptime: false, c_name: *c, c_partial: partial || wide, c_union: s.is_union })));
@@ -3327,13 +3792,9 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
             put(&wide_items, res.items.len - 1);
         }
     }
-    // libclang sees what the C compiler will: the headers, then the typedefs and accessors above
-    var all_c = S("");
-    for (inc&) in res.includes.items() {
-        all_c.append(inc.as_str());
-        all_c.push('\n');
+    if (unit) {
+        this.lay_out_partial(res, &partial_items, &unit, span);
     }
-    this.lay_out_partial(res, &partial_items, all_c.as_str(), span);
     // libclang gave no layout: Volt's own, which is C's wherever C aligns a vector to its size
     for (k&) in wide_items.items() {
         match (res.items.at(*k).kind) {
@@ -3368,13 +3829,19 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
     // every other typedef is a type name too: pointers, integers, function pointers, a struct's
     // second name (one Volt can't map, or whose name is taken, is skipped)
     for (n) in d.typedef_order.items() {
-        if (starts_with(n, "__") || taken.get(n) != null) {
+        val vn = this.c_vname(n);
+        if (starts_with(n, "__") || taken.get(vn) != null) {
             continue;
         }
         val t = d.typedefs.get(n) ?? continue;
-        val vt = m.ty_of(t) ?? continue;
-        taken.put(n, true);
-        put(&res.items, m.citem(item_kind::ALIAS(n, move vt)));
+        var vt = m.ty_of(t);
+        match (*(m.resolve(t, 0) ?? t)) {
+            // (a function type: the function pointer it's always used as, one that isn't null)
+            .FUNC(ps&, ret, va) => { vt = m.fn_ty(ps, ret, va); },
+            default => {},
+        }
+        taken.put(vn, true);
+        put(&res.items, m.citem(item_kind::ALIAS(vn, vt ?? continue)));
     }
     // the complex structs' names (past a header's own cf64)
     m.cf32 = this.untaken(&taken, "cf32");
@@ -3383,6 +3850,7 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
     // skipped. One taking or giving a long double or a _Complex is called through a wrapper (C
     // converts them: the ABI is the C compiler's), unless it's varargs
     var seen_fns: std::map<str, bool> = {};
+    var fn_items: std::map<str, usize> = {}; // a function -> its item
     var wraps: std::vec<std::string> = {};
     for (f&) in d.fns.items() {
         if (seen_fns.get(f.name) != null) {
@@ -3427,24 +3895,28 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 a.append_uint(@cast<u64>(i));
                 pn = this.intern(move a);
             }
-            put(&params, { name: pn ?? "", ty: move t, fallback: null, mutable: false, is_static: false, is_comptime: false, span: span });
+            put(&params, { name: this.c_vname(pn ?? ""), ty: move t, fallback: null, mutable: false, is_static: false, is_comptime: false, span: span });
         }
-        if (!ok) {
+        val rt = m.wrap_ty(&f.ret);
+        var w: std::string? = null;
+        if (ok && va) {
+            w = m.va_wrapper(f, &c_names);
+        } else if (ok && wrap) {
+            w = m.wrapper(f, &c_names);
+        }
+        if (ok && va && w == null) {
+            d.whys.put(f.name, "it takes a va_list and nothing before it, and C needs a parameter to start one after");
             continue;
         }
-        val ret = m.wrap_ty(&f.ret) ?? continue;
-        var c_name: str? = null;
-        if (va) {
-            val w = m.va_wrapper(f, &c_names) ?? continue;
-            put(&wraps, move w);
-            val cn = this.intern(fmt("volt_cv_{}", S(f.name)));
-            put(&res.statics, cn);
-            c_name = cn;
+        if (!ok || rt == null || (wrap && w == null)) {
+            put(&res.per_use, f.name); // (a type Volt has none for: C may still take a call, or says why not)
+            continue;
         }
-        if (wrap) {
-            val w = m.wrapper(f, &c_names) ?? continue;
-            put(&wraps, move w);
-            val cn = this.intern(fmt("volt_cw_{}", S(f.name)));
+        val ret = rt ?? continue;
+        var c_name: str? = null;
+        if (va || wrap) {
+            put(&wraps, w ?? continue);
+            val cn = this.intern(fmt2("volt_c{}_{}", S(if (va) "v" else "w"), S(f.name)));
             put(&res.statics, cn);
             c_name = cn;
         }
@@ -3456,7 +3928,33 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 this.c_shims.put(f.name, true);
             }
         }
-        put(&res.items, m.citem(item_kind::FN({ name: f.name, spec: null, params: move params, c_varargs: f.variadic || va, ret: move ret, body: null, is_async: false, is_comptime: false, extern_abi: C_HEADER, is_export: false, is_attach: false, c_name: c_name })));
+        val vn = this.c_vname(f.name);
+        if (vn != f.name && c_name == null) {
+            c_name = f.name;
+        }
+        put(&res.items, m.citem(item_kind::FN({ name: vn, spec: null, params: move params, c_varargs: f.variadic || va, ret: move ret, body: null, is_async: false, is_comptime: false, extern_abi: C_HEADER, is_export: false, is_attach: false, c_name: c_name })));
+        fn_items.put(f.name, res.items.len - 1);
+    }
+    // a #define naming one of them: that function by the macro's name too
+    for (a) in d.fn_aliases.items() {
+        if (seen_fns.get(a.0) != null || taken.get(a.0) != null) {
+            continue;
+        }
+        seen_fns.put(a.0, true);
+        val at = fn_items.get(a.1);
+        if (at == null) {
+            put(&res.per_use, a.0);
+            continue;
+        }
+        var it = copy *res.items.at(*(at ?? continue));
+        match (it.kind) {
+            .FN(f&) => {
+                f.c_name = f.c_name ?? f.name;
+                f.name = this.c_vname(a.0);
+            },
+            default => {},
+        }
+        put(&res.items, move it);
     }
     // function-like macros no function or type has the name of
     for (n) in d.fn_macros.items() {
@@ -3474,10 +3972,20 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
     for (w&) in wraps.items() {
         put(&res.includes, copy *w);
     }
-    // extern variables, bound to their C names
+    // extern variables, bound to their C names (one of no size, char version[], is read as the pointer
+    // C makes of it)
+    var seen_vars: std::map<str, bool> = {};
     for (v&) in d.vars.items() {
+        seen_vars.put(v.name, true);
+        if (d.sizeless(&v.ty)) {
+            match (*(d.chase(&v.ty) ?? &v.ty)) {
+                .ARRAY(e, n) => { put(&d.reads, { name: v.name, ty: ctype::PTR(copy e), how: "a" }); },
+                default => {},
+            }
+            continue;
+        }
         val t = m.ty_of(&v.ty) ?? continue;
-        val pt: pat = { kind: pat_kind::BIND(v.name), span: span };
+        val pt: pat = { kind: pat_kind::BIND(this.c_vname(v.name)), span: span };
         put(&res.items, m.citem(item_kind::GLOBAL({ mutable: true, is_comptime: false, is_static: false, pat: pt, ty: move t, init: null, span: span, c_name: v.name })));
     }
     // a #define naming one of them under another name: that variable by the macro's name (macOS's
@@ -3548,8 +4056,28 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         val pt: pat = { kind: pat_kind::BIND(cm.name), span: span };
         put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: move t, init: null, span: span, c_name: null, c_get: getter })));
     }
-    // constants: an int gets the first of i32, u32, i64, u64 that its suffixes allow and its value fits,
-    // a float f64; a negative value is `-literal`
+    // a #define C reads each time it's used (c_macro_read)
+    for (r&) in d.reads.items() {
+        if (seen_fns.get(r.name) != null || taken.get(r.name) != null || (seen_vars.get(r.name) != null && r.how != "a")) {
+            continue;
+        }
+        seen_fns.put(r.name, true);
+        var how = r.how;
+        val t = m.wrap_ty(&r.ty);
+        match (*(m.resolve(&r.ty, 0) ?? &r.ty)) {
+            .LDOUBLE => { how = "d"; }, // (read as a double)
+            default => {
+                if (t == null || m.needs_wrap(&r.ty)) {
+                    d.whys.put(r.name, "its type is one Volt has none for");
+                    continue;
+                }
+            },
+        }
+        val pt: pat = { kind: pat_kind::BIND(this.c_vname(r.name)), span: span };
+        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: t ?? continue, init: null, span: span, c_name: null, c_get: this.intern(fmt2("#{}:{}", S(how), S(r.name))) })));
+    }
+    // constants, of their C types (an int's: i32, u32, i64 or u64; a double's f64); a negative value is
+    // `-literal`
     for (k&) in d.consts.items() {
         if (starts_with(k.name, "__") || m.enum_names.get(k.in_enum ?? "") != null) {
             continue;
@@ -3571,6 +4099,14 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
             } else {
                 continue;
             }
+            if (v.tn == "bool") {
+                val pt: pat = { kind: pat_kind::BIND(this.c_vname(k.name)), span: span };
+                put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: m.path_ty("bool"), init: { kind: expr_kind::BOOL(x != 0), span: span }, span: span, c_name: null })));
+                continue;
+            }
+            if (v.tn.len > 0) {
+                tn = v.tn; // (a cast's: (unsigned char)3)
+            }
             neg = x < 0;
             if (neg) {
                 lit = expr_kind::INT(@cast<u128>(-x));
@@ -3578,7 +4114,7 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 lit = expr_kind::INT(@cast<u128>(x));
             }
         } else {
-            tn = "f64";
+            tn = if (v.tn.len > 0) v.tn else "f64";
             neg = v.f < 0.0 || (v.f == 0.0 && 1.0 / v.f < 0.0);
             if (neg) {
                 lit = expr_kind::FLOAT(-v.f, std::softfloat::f64_to_f128(@bitcast<u64>(-v.f)));
@@ -3590,12 +4126,12 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         if (neg) {
             init = { kind: expr_kind::UNARY(unop::NEG, bx(move init)), span: span };
         }
-        val pt: pat = { kind: pat_kind::BIND(k.name), span: span };
+        val pt: pat = { kind: pat_kind::BIND(this.c_vname(k.name)), span: span };
         put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: m.path_ty(tn), init: move init, span: span, c_name: null })));
     }
     // string #defines: str constants
     for (k&) in d.str_consts.items() {
-        val pt: pat = { kind: pat_kind::BIND(k.name), span: span };
+        val pt: pat = { kind: pat_kind::BIND(this.c_vname(k.name)), span: span };
         val init: expr = { kind: expr_kind::STR(S(k.text)), span: span };
         put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: m.path_ty("str"), init: init, span: span, c_name: null })));
     }
@@ -3809,6 +4345,19 @@ attach fn c_ptr(this: checker&, sym: str) -> std::string {
     return n;
 }
 
+// a constant's initializer (c_items' literals) as text that tells one value from another
+fn const_key(e: expr?) -> std::string {
+    val x = e ?? return S("");
+    match (x.kind) {
+        .INT(v) => { return unum(@cast<u64>(v)); },
+        .FLOAT(f, q) => { return fmt("f{}", unum(@bitcast<u64>(f))); },
+        .STR(s) => { return fmt("s{}", copy s); },
+        .BOOL(b) => { return S(if (b) "true" else "false"); },
+        .UNARY(o, y) => { return fmt("-{}", const_key(copy *y)); },
+        default => { return S(""); },
+    }
+}
+
 // `use { "a.h", "b.h" } as alias;`: the headers' declarations as namespace alias
 attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, ns: u32, standard: str, span: span) -> compile_error!void {
     val file = this.files.at(@cast<usize>(span.file)).name;
@@ -3889,6 +4438,12 @@ attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, 
                         kind = 2;
                         key_name = b;
                         name = b;
+                        // (a constant with another value is another: each header's own VERSION)
+                        if (l.init != null && l.c_name == null) {
+                            key_name = this.intern(fmt2("{}={}", S(b), const_key(copy l.init)));
+                        } else if (starts_with(l.c_get ?? "", "#")) {
+                            key_name = this.intern(fmt2("{}#{}", S(b), unum(@cast<u64>(this.c_ctxs.len))));
+                        }
                     },
                     default => { continue; },
                 }

@@ -289,6 +289,10 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
                     put(&names, f.name);
                 }
             }
+            val why = this.c_member_why(sid, name);
+            if (why) {
+                return with_help(fail(span, fmt2("{} has no field '{}'", this.ty_name(t), S(name))), copy why);
+            }
         },
         .TUPLE(ts, tnames) => {
             for (n&) in tnames.items() {
