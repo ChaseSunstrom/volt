@@ -91,7 +91,7 @@ They go anywhere after the command, before or after the files.
 | `SDKROOT` | macOS: the SDK whose headers C and C++ imports read (default: what `xcrun` says) |
 | `VOLT_CLANG_RESOURCE_DIR` | libclang's resource directory, when `clang -print-resource-dir` can't find it |
 | `NO_COLOR` | turn colour off (with `--color auto`) |
-| `VOLT_CACHE` | where voltc keeps what it builds once: its compiled runtime and imported code in other languages (default `$XDG_CACHE_HOME/volt`, then `~/.cache/volt`; `%LOCALAPPDATA%\volt` on Windows). Deleting it is safe |
+| `VOLT_CACHE` | where voltc keeps what it builds once: its compiled runtime, imported code in other languages and precompiled C++ headers (default `$XDG_CACHE_HOME/volt`, then `~/.cache/volt`; `%LOCALAPPDATA%\volt` on Windows). Deleting it is safe |
 | `VOLT_TRIPLE` | with `emit-llvm`: the LLVM triple to lower for instead of the host's (`aarch64-unknown-linux-gnu`, say) |
 
 An import of code in another language but C and C++ (`use { "geom.rs" }`, `use { "Geo.cs" }`...) goes

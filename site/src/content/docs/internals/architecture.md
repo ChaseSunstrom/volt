@@ -45,7 +45,7 @@ source ─▶ lexer ─▶ parser ─▶ checker ─▶ typed IR ─┬─▶ cg
 | `errors.volt`, `enums.volt`, `matching.volt` | error unions and optionals, enums, match |
 | `closures.volt`, `asyncs.volt`, `comptime.volt` | closures, async frames, the comptime interpreter |
 | `print.volt` | checked format strings |
-| `cimport.volt`, `cuse.volt`, `cppimport.volt`, `clang.volt` | C and C++ headers (libclang for layouts, C++, and C macros and varargs calls per use) |
+| `cimport.volt`, `cfill.volt`, `cuse.volt`, `cppimport.volt`, `clang.volt` | C and C++ headers (libclang for layouts, C++, what the C parser leaves, and C macros and varargs calls per use) |
 | `langimport.volt`, `rustgen.volt` | `use` of code in other languages (bolt imports it), and instances of its generics |
 | `ir.volt` | the typed IR |
 | `cgen.volt`, `lgen.volt` | the C and LLVM backends |
