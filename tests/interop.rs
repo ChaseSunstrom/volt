@@ -4043,3 +4043,46 @@ fn odd_dotnet() {
     };
     odd("dotnet", &[], &[("DOTNET", &dotnet)]);
 }
+
+/// An assembly another one needs isn't there: only what needs it is left out, saying so.
+#[test]
+fn dotnet_missing_assembly() {
+    let Some(dotnet) = local_tool("dotnet", "--version") else {
+        eprintln!("dotnet isn't installed: skipping use dotnet");
+        return;
+    };
+    let e = Env::new("dotnet-missing");
+    let fx = Path::new(ROOT).join("tests/interop/dotnet_missing");
+    let version = String::from_utf8(Command::new(&dotnet).arg("--version").output().unwrap().stdout).unwrap();
+    let net = version.trim().split('.').next().unwrap();
+    // each in a directory of its own, as msbuild takes every source below a project's
+    let build = |name: &str, needs: &str| {
+        let at = e.dir.join(name);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::copy(fx.join(format!("{name}.cs")), at.join(format!("{name}.cs"))).unwrap();
+        std::fs::write(at.join(format!("{name}.csproj")), format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net{net}.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n{needs}  </ItemGroup>\n</Project>\n")).unwrap();
+        ok(dotnet_cmd(&dotnet).args(["build", "-c", "Release", "--nologo", "-o", "out"]).current_dir(&at).output().unwrap(), "dotnet build");
+        at.join("out").join(format!("{name}.dll"))
+    };
+    let parts = build("Parts", "");
+    let lib = build("Lib", &format!("    <Reference Include=\"Parts\"><HintPath>{}</HintPath></Reference>\n", parts.display()));
+    let dir = e.dir.join("app");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(lib, dir.join("Lib.dll")).unwrap();
+    std::fs::copy(fx.join("main.volt"), dir.join("main.volt")).unwrap();
+    let volt = |args: &[&str], set: &[(&str, &str)]| {
+        let mut c = Command::new(&e.voltc);
+        c.args(args).arg("main.volt").current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std")).envs(set.iter().copied());
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome")).env("DOTNET", &dotnet);
+        c.output().unwrap()
+    };
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(volt(&["run", "--backend", backend], &[]), "voltc run"), "11 42\n", "use dotnet ({backend})");
+    }
+    let o = volt(&["check"], &[("VOLT_SHOW_IMPORT", "1")]);
+    let shown = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    // (Mill, whose base is there, is "a type": .NET doesn't say which it couldn't load)
+    for name in ["Cart.Wheel", "Cart.Fit", "Cart.Spare", "a type", "Tools.Make"] {
+        assert!(shown.lines().any(|l| l.contains(name) && l.contains("Parts")), "{name} is left out, naming the assembly:\n{shown}");
+    }
+}
