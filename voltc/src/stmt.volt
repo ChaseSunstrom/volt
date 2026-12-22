@@ -241,7 +241,10 @@ attach fn decl_type(this: checker&, t: ty&, init: expr*) -> compile_error!u32 {
                     default => {},
                 }
                 if (!done) {
+                    // (only its type is wanted: what it moves, it moves when it's checked again as the value)
+                    val before = copy this.cx.moved;
                     val v = try this.expr(ie, null);
+                    this.cx.moved = copy before;
                     match (*this.t.get(v.ty)) {
                         .ARRAY(x, len) => { count = @cast<i128>(len); },
                         default => { return fails(t.span, "T[] needs an initializer with a known length"); },
