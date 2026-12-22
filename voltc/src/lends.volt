@@ -256,6 +256,7 @@ fn addr_prov(r: tval&, place: tval&) -> void {
         }
     }
     r.root = place.root;
+    r.loan = place.inside;
 }
 
 // the place a reference (pointer, slice) value r reaches: mutable unless r's pointee is read-only,
@@ -267,6 +268,7 @@ fn through(place: tval&, r: tval) -> void {
     place.ro = r.ro >> 1;
     place.via = deeper(r.via, 1);
     place.root = r.root;
+    place.inside = r.loan;
 }
 
 // a value from either of two (a ?? b, match arms): read-only where either is, named after the first

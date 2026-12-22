@@ -241,7 +241,10 @@ attach fn decl_type(this: checker&, t: ty&, init: expr*) -> compile_error!u32 {
                     default => {},
                 }
                 if (!done) {
+                    // (only its type is wanted: what it moves, it moves when it's checked again as the value)
+                    val before = copy this.cx.moved;
                     val v = try this.expr(ie, null);
+                    this.cx.moved = copy before;
                     match (*this.t.get(v.ty)) {
                         .ARRAY(x, len) => { count = @cast<i128>(len); },
                         default => { return fails(t.span, "T[] needs an initializer with a known length"); },
@@ -679,11 +682,18 @@ attach fn ret(this: checker&, v: expr*, span: span) -> compile_error!tval {
         default => {},
     }
     var value: tval? = null;
+    var may_fail = false; // an error, or an error union that may hold one: anything else is a success
     if (v) {
         val e = v;
         try this.escapes(e, rt);
         this.warn_held_return(e);
         val x = try this.expr(e, rt);
+        may_fail = x.ty == ANYERR;
+        match (*this.t.get(x.ty)) {
+            .ERR_UNION(a, b) => { may_fail = true; },
+            .ENUM(id) => { may_fail = this.ei(id).is_error; },
+            default => {},
+        }
         // a std::func in this function's own memory lends its fn only while it lives
         if ((this.fn_holder(x.ty) ?? NO_TY) == rt && x.via == null && x.root != null) {
             return fail(e.span, fmt3("can't return '{}' as a {}: the fn value a {} lends is gone once it is, when this function returns (return the std::func itself)", S(x.root ?? ""), this.ty_name(rt), this.ty_name(x.ty)));
@@ -701,7 +711,7 @@ attach fn ret(this: checker&, v: expr*, span: span) -> compile_error!tval {
     val top = this.cx.scopes.len - 1;
     var defers = try this.scope_exit_code(top, 0, false);
     val slot = this.ret_slot();
-    if (is_eu && this.has_errdefer(top)) {
+    if (is_eu && may_fail && this.has_errdefer(top)) {
         val err_defers = try this.scope_exit_code(top, 0, true);
         {
             val code = this.eu_code(rt, slot.c);
@@ -756,7 +766,13 @@ attach fn brk(this: checker&, label: str?, v: expr*, span: span) -> compile_erro
             return fails(e.span, "only loop and labeled blocks can break with a value");
         }
         val g = try this.expr(e, this.cx.loops.at(li).break_ty);
-        var value = try this.take(g, e.span);
+        val known = this.cx.loops.at(li).break_ty;
+        var value = vnew(0, 0);
+        if (known != null && g.ty != NEVER) {
+            value = try this.take_into(g, known ?? VOID, e.span); // (a box where a T& is wanted is lent)
+        } else {
+            value = try this.take(g, e.span);
+        }
         // a value that leaves first (break :l return x, an if value's arm that's continue) never gets
         // to break: it gives the block no value and no type
         if (value.ty == NEVER) {
@@ -830,6 +846,8 @@ attach fn back_edge(this: checker&, li: usize) -> compile_error!void {
     if (this.cx.dead > 0) {
         return;
     }
+    val moved = copy this.cx.moved;
+    this.cx.loops.at(li).moved_at_test.add_all(&moved);
     this.stale_at_back_edge(li);
     // a reference a local from outside the loop took after a suspend in it is held at that
     // suspend on the next pass (p = &n after the suspend)
@@ -881,10 +899,14 @@ attach fn push_loop(this: checker&, label: str?, is_block: bool, value: bool, wa
 attach fn finish_loop(this: checker&, body: std::vec<u32>, body_div: bool, span: span, value_needs_break: bool) -> compile_error!tval {
     val lc = this.cx.loops.pop() ?? return fails(span, "");
     // what was moved on the way to a break is moved after the loop too; when the body always leaves
-    // (a return, an endless loop), its end is never reached, and only the breaks count
+    // (a return, an endless loop), its end is never reached, and only the breaks count. A loop also
+    // ends at its test, which a round that returns never gets back to
     if (body_div) {
         this.cx.moved = copy lc.moved_at_break;
     } else {
+        if (!lc.is_block) {
+            this.cx.moved = copy lc.moved_at_test;
+        }
         this.cx.moved.add_all(&lc.moved_at_break);
     }
     var stmts = move body;
@@ -1029,7 +1051,8 @@ attach fn loop_expr(this: checker&, label: str?, b: block&, want: u32?, span: sp
     return this.finish_loop(nodes(this.ir.node(ir_kind::LOOP(body), VOID)), true, span, false);
 }
 
-// `while (cond) { ... }`; the condition may narrow an optional or pointer inside the body
+// `while (cond) { ... }`; the condition may narrow an optional or pointer inside the body. `while
+// (true)` ends only by a break, as loop does, so with none the code after it is never reached
 attach fn while_expr(this: checker&, label: str?, c: expr&, b: block&, span: span) -> compile_error!tval {
     val li = this.push_loop(label, false, false, null);
     val cont = this.cx.loops.at(li).cont ?? 0;
@@ -1044,6 +1067,7 @@ attach fn while_expr(this: checker&, label: str?, c: expr&, b: block&, span: spa
         this.cx.loops.pop();
         return copy e;
     };
+    this.cx.loops.at(li).moved_at_test = copy this.cx.moved;
     this.push_narrow(&cd.narrow);
     val r = this.block_code(b);
     this.pop_narrow(&cd.narrow);
@@ -1067,11 +1091,18 @@ attach fn while_expr(this: checker&, label: str?, c: expr&, b: block&, span: spa
         }
         test = w.c;
     }
-    put(&round, this.ir.if_(this.ir.unary(unop_ir::NOT, test, BOOL), this.ir.goto_(brk_l), null));
+    var endless = false;
+    match (c.kind) {
+        .BOOL(b) => { endless = b; },
+        default => {},
+    }
+    if (!endless) {
+        put(&round, this.ir.if_(this.ir.unary(unop_ir::NOT, test, BOOL), this.ir.goto_(brk_l), null));
+    }
     put(&round, bc.c);
     put(&round, this.ir.label_at(cont));
     val body = this.ir.block(move round);
-    return this.finish_loop(nodes(this.ir.node(ir_kind::LOOP(body), VOID)), false, span, false);
+    return this.finish_loop(nodes(this.ir.node(ir_kind::LOOP(body), VOID)), endless, span, false);
 }
 
 // deleting the temporaries kept since mark (a while condition's), each if live, and marking them dead
@@ -1418,6 +1449,7 @@ attach fn for_inner(this: checker&, f: for_loop&, want: u32?, span: span) -> com
         }
     }
     val li = this.push_loop(f.label, false, false, null);
+    this.cx.loops.at(li).moved_at_test = copy this.cx.moved;
     val cont = this.cx.loops.at(li).cont ?? 0;
     val brk_l = this.cx.loops.at(li).brk;
     // the range's "last round" check leaves the loop

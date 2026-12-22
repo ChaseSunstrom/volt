@@ -458,6 +458,19 @@ attach fn copy_sub(this: checker&, body: std::vec<u32>&, r: u32, obj: u32, i: u3
     }
 }
 
+// the error for moving a value that isn't a whole local: it's copied instead, or, when it's what `if
+// (o)` found in the optional o, bound by the if
+attach fn stays_put(this: checker&, v: tval, span: span) -> compile_error {
+    val name = v.root ?? "";
+    val l = this.lookup_local(name);
+    if (l) {
+        if (l.orig_c != null && (this.t.opt_inner(l.orig_ty) ?? VOID) == v.ty) {
+            return fail(span, fmt4("can't move the {} out of '{}': if ({}) only looks at it; bind it to move it: if (val v = {})", this.ty_name(v.ty), S(name), S(name), S(name)));
+        }
+    }
+    return fail(span, fmt("can't move a {} out of a field, element or reference; copy it instead: copy x", this.ty_name(v.ty)));
+}
+
 // Use a value by value (let, assignment, argument, return, literal member...). An owned local of a
 // type that needs delete is moved: its flag clears so its scope won't delete it.
 attach fn take(this: checker&, v: tval, span: span) -> compile_error!tval {
@@ -474,7 +487,7 @@ attach fn take(this: checker&, v: tval, span: span) -> compile_error!tval {
         },
         default => {},
     }
-    val name = v.owner ?? return fail(span, fmt("can't move a {} out of a field, element or reference; copy it instead: copy x", this.ty_name(v.ty)));
+    val name = v.owner ?? return this.stays_put(v, span);
     val l = this.lookup_local(name) ?? return fails(span, "");
     // inside a loop it needs a new value before the next pass: checked where the loop goes around
     this.cx.moved.add(l.c);

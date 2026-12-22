@@ -108,9 +108,10 @@ change. Volt has no lifetimes to write and no borrow errors; it looks at each fu
 ### A view used after its container changed
 
 A slice, `str`, reference or iterator that a method gave out of a container (`xs.items()`,
-`name.as_str()`, `m.get(k)`) looks into the container's storage. A call that may move or free that
-storage (`push`, `insert`, `reserve`, `append`, `clear`, `remove` and the like, marked `@invalidates`
-in std) leaves the view looking at what may be gone:
+`name.as_str()`, `m.get(k)`), or a reference to one of its elements (`&xs[0]`), looks into the
+container's storage. A call that may move or free that storage (`push`, `insert`, `reserve`,
+`append`, `clear`, `remove` and the like, marked `@invalidates` in std) leaves the view looking at
+what may be gone:
 
 ```volt ignore
 val s = xs.items();
@@ -135,6 +136,9 @@ A read on any path after the change warns, a loop's next pass included. What cou
 - a call of a closure held in a local whose body makes such a change to a container it captured
   (`|xs&| () { xs.push(1) ... }`). A closure that captured a view warns where it's called after the
   view's container changed.
+
+`std::fmt::write(&s, "[{}]", s.as_str())` warns at the value, as does `s` itself there: the values
+are read before the text goes out, and writing to `s` may move what they look at. `copy s` is fine.
 
 A function that isn't a method is taken to lend its result out of its first reference, pointer or
 slice parameter: after `val tp = str_views(&names)`, `tp` looks into `names`, a result that's a

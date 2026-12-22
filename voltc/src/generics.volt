@@ -367,13 +367,16 @@ attach fn fn_gval(this: checker&, x: expr&, t: u32, e: u32) -> compile_error!gva
     }
 }
 
-// an env with the params bound so far (unbound ones are left out)
+// an env with the params bound so far (the others name nothing: a program's own struct T, or a val N,
+// isn't what an unbound T or N of std's stands for)
 attach fn partial_env(this: checker&, ns: u32, gps: std::vec<gparam>&, binds: std::vec<gval?>&) -> u32 {
     var e: env = { ns: ns };
     for (i) in 0..gps.len {
         val b = *binds.at(i);
         if (b) {
             put(&e.generics, { name: gps.at(i).name, g: b, ty: param_ty(gps.at(i)) });
+        } else {
+            put(&e.unbound, gps.at(i).name);
         }
     }
     return this.new_env(move e);
@@ -679,6 +682,13 @@ attach fn infer(this: checker&, pat: ty&, actual: u32, gps: std::vec<gparam>&, b
                 .FN_VAL(ps&, r) => {
                     aps = ps;
                     ar = r;
+                },
+                .CLOSURE(c) => {
+                    // a closure becomes the fn value; a generic one has no types of its own yet
+                    if (this.ci(c).gen == null) {
+                        aps = &this.ci(c).params;
+                        ar = this.ci(c).ret;
+                    }
                 },
                 default => {},
             }
@@ -1417,6 +1427,13 @@ fn needs_context(e: expr&) -> bool {
     }
 }
 
+fn is_closure_lit(e: expr&) -> bool {
+    match (e.kind) {
+        .CLOSURE(c&) => { return true; },
+        default => { return false; },
+    }
+}
+
 // can decl d take n arguments (receiver not counted)?
 attach fn arity_fits(this: checker&, d: u32, n: usize) -> bool {
     val f = this.fn_decl_of(d) ?? return false;
@@ -1605,9 +1622,17 @@ attach fn resolve_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tva
     for (k) in 0..args.len {
         put(&wants, null);
     }
+    // (a closure literal may be wanted as a std::func, made from the literal itself, so with one only
+    // the methods of the receiver's type count)
+    var by_type = false;
+    if (rp) {
+        for (a&) in args.items() {
+            by_type = by_type || is_closure_lit(a);
+        }
+    }
     var fits: std::vec<u32> = {};
     for (d&) in cands.items() {
-        if (this.arity_fits(*d, args.len)) {
+        if (this.arity_fits(*d, args.len) && (!by_type || this.takes_this(*d, rcopy.ty))) {
             put(&fits, *d);
         }
     }
@@ -2020,6 +2045,17 @@ attach fn emit_call(this: checker&, made: u32, a: adj, rv: tval?, pre: std::vec<
     return this.lent_by(site_result(vnew(ac.ty, this.wrap_pre(move prefix, ac.c, ac.ty)), site), inst, lent);
 }
 
+// is a t called like a fn: a C fn pointer, a fn value, a closure, a std::func, or a reference to one?
+attach fn callable(this: checker&, t: u32) -> bool {
+    val v = this.t.ref_inner(t) ?? t;
+    match (*this.t.get(v)) {
+        .FN_PTR(ps, rt, va) => { return true; },
+        .FN_VAL(ps, rt) => { return true; },
+        .CLOSURE(c) => { return true; },
+        default => { return this.fn_holder(v) != null; },
+    }
+}
+
 // x.name(args): fn-typed field, trait-union dispatch, or an attached method
 attach fn method_call(this: checker&, r: tval, name: str, gargs: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
     if (name == "delete") {
@@ -2049,14 +2085,8 @@ attach fn method_call(this: checker&, r: tval, name: str, gargs: std::vec<garg>&
             val fs = try this.struct_fields(sid, span);
             for (f&) in fs.items() {
                 if (f.name == name) {
-                    // a field holding a fn (a C fn pointer, a fn value, a std::func) is called
-                    var callable = this.fn_holder(f.ty) != null;
-                    match (*this.t.get(f.ty)) {
-                        .FN_PTR(ps, rt, va) => { callable = true; },
-                        .FN_VAL(ps, rt) => { callable = true; },
-                        default => {},
-                    }
-                    if (callable) {
+                    // a field holding a fn (a C fn pointer, a fn value, a closure, a std::func) is called
+                    if (this.callable(f.ty)) {
                         val fv = try this.field(r, name, span);
                         return this.call_value(fv, args, span);
                     }
@@ -2069,14 +2099,7 @@ attach fn method_call(this: checker&, r: tval, name: str, gargs: std::vec<garg>&
             for (i) in 0..ts.len {
                 val n = *names.at(i);
                 if (idx == i || (n != null && (n ?? "") == name)) {
-                    var callable = this.fn_holder(*ts.at(i)) != null;
-                    match (*this.t.get(*ts.at(i))) {
-                        .FN_PTR(ps, rt, va) => { callable = true; },
-                        .FN_VAL(ps, rt) => { callable = true; },
-                        .CLOSURE(c) => { callable = true; },
-                        default => {},
-                    }
-                    if (callable) {
+                    if (this.callable(*ts.at(i))) {
                         val fv = try this.field(r, name, span);
                         return this.call_value(fv, args, span);
                     }

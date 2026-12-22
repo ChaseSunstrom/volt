@@ -13,6 +13,7 @@ struct decl {
     ns: u32;
     file: u32;
     parent: u32?; // enclosing trait or attach block
+    imported: bool = false; // declared by an import of another language's file or header
 }
 
 // a namespace: its declared names (fn overloads and specializations share one), child namespaces
@@ -46,6 +47,7 @@ struct env {
     ns: u32;
     generics: std::vec<gbind> = {};
     probe: bool = false; // only asking whether a type resolves (resolve_partial): its errors are dropped
+    unbound: std::vec<str> = {}; // params with nothing bound yet: names of no type or value, not a program's own T
 }
 
 // a resolved struct field; fallback is its initializer from the declaration, for literals that
@@ -207,6 +209,7 @@ struct loop_cx {
     depth: usize;         // scope depth outside the loop
     moved_at_break: idset = {}; // moved when some break left the loop
     moved_at_entry: idset = {}; // moved before the loop began
+    moved_at_test: idset = {};  // moved on some way to its test: before it began, at a round's end, at a continue
     view_reads: std::vec<view_read> = {}; // views read in it that were made before it (borrows.volt)
     fresh_views: idset = {};    // views given a new value in it so far
     can_value: bool = false;    // a break may give a value (loop, labeled block)
@@ -351,8 +354,14 @@ struct tval {
     loan: place_at? = null;
     loan_uses: str? = null;
     loan_uses_at: u32? = null;
+    // a place in a container's storage (xs[0], *r and r.id of a view r): the container, so &xs[0] is
+    // a view of it
+    inside: place_at? = null;
     at: place_at? = null; // a method call's receiver: the local or field chain it names (borrows.volt)
     wraps: bool = false; // a literal a wrapping operator (+% -% *%) gave: it wraps in the type it gets
+    // a literal that has its type already (what a comptime fn gave): it still becomes another type that
+    // holds it, but arithmetic on it is its type's
+    fixed: bool = false;
 }
 
 // a literal's value, kept on a tval so the literal can still adapt to the type it ends up as (a
@@ -816,6 +825,44 @@ attach fn use_standard(this: checker&, it: item&, cpp: bool) -> compile_error!st
     return "";
 }
 
+// use of another language's files or headers: what it declares is marked as the import's
+attach fn collect_import(this: checker&, it: item&, ns: u32) -> compile_error!void {
+    val first = this.decls.len;
+    try this.import_files(it, ns);
+    for (i) in first..this.decls.len {
+        this.decls.at(i).imported = true;
+    }
+}
+
+attach fn import_files(this: checker&, it: item&, ns: u32) -> compile_error!void {
+    match (it.kind) {
+        .USE_C(headers&, alias) => {
+            // the language comes from the files: use { "geom.rs" } is Rust, { "shapes.hpp" } C++
+            val lang = try this.import_language(headers, it.span);
+            if (lang) {
+                if (lang == "cpp") {
+                    return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
+                }
+                if (has_standard(it)) {
+                    return fails(it.span, "@standard is for C and C++ imports");
+                }
+                return this.import_lang(lang, headers, alias, ns, it.span);
+            }
+            return this.import_c(headers, alias, ns, try this.use_standard(it, false), it.span);
+        },
+        .USE_CPP(headers&, alias) => {
+            return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
+        },
+        .USE_LANG(lang, args&, alias) => {
+            if (has_standard(it)) {
+                return fails(it.span, "@standard is for C and C++ imports");
+            }
+            return this.import_lang(lang, args, alias, ns, it.span);
+        },
+        default => { return; },
+    }
+}
+
 // declare one item (and a trait's or attach block's fns, with it as their parent); attached fns
 // also go into `attached`, found by method name
 attach fn collect_item(this: checker&, it: item&, ns: u32, parent: u32?) -> compile_error!void {
@@ -877,29 +924,9 @@ attach fn collect_item(this: checker&, it: item&, ns: u32, parent: u32?) -> comp
             put(&this.ns(ns).uses, p);
             return;
         },
-        .USE_C(headers&, alias) => {
-            // the language comes from the files: use { "geom.rs" } is Rust, { "shapes.hpp" } C++
-            val lang = try this.import_language(headers, it.span);
-            if (lang) {
-                if (lang == "cpp") {
-                    return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
-                }
-                if (has_standard(it)) {
-                    return fails(it.span, "@standard is for C and C++ imports");
-                }
-                return this.import_lang(lang, headers, alias, ns, it.span);
-            }
-            return this.import_c(headers, alias, ns, try this.use_standard(it, false), it.span);
-        },
-        .USE_CPP(headers&, alias) => {
-            return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
-        },
-        .USE_LANG(lang, args&, alias) => {
-            if (has_standard(it)) {
-                return fails(it.span, "@standard is for C and C++ imports");
-            }
-            return this.import_lang(lang, args, alias, ns, it.span);
-        },
+        .USE_C(headers, alias) => { return this.collect_import(it, ns); },
+        .USE_CPP(headers, alias) => { return this.collect_import(it, ns); },
+        .USE_LANG(lang, args, alias) => { return this.collect_import(it, ns); },
         .FN(f) => {
             if (f.named) {
                 return fails(f.named.span, "a worked-out name is for a fn a comptime fn declares when it runs");
@@ -926,7 +953,7 @@ attach fn collect_item(this: checker&, it: item&, ns: u32, parent: u32?) -> comp
         },
     }
     val id = @cast<u32>(this.decls.len);
-    put(&this.decls, { item: it, ns: ns, file: file, parent: parent });
+    put(&this.decls, { item: it, ns: ns, file: file, parent: parent, imported: this.importing_c });
     for (a&) in it.attrs.items() {
         if (attr_named(a, "runtime")) {
             val rt = attr_str(a);

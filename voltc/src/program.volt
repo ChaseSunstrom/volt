@@ -65,6 +65,81 @@ attach fn find_main(this: checker&) -> compile_error!(u32?) {
     return first;
 }
 
+// every fn waiting to be checked and lowered, and those they use. An error stops only its own
+// function: the others are still checked, so one run finds every independent error (--error-limit
+// picks how many are shown)
+attach fn gen_queued(this: checker&) -> void {
+    while (this.queue.len > 0) {
+        val i = this.queue.pop() ?? 0;
+        val depth = this.ct.len;
+        this.gen_fn(i) catch |e| {
+            while (this.ct.len > depth) {
+                this.ct.pop();
+            }
+            this.ct_flow = null;
+            put(&this.errors, err_diag(&e));
+        };
+    }
+}
+
+// The program's own types and globals are checked used or not, as its fns are (generic ones per
+// instance, a package's and an import's when something uses them). Nothing is made of those only
+// checked here.
+attach fn check_unused(this: checker&) -> void {
+    for (di) in 0..this.decls.len {
+        val d = @cast<u32>(di);
+        val dc = this.dl(d);
+        if (dc.imported || dc.parent != null || dc.item.generics.len > 0 || (this.pkg_of(d) ?? "") != (this.opts.lib ?? "")) {
+            continue;
+        }
+        this.check_decl(d) catch |e| {
+            put(&this.errors, err_diag(&e)); // (the same as a use's, when one was wrong there too: said once)
+        };
+    }
+}
+
+attach fn check_decl(this: checker&, d: u32) -> compile_error!void {
+    val it = this.item_of(d);
+    val env = this.new_env({ ns: this.dl(d).ns });
+    match (it.kind) {
+        .STRUCT(s) => {
+            if (s.spec != null) {
+                return; // a specialization stands for its arguments' instance
+            }
+            match (*this.t.get(try this.struct_inst(d, {}, it.span))) {
+                .STRUCT(id) => {
+                    if (!this.si(id).resolving) { // (else it failed where it was used)
+                        try this.struct_fields(id, this.name_span(it.span, s.name));
+                    }
+                },
+                default => {},
+            }
+        },
+        .ENUM(e) => {
+            match (*this.t.get(try this.enum_inst(d, {}, it.span))) {
+                .ENUM(id) => { try this.enum_payloads(id, it.span); },
+                default => {},
+            }
+        },
+        .ALIAS(n, t&) => {
+            if (!this.aliases.contains(d)) {
+                try this.resolve_type(t, env);
+            }
+        },
+        .GLOBAL(l&) => {
+            if (l.c_name != null || l.c_get != null || this.global_c.contains(d)) {
+                return;
+            }
+            var saved = new_cx(VOID, env, 0);
+            swap(&this.cx, &saved);
+            val r = this.global_init(l, it.span);
+            swap(&this.cx, &saved);
+            try r;
+        },
+        default => {},
+    }
+}
+
 // check the whole program from its roots (main, and every non-generic fn) into this.ir
 attach fn program(this: checker&) -> compile_error!void {
     val lib = this.opts.lib;
@@ -185,19 +260,9 @@ attach fn program(this: checker&) -> compile_error!void {
         }
     }
     this.check_traits();
-    // an error stops only its own function: the others are still checked, so one run finds
-    // every independent error (--error-limit picks how many are shown)
-    while (this.queue.len > 0) {
-        val i = this.queue.pop() ?? 0;
-        val depth = this.ct.len;
-        this.gen_fn(i) catch |e| {
-            while (this.ct.len > depth) {
-                this.ct.pop();
-            }
-            this.ct_flow = null;
-            put(&this.errors, err_diag(&e));
-        };
-    }
+    this.gen_queued();
+    this.check_unused();
+    this.gen_queued();
     // what can't change, lent to fns that write through it (lends.volt)
     this.check_lends();
     this.warn_var_params();
