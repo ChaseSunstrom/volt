@@ -4,24 +4,38 @@
 // executables and named steps), and running tests and benchmarks.
 use crate::manifest::{self, ForeignKind, Kind, Profile, StdChoice, Target};
 use crate::resolve::{self, Active, Graph, Lock, Want};
-use crate::{Opts, fail, status};
-use std::collections::{BTreeMap, HashMap};
+use crate::{Opts, fail, say, status};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
-/// the compiler: $VOLTC, else voltc next to bolt, voltc on PATH, then voltc-bootstrap next to bolt
+/// the directories bolt's own files may be next to: where it was started from, and where it is when
+/// that was a link to it (a bin/ of links, as Homebrew keeps)
+fn beside_bolt() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    let mut dirs: Vec<PathBuf> = [Some(exe.clone()), manifest::real_path(&exe).ok()].into_iter().flatten().filter_map(|e| e.parent().map(Path::to_path_buf)).collect();
+    dirs.dedup();
+    dirs
+}
+
+/// the compiler: $VOLTC, else voltc next to bolt, voltc on PATH, then voltc-bootstrap next to bolt.
+/// Its full path, as commands run in other directories and its file is an input of what it makes
 pub fn find_voltc() -> PathBuf {
-    if let Some(p) = std::env::var_os("VOLTC") {
-        return p.into();
-    }
-    let here = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let near = |name: &str| here.as_ref().map(|d| d.join(name)).filter(|p| p.is_file());
     let on_path = |name: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join(name)).find(|p| p.is_file());
     // (voltc.exe on Windows)
-    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    near(&exe("voltc")).or_else(|| on_path(&exe("voltc"))).or_else(|| near(&exe("voltc-bootstrap"))).unwrap_or_else(|| PathBuf::from("voltc"))
+    let exe = |name: &str| if name.ends_with(std::env::consts::EXE_SUFFIX) { name.to_string() } else { format!("{name}{}", std::env::consts::EXE_SUFFIX) };
+    let full = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
+    if let Some(p) = std::env::var_os("VOLTC").filter(|v| !v.is_empty()) {
+        // a bare name is a command on PATH
+        let found = Path::new(&p).components().count() == 1 && !Path::new(&p).is_file();
+        let p = if found { on_path(&exe(&p.to_string_lossy())) } else { Some(p.clone().into()) };
+        return p.map(full).unwrap_or_else(|| fail("$VOLTC names a command that isn't on PATH"));
+    }
+    let near = |name: &str| beside_bolt().into_iter().map(|d| d.join(name)).find(|p| p.is_file());
+    let found = near(&exe("voltc")).or_else(|| on_path(&exe("voltc"))).or_else(|| near(&exe("voltc-bootstrap")));
+    found.map(full).unwrap_or_else(|| fail("can't find voltc: put it next to bolt or on PATH, or set $VOLTC to it"))
 }
 
 /// every .volt file under `p` (or `p` itself), sorted
@@ -31,7 +45,12 @@ pub fn volt_files(p: &Path) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     let mut dirs = vec![p.to_path_buf()];
+    // (a link to a directory above it would go round for ever)
+    let mut seen = HashSet::new();
     while let Some(d) = dirs.pop() {
+        if !d.canonicalize().is_ok_and(|c| seen.insert(c)) {
+            continue;
+        }
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let path = e.path();
             if path.is_dir() {
@@ -45,17 +64,104 @@ pub fn volt_files(p: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+/// which files these are, and each one's size and time, hashed: what they were when an output was
+/// made. (More than "none is newer than the output": a file that's gone, or that an older one took
+/// the place of, changes the build too.) None when one isn't there
+fn fingerprint<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Option<String> {
+    let mut text = String::new();
+    for f in files {
+        let m = std::fs::metadata(f).ok()?;
+        // (a time before 1970 is still a time)
+        let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or_else(|e| -(e.duration().as_nanos() as i128), |d| d.as_nanos() as i128);
+        text.push_str(&format!("{}\n{} {t}\n", f.display(), m.len()));
+    }
+    Some(format!("{:016x}", resolve::fnv64(&text)))
+}
+
+/// the variables that change what voltc and the C compiler it runs make of the same command
+fn environment() -> String {
+    let vars = ["CC", "CXX", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "VOLT_TRIPLE", "VOLT_CLANG_RESOURCE_DIR"];
+    vars.iter().filter_map(|v| Some(format!("{v}={}\n", std::env::var_os(v)?.display()))).collect()
+}
+
+/// the files a make rule (what $CC -M prints) names after its target: spaces in them written \\ and
+/// a $ doubled, lines joined with \\
+fn rule_files(rule: &str) -> Vec<PathBuf> {
+    let text = rule.replace("\\\r\n", " ").replace("\\\n", " ");
+    let Some((_, files)) = text.split_once(": ") else { return Vec::new() };
+    let mut out = vec![String::new()];
+    let mut it = files.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' if matches!(it.peek(), Some(' ' | '#')) => out.last_mut().unwrap().extend(it.next()),
+            '$' if it.peek() == Some(&'$') => out.last_mut().unwrap().extend(it.next()),
+            c if c.is_whitespace() => out.push(String::new()),
+            c => out.last_mut().unwrap().push(c),
+        }
+    }
+    out.into_iter().filter(|f| !f.is_empty()).map(PathBuf::from).collect()
+}
+
+/// the files these C compiler arguments name: C files, objects and libraries, by path or as -lNAME in
+/// a -L directory
+fn linked_files(cc: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = cc.iter().map(PathBuf::from).filter(|p| p.is_file()).collect();
+    for name in cc.iter().filter_map(|a| a.strip_prefix("-l")) {
+        let files = [format!("lib{name}.a"), format!("{}{name}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX), format!("lib{name}.dll.a"), format!("{name}.lib")];
+        out.extend(cc.iter().filter_map(|a| a.strip_prefix("-L")).flat_map(|d| files.iter().map(move |f| Path::new(d).join(f))).filter(|p| p.is_file()));
+    }
+    out
+}
+
+/// the headers the C files among these C compiler arguments include (not the system's), as $CC says;
+/// none when it can't
+fn c_headers(cc: &[String]) -> Vec<PathBuf> {
+    let flags: Vec<&String> = cc.iter().filter(|a| ["-I", "-D", "-U", "-std=", "-iquote", "-isystem", "-include"].iter().any(|x| a.starts_with(x))).collect();
+    let mut out = Vec::new();
+    for f in cc.iter().filter(|a| [".c", ".cc", ".cpp", ".cxx", ".m"].iter().any(|x| a.ends_with(x)) && Path::new(a).is_file()) {
+        if let Ok(o) = c_compiler().arg("-MM").args(&flags).arg(f).stderr(std::process::Stdio::null()).output() {
+            out.extend(rule_files(&String::from_utf8_lossy(&o.stdout)));
+        }
+    }
+    out
 }
 
 /// an exclusive lock on `path` (created if needed), held until the file is dropped: two bolts
 /// never share a git cache or a target directory at the same time
 pub fn lock_file(path: &Path) -> std::fs::File {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap_or_else(|e| fail(format!("can't make {}: {e}", path.display())));
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap_or_else(|e| fail(format!("can't open {}: {e}", path.display())));
-    f.lock().unwrap_or_else(|e| fail(format!("can't lock {}: {e}", path.display())));
-    f
+    let dir = path.parent().unwrap();
+    loop {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| fail(format!("can't make {}: {e}", dir.display())));
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).unwrap_or_else(|e| fail(format!("can't open {}: {e}", path.display())));
+        let locked = match f.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                status("Waiting", format!("for another bolt to finish with {}", dir.display()));
+                f.lock()
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+            Ok(()) => Ok(()),
+        };
+        match locked {
+            // (some network file systems have no locks: there, two bolts at once are the user's to avoid)
+            Err(e) if e.kind() != std::io::ErrorKind::Unsupported => fail(format!("can't lock {}: {e}", path.display())),
+            // the bolt it waited for may have been cleaning: a removed file locks nobody else out
+            _ if removed(&f, path) => {}
+            _ => return f,
+        }
+    }
+}
+
+/// is f no longer the file at `path`?
+#[cfg(unix)]
+fn removed(f: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    f.metadata().map(id).ok() != std::fs::metadata(path).map(id).ok()
+}
+
+#[cfg(not(unix))]
+fn removed(_: &std::fs::File, path: &Path) -> bool {
+    !path.exists()
 }
 
 /// a command as the user would type it
@@ -67,7 +173,6 @@ pub fn show(c: &Command) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
-/// runs cmd (printing it with -v); fails with `what` if it doesn't succeed
 /// a Cargo crate's library name: [lib] name, else the package's name with - as _
 fn crate_lib_name(dir: &Path) -> Result<String, String> {
     let path = dir.join("Cargo.toml");
@@ -78,13 +183,18 @@ fn crate_lib_name(dir: &Path) -> Result<String, String> {
     Ok(name.replace('-', "_"))
 }
 
-/// every .zig file under dir
+/// every file under dir with one of these extensions (and any go.mod and go.sum)
 fn source_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        // (not what builds write there, nor through a link, which could lead back up)
         if p.is_dir() {
-            source_files(&p, exts, out);
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if !p.is_symlink() && !name.starts_with('.') && !["target", "zig-cache", "zig-out", "node_modules"].contains(&&*name) {
+                source_files(&p, exts, out);
+            }
         } else if p.extension().is_some_and(|x| exts.iter().any(|e| x == *e)) || p.file_name().is_some_and(|n| n == "go.mod" || n == "go.sum") {
             out.push(p);
         }
@@ -97,9 +207,14 @@ pub fn shared_lib(name: &str) -> String {
     format!("{}{name}.{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_EXTENSION)
 }
 
-/// the C compiler native modules are built with: $CC, else cc
-fn c_compiler() -> String {
-    std::env::var("CC").ok().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| "cc".into())
+/// the C compiler native modules are built with: $CC (split at spaces, as voltc does: "ccache gcc"),
+/// else cc
+pub(crate) fn c_compiler() -> Command {
+    let cc = std::env::var("CC").unwrap_or_default();
+    let mut words = cc.split_whitespace();
+    let mut c = Command::new(words.next().unwrap_or("cc"));
+    c.args(words);
+    c
 }
 
 /// the include directories a native module for lang (node, lua, ruby) is compiled against; none when
@@ -139,6 +254,7 @@ pub(crate) fn write_if_changed(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
+/// runs cmd (printing it with -v); fails with `what` if it doesn't succeed
 pub fn run_checked(mut cmd: Command, what: &str) -> Result<(), String> {
     crate::verbose(&cmd);
     let st = cmd.status().map_err(|e| format!("can't run {what}: {e}"))?;
@@ -167,8 +283,9 @@ pub fn parallel<T: Send>(jobs: usize, items: Vec<T>, f: impl Fn(T) -> Result<(),
     err.into_inner().unwrap().map_or(Ok(()), Err)
 }
 
-/// one compile: voltc with `args` makes `out`, unless out is newer than every input and was made by
-/// this exact command (so switching std, profile, features or a dependency's path rebuilds it)
+/// one compile: voltc with `args` makes `out`, unless it's there and was made by this exact command
+/// from these inputs as they are now (so switching std, profile, features or a dependency's path
+/// rebuilds it, and so does any change to a file)
 struct Job {
     out: PathBuf,
     inputs: Vec<PathBuf>,
@@ -208,8 +325,10 @@ pub struct Build {
     pub jobs: usize,
     std: StdChoice,
     std_prebuilt: bool,
-    /// voltc options from the command line (--message-format, --color, --backend)
+    /// voltc options from the command line that change what it makes (--backtrace)
     extra: Vec<String>,
+    /// and those that only change what it prints (--message-format, --color, --error-limit)
+    show: Vec<String>,
     backend: Option<String>,
     /// prebuilt libraries: std, then packages by index
     std_lib: Option<PathBuf>,
@@ -218,34 +337,49 @@ pub struct Build {
     inputs: HashMap<usize, Vec<PathBuf>>,
     /// each package's [foreign] libraries, once built: the C compiler flags that use them
     foreign_cc: HashMap<usize, Vec<String>>,
-    /// each package's build files' C compiler flags (cc_arg, link_c, c_source), once run
-    plan_cc: std::sync::Mutex<HashMap<usize, Vec<String>>>,
+    /// what each package's build files asked for, once run
+    plans: Mutex<HashMap<usize, Plan>>,
     /// -D options for the selected packages' build files
     defines: Vec<String>,
-    _lock: std::fs::File,
+    /// on target/, until unlock
+    lock: Option<std::fs::File>,
 }
 
 impl Build {
     /// finds the workspace, locks its target directory, resolves every dependency (pinning git ones
     /// in bolt.lock) and turns on what the selected packages need; `dev` adds their dev-dependencies
     pub fn new(o: &Opts, profile: &str, dev: bool) -> Build {
+        Build::of(o, profile, dev, true)
+    }
+
+    /// the resolved packages and what's on, for commands that build nothing: no target directory and
+    /// no compiler
+    pub fn graph(o: &Opts, profile: &str, dev: bool) -> Build {
+        Build::of(o, profile, dev, false)
+    }
+
+    fn of(o: &Opts, profile: &str, dev: bool, builds: bool) -> Build {
         let ws = manifest::workspace(o.manifest_path.as_deref()).unwrap_or_else(|e| fail(e));
         let ws_root = ws.root.clone();
-        let target_root = o.target_dir.clone().unwrap_or_else(|| ws_root.join("target"));
-        let target_lock = lock_file(&target_root.join(".bolt-lock"));
+        // (absolute: compilers, tests and steps run in other directories)
+        let target_root = o.target_dir.as_ref().map_or(ws_root.join("target"), |d| std::path::absolute(d).unwrap_or(d.clone()));
+        let target_lock = builds.then(|| lock_file(&target_root.join(".bolt-lock")));
         let profile = manifest::profile(&ws.profiles, o.profile.as_deref().unwrap_or(if o.release { "release" } else { profile })).unwrap_or_else(|e| fail(e));
         let default = ws.default.clone();
         let n_members = ws.members.len();
         let mut lock = Lock::read(&ws_root, o.offline).unwrap_or_else(|e| fail(e));
         let g = resolve::resolve(ws, &mut lock).unwrap_or_else(|e| fail(e));
         lock.write(&ws_root, o.locked).unwrap_or_else(|e| fail(e));
-        let roots: Vec<usize> = if o.workspace {
+        let mut roots: Vec<usize> = if o.workspace {
             (0..n_members).collect()
         } else if !o.packages.is_empty() {
             o.packages.iter().map(|p| *g.by_name.get(p).unwrap_or_else(|| fail(format!("no package '{p}' in this workspace")))).collect()
         } else {
             default
         };
+        // (each once, however often it's named)
+        let mut seen = HashSet::new();
+        roots.retain(|r| seen.insert(*r));
         if roots.is_empty() {
             fail(format!("the workspace at {} has no members to build", ws_root.display()));
         }
@@ -255,19 +389,20 @@ impl Build {
         // one std for the whole build: the selected packages have to agree on it
         let std_key = |p: usize| match &g.pkgs[p].m.std {
             StdChoice::Default => String::new(),
-            StdChoice::Path(d) => crate::manifest::real_path(&d).unwrap_or(d.clone()).display().to_string(),
+            StdChoice::Path(d) => crate::manifest::real_path(d).unwrap_or(d.clone()).display().to_string(),
             StdChoice::None => "none".into(),
         };
         if let Some(&r) = roots.iter().find(|r| std_key(**r) != std_key(roots[0])) {
             fail(format!("packages {} and {} use different std ([std] in bolt.toml): build them separately", g.pkgs[roots[0]].m.name, g.pkgs[r].m.name));
         }
         let first = &g.pkgs[roots[0]].m;
-        let voltc = find_voltc();
+        let voltc = if builds { find_voltc() } else { PathBuf::new() };
         // the default std, found once and passed as --std: so which one it was is part of every
         // command's stamp ($VOLT_STD pointing elsewhere rebuilds)
         let std = match &first.std {
+            StdChoice::Default if !builds => StdChoice::Default,
             StdChoice::Default => {
-                let out = Command::new(&voltc).arg("std-dir").output().unwrap_or_else(|e| fail(format!("can't run {}: {e}", voltc.display())));
+                let out = Command::new(&voltc).arg("std-dir").output().unwrap_or_else(|e| fail(format!("can't run {} (voltc): {e}", voltc.display())));
                 if out.status.success() { StdChoice::Path(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())) } else { StdChoice::Default }
             }
             StdChoice::Path(p) => StdChoice::Path(p.clone()),
@@ -275,20 +410,16 @@ impl Build {
         };
         let std_prebuilt = first.std_prebuilt;
         let target = target_root.join(&profile.dir);
-        std::fs::create_dir_all(target.join("deps")).unwrap_or_else(|e| fail(format!("can't make {}: {e}", target.display())));
-        let mut extra = Vec::new();
-        if let Some(f) = &o.message_format {
-            extra.extend(["--message-format".to_string(), f.clone()]);
+        if builds {
+            std::fs::create_dir_all(target.join("deps")).unwrap_or_else(|e| fail(format!("can't make {}: {e}", target.display())));
         }
-        if let Some(c) = &o.color {
-            extra.extend(["--color".to_string(), c.clone()]);
+        let mut show = Vec::new();
+        for (option, given) in [("--message-format", &o.message_format), ("--color", &o.color), ("--error-limit", &o.error_limit)] {
+            if let Some(v) = given {
+                show.extend([option.to_string(), v.clone()]);
+            }
         }
-        if let Some(n) = &o.error_limit {
-            extra.extend(["--error-limit".to_string(), n.clone()]);
-        }
-        if o.backtrace {
-            extra.push("--backtrace".to_string());
-        }
+        let extra = if o.backtrace { vec!["--backtrace".to_string()] } else { Vec::new() };
         let backend = o.backend.clone().or(profile.backend.clone());
         Build {
             g,
@@ -303,19 +434,25 @@ impl Build {
             std,
             std_prebuilt,
             extra,
+            show,
             backend,
             std_lib: None,
             libs: HashMap::new(),
             std_inputs: Vec::new(),
             inputs: HashMap::new(),
             foreign_cc: HashMap::new(),
-            plan_cc: Default::default(),
+            plans: Default::default(),
             defines: o.defines.clone(),
-            _lock: target_lock,
+            lock: target_lock,
         }
     }
 
-    /// voltc CMD with the std choice, the profile and the command line's options
+    /// lets other bolts at the target directory: before running what was built, which can take as long
+    /// as it likes (and may run bolt itself)
+    pub fn unlock(&mut self) {
+        self.lock = None;
+    }
+
     /// bolt hot: voltc --profiler on everything, built under target/hot rather than the profile's own
     /// directory, so a profiled build never stands in for a normal one
     pub fn profiled(&mut self) {
@@ -326,6 +463,7 @@ impl Build {
         std::fs::create_dir_all(self.target.join("deps")).unwrap_or_else(|e| fail(format!("can't make {}: {e}", self.target.display())));
     }
 
+    /// voltc CMD with the std choice, the profile and the command line's options
     fn args(&self, cmd: &str) -> Vec<String> {
         let mut a = vec![cmd.to_string()];
         match &self.std {
@@ -374,15 +512,18 @@ impl Build {
     }
 
     fn run_job(&self, j: Job) -> Result<(), String> {
-        let stamp_path = PathBuf::from(format!("{}.cmd", j.out.display()));
+        let beside = |ext: &str| PathBuf::from(format!("{}.{ext}", j.out.display()));
+        let stamp_path = beside("cmd");
         let program = j.program.as_ref().unwrap_or(&self.voltc);
-        let stamp = format!("{}\n{}", program.display(), j.args.join("\n"));
-        let t = mtime(&j.out);
-        // and the files voltc said the output also came from (OUT.deps: what use rust and the
-        // like read), when it said so
-        let deps: Vec<PathBuf> = std::fs::read_to_string(format!("{}.deps", j.out.display())).map(|s| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()).unwrap_or_default();
-        let fresh = t.is_some_and(|t| j.inputs.iter().chain(&deps).all(|i| mtime(i).is_some_and(|m| m <= t)));
-        if fresh && std::fs::read_to_string(&stamp_path).is_ok_and(|s| s == stamp) {
+        // the files voltc said the output also came from (OUT.deps: what use rust and the like read),
+        // and the headers its C files include (OUT.headers): known once it's made
+        let more = || -> Vec<PathBuf> { ["deps", "headers"].iter().flat_map(|x| std::fs::read_to_string(beside(x)).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect::<Vec<_>>()).collect() };
+        let cc: Vec<String> = j.args.windows(2).filter(|w| w[0] == "--cc").map(|w| w[1].clone()).collect();
+        let linked = linked_files(&cc);
+        // taken before compiling: a file edited meanwhile is a change the next build sees
+        let inputs = fingerprint(j.inputs.iter().chain(&linked));
+        let stamp = |more: &[PathBuf]| Some(format!("{}\n{}\n{}inputs {}\nmore {}\n", program.display(), j.args.join("\n"), environment(), inputs.as_ref()?, fingerprint(more)?));
+        if j.out.exists() && stamp(&more()).is_some_and(|s| std::fs::read_to_string(&stamp_path).is_ok_and(|old| old == s)) {
             return Ok(());
         }
         status("Compiling", &j.what);
@@ -392,13 +533,16 @@ impl Build {
         }
         let mut c = Command::new(program);
         c.args(&j.args);
+        if j.program.is_none() {
+            c.args(&self.show);
+        }
         let live = crate::progress::start(&j.what);
         if live.is_none() {
             run_checked(c, &format!("compiling {}", j.what))?;
         } else {
             // on a terminal the live line is up: what the compiler prints goes above it, in colour
             // (not part of the stamp, so a terminal and a log don't rebuild each other's work)
-            if j.program.is_none() && crate::ui().color && !j.args.iter().any(|a| a == "--color") {
+            if j.program.is_none() && crate::ui().color && !self.show.iter().any(|a| a == "--color") {
                 c.args(["--color", "always"]);
             }
             crate::verbose(&c);
@@ -409,7 +553,15 @@ impl Build {
                 return Err(format!("compiling {} failed", j.what));
             }
         }
-        std::fs::write(&stamp_path, stamp).map_err(|e| format!("can't write {}: {e}", stamp_path.display()))
+        let headers = c_headers(&cc);
+        let write = |p: &Path, text: String| std::fs::write(p, text).map_err(|e| format!("can't write {}: {e}", p.display()));
+        if headers.is_empty() {
+            let _ = std::fs::remove_file(beside("headers"));
+        } else {
+            write(&beside("headers"), headers.iter().map(|h| format!("{}\n", std::path::absolute(h).unwrap_or(h.clone()).display())).collect())?;
+        }
+        // no stamp (it's made again next time) when an input was gone by now
+        stamp(&more()).map_or(Ok(()), |s| write(&stamp_path, s))
     }
 
     /// the std directory this build uses; None with [std] none (or when voltc has none)
@@ -437,6 +589,7 @@ impl Build {
                     let mut args = self.args("lib");
                     args.extend(["std".into(), "-o".into(), out.display().to_string()]);
                     self.run_job(Job { out: out.clone(), inputs: self.std_inputs.clone(), args, what: format!("std ({})", std.display()), program: None })?;
+                    self.std_inputs.push(out.clone());
                     self.std_lib = Some(out);
                 }
             } else {
@@ -460,16 +613,8 @@ impl Build {
             // preprocessor flags their build files ask for
             let mut includes = HashMap::new();
             for &p in &ps {
-                let mut inc: Vec<String> = Vec::new();
-                for q in std::iter::once(p).chain(self.closure(p, false)) {
-                    let mut flags = self.foreign_flags(q)?;
-                    flags.extend(self.plan_flags(q)?);
-                    for f in flags {
-                        if ["-I", "-D", "-U"].iter().any(|x| f.starts_with(x)) && !inc.contains(&f) {
-                            inc.push(f);
-                        }
-                    }
-                }
+                let packages: Vec<usize> = std::iter::once(p).chain(self.closure(p, false)).collect();
+                let inc = self.preprocessor(&packages, true)?;
                 includes.insert(p, inc);
             }
             for &p in &ps {
@@ -481,6 +626,7 @@ impl Build {
                 inputs.extend(self.std_inputs.iter().cloned());
                 for d in closure.iter().filter(|d| **d != p) {
                     inputs.extend(self.inputs.get(d).cloned().unwrap_or_default());
+                    inputs.extend(self.libs.get(d).cloned());
                 }
                 let mut args = self.args("lib");
                 args.push(m.name.clone());
@@ -515,6 +661,17 @@ impl Build {
         Exe { pkg, kind: t.kind, name: t.name.clone(), roots: vec![t.path.clone()], out: self.exe_path(t.kind, &t.name), unit: false }
     }
 
+    /// several packages of a workspace can each have a test (or bench) of one name: the file of every
+    /// one after the first says whose it is (a . is in no target's name)
+    pub fn own_files(&self, exes: &mut [Exe]) {
+        for i in 1..exes.len() {
+            let (before, e) = (&exes[..i], &exes[i]);
+            if before.iter().any(|x| x.out == e.out) {
+                exes[i].out = self.exe_path(e.kind, &format!("{}.{}", self.g.pkgs[e.pkg].m.name, e.name));
+            }
+        }
+    }
+
     /// a package's test blocks as test executables: one per bin that has some (its sources with
     /// --test), and one for its library's (built from source, --test-pkg). A file has them when a
     /// line of it starts `test "`
@@ -534,8 +691,8 @@ impl Build {
         out
     }
 
-    /// build executables (their libraries first); `plans` adds each package's build-file sources and C inputs
-    pub fn executables(&mut self, exes: &[Exe], plans: &HashMap<usize, Plan>) -> Result<(), String> {
+    /// build executables (their libraries first), each with its package's build-file sources and C inputs
+    pub fn executables(&mut self, exes: &[Exe]) -> Result<(), String> {
         let mut need = Vec::new();
         for e in exes {
             need.extend(self.closure(e.pkg, e.kind != Kind::Bin));
@@ -545,14 +702,16 @@ impl Build {
         let mut planned: HashMap<usize, Vec<String>> = HashMap::new();
         for &p in &need {
             foreign.insert(p, self.foreign_flags(p)?);
-            planned.insert(p, self.plan_flags(p)?);
+            planned.insert(p, self.plan(p)?.cc);
         }
-        let none = Plan::default();
         let mut jobs = Vec::new();
         for e in exes {
-            let plan = plans.get(&e.pkg).unwrap_or(&none);
+            let plan = self.plan(e.pkg)?;
             let mut files: Vec<PathBuf> = e.roots.iter().flat_map(|r| volt_files(r)).collect();
-            files.extend(plan.sources.iter().cloned());
+            // (a library's own test blocks have no program for a source to be in)
+            if !e.roots.is_empty() {
+                files.extend(plan.sources.iter().cloned());
+            }
             if files.is_empty() && !e.unit {
                 return Err(format!("{} '{}' has no .volt files", e.kind.name(), e.name));
             }
@@ -561,6 +720,7 @@ impl Build {
             inputs.extend(self.std_inputs.iter().cloned());
             for p in &closure {
                 inputs.extend(self.inputs.get(p).cloned().unwrap_or_default());
+                inputs.extend(self.libs.get(p).cloned());
             }
             let mut args = self.args("build");
             if self.profile.leak_check {
@@ -589,9 +749,6 @@ impl Build {
             uses.extend(closure.iter().filter(|p| **p != e.pkg).flat_map(|p| planned.get(p).cloned().unwrap_or_default()));
             for a in self.profile.cc_flags.iter().chain(&plan.cc).chain(&uses) {
                 args.extend(["--cc".into(), a.clone()]);
-                if Path::new(a).is_file() {
-                    inputs.push(a.into());
-                }
             }
             args.extend(["-o".into(), e.out.display().to_string()]);
             let m = &self.g.pkgs[e.pkg].m;
@@ -600,26 +757,16 @@ impl Build {
         parallel(self.jobs, jobs, |j| self.run_job(j))
     }
 
-    /// what package p's build files ask the C compiler for (cc_arg, link_c, c_source): it and every
-    /// package and program built on it get these, like Cargo's build-script link lines. Run once
-    fn plan_flags(&self, p: usize) -> Result<Vec<String>, String> {
-        if let Some(f) = self.plan_cc.lock().unwrap().get(&p) {
-            return Ok(f.clone());
-        }
-        let flags = if self.g.pkgs[p].m.build_files.is_empty() {
-            Vec::new()
-        } else {
-            let defines = if self.roots.contains(&p) { self.defines.clone() } else { Vec::new() };
-            self.plan(p, &defines)?.cc
-        };
-        self.plan_cc.lock().unwrap().insert(p, flags.clone());
-        Ok(flags)
-    }
-
     /// package p's [foreign] libraries, built (cargo for a Rust crate, zig build-lib for a Zig file)
     /// into target/<profile>/foreign with their headers written to foreign/include: the C compiler
     /// flags that find the headers and link the libraries (and what they need)
     fn foreign_flags(&mut self, p: usize) -> Result<Vec<String>, String> {
+        self.foreign_libs(p, true)
+    }
+
+    /// foreign_flags; without `link`, only the headers (to check code that imports them: just Go's
+    /// needs its library built) and the flag that finds them
+    fn foreign_libs(&mut self, p: usize, link: bool) -> Result<Vec<String>, String> {
         if let Some(f) = self.foreign_cc.get(&p) {
             return Ok(f.clone());
         }
@@ -635,8 +782,11 @@ impl Build {
                 match &f.kind {
                     ForeignKind::Rust(dir) => {
                         write_if_changed(&header, &crate::foreign::rust_header(dir, &f.name))?;
-                        status("Compiling", format!("{} (Rust, {})", f.name, dir.display()));
-                        // cargo builds it as a static library (only what changed)
+                        if !link {
+                            continue;
+                        }
+                        // cargo builds it as a static library (only what changed: when that's
+                        // nothing, there's no line about it)
                         let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
                         c.args(["rustc", "--lib", "--crate-type", "staticlib", "--manifest-path"]).arg(dir.join("Cargo.toml")).arg("--target-dir").arg(base.join("cargo"));
                         if self.profile.optimize {
@@ -648,8 +798,19 @@ impl Build {
                         }
                         c.args(["--", "--print", "native-static-libs"]);
                         crate::verbose(&c);
+                        let lib = base.join("cargo").join(target.unwrap_or_default()).join(if self.profile.optimize { "release" } else { "debug" }).join(format!("lib{}.a", crate_lib_name(dir)?));
+                        let what = format!("{} (Rust, {})", f.name, dir.display());
+                        let first = !lib.exists();
+                        if first {
+                            status("Compiling", &what);
+                        }
+                        let live = crate::progress::start(&what);
                         let o = c.output().map_err(|e| format!("can't run cargo for {}: {e}", f.name))?;
+                        drop(live);
                         let err = String::from_utf8_lossy(&o.stderr);
+                        if !first && err.contains("Compiling ") {
+                            status("Compiling", &what);
+                        }
                         if !o.status.success() {
                             return Err(format!("cargo couldn't build {} ({}):\n{err}", f.name, dir.display()));
                         }
@@ -663,16 +824,18 @@ impl Build {
                                 }
                             }
                         }
-                        let lib = base.join("cargo").join(target.unwrap_or_default()).join(if self.profile.optimize { "release" } else { "debug" }).join(format!("lib{}.a", crate_lib_name(dir)?));
                         flags.push(lib.display().to_string());
                     }
                     ForeignKind::Zig(file) => {
                         write_if_changed(&header, &crate::foreign::zig_header(file, &f.name))?;
-                        // rebuilt when a .zig file next to it changes; compiler_rt goes in with it
+                        if !link {
+                            continue;
+                        }
+                        // rebuilt when a .zig or C file next to it changes; compiler_rt goes in with it
                         let out = base.join(format!("lib{}.a", f.name));
                         let mut inputs = Vec::new();
                         if let Some(d) = file.parent() {
-                            source_files(d, &["zig"], &mut inputs);
+                            source_files(d, &["zig", "c", "h"], &mut inputs);
                         }
                         let mode = if self.profile.optimize { "ReleaseSafe" } else { "Debug" };
                         let args = vec!["build-lib".to_string(), file.display().to_string(), "-O".into(), mode.into(), "-fPIC".into(), "-fcompiler-rt".into(), format!("-femit-bin={}", out.display())];
@@ -682,10 +845,10 @@ impl Build {
                     }
                     ForeignKind::Go(dir) => {
                         // go build writes the archive and, next to it, the header cgo makes from
-                        // the //export funcs; rebuilt when a .go file, go.mod or go.sum changes
+                        // the //export funcs; rebuilt when a .go or C file, go.mod or go.sum changes
                         let out = base.join("go").join(format!("lib{}.a", f.name));
                         let mut inputs = Vec::new();
-                        source_files(dir, &["go"], &mut inputs);
+                        source_files(dir, &["go", "c", "h", "s", "cc", "cpp", "hpp"], &mut inputs);
                         let args = vec!["-C".to_string(), dir.display().to_string(), "build".into(), "-buildmode=c-archive".into(), "-o".into(), out.display().to_string()];
                         let go = PathBuf::from(std::env::var("GO").unwrap_or_else(|_| "go".into()));
                         self.run_job(Job { out: out.clone(), inputs, args, what: format!("{} (Go, {})", f.name, dir.display()), program: Some(go) })?;
@@ -702,7 +865,9 @@ impl Build {
             }
             flags.extend(needs);
         }
-        self.foreign_cc.insert(p, flags.clone());
+        if link {
+            self.foreign_cc.insert(p, flags.clone());
+        }
         Ok(flags)
     }
 
@@ -732,7 +897,7 @@ impl Build {
             // ask the C compiler for (headers to compile with, libraries to link)
             for q in &closure {
                 let mut flags = self.foreign_cc.get(q).cloned().unwrap_or_default();
-                flags.extend(self.plan_flags(*q)?);
+                flags.extend(self.plan(*q)?.cc);
                 for f in flags {
                     args.extend(["--cc".into(), f]);
                 }
@@ -790,7 +955,11 @@ impl Build {
         for lang in &m.bindings {
             match lang.as_str() {
                 "swift" => write_if_changed(&dir.join(format!("C{name}/module.modulemap")), &format!("module C{name} {{\n    header \"../{name}.h\"\n    export *\n}}\n"))?,
-                "kotlin" => write_if_changed(&dir.join(format!("{name}.def")), &format!("headers = {name}.h\npackage = c{name}\ncompilerOpts = -I{}\nlinkerOpts = -L{} -l{name}\n", dir.display(), self.target.display()))?,
+                "kotlin" => {
+                    // (a .def is read as Java properties, where \ is an escape)
+                    let path = |p: &Path| p.display().to_string().replace('\\', "/");
+                    write_if_changed(&dir.join(format!("{name}.def")), &format!("headers = {name}.h\npackage = c{name}\ncompilerOpts = -I{}\nlinkerOpts = -L{} -l{name}\n", path(&dir), path(&self.target)))?
+                }
                 "node" | "lua" | "ruby" => {
                     if !m.lib_kinds.iter().any(|k| k == "shared") {
                         crate::warn(format!("{name}: the {lang} module is built against the shared library ([lib] kind \"shared\"): only {name}_{lang}.c is written"));
@@ -810,7 +979,8 @@ impl Build {
                     };
                     let (out, up) = if lang == "node" { (dir.join(format!("{name}.node")), "..") } else { (dir.join(lang).join(format!("{name}.{ext}")), "../..") };
                     let src = dir.join(format!("{name}_{lang}.c"));
-                    let mut args = vec!["-shared".to_string(), "-fPIC".into()];
+                    let cc = c_compiler();
+                    let mut args: Vec<String> = cc.get_args().map(|a| a.to_string_lossy().into_owned()).chain(["-shared".to_string(), "-fPIC".into()]).collect();
                     for i in includes {
                         args.extend(["-I".into(), i]);
                     }
@@ -828,12 +998,13 @@ impl Build {
                     }
                     if cfg!(target_os = "macos") {
                         args.extend(["-undefined".into(), "dynamic_lookup".into(), format!("-Wl,-rpath,@loader_path/{up}")]);
-                    } else {
+                    } else if !cfg!(windows) {
+                        // (Windows looks next to the program and on PATH, and has no rpath)
                         args.push(format!("-Wl,-rpath,$ORIGIN/{up}"));
                     }
                     args.extend(["-o".into(), out.display().to_string()]);
                     let lib = self.target.join(shared_lib(name));
-                    jobs.push(Job { out, inputs: vec![src, lib], args, what: format!("{} v{} ({lang} module)", m.name, m.version.text), program: Some(c_compiler().into()) });
+                    jobs.push(Job { out, inputs: vec![src, lib], args, what: format!("{} v{} ({lang} module)", m.name, m.version.text), program: Some(cc.get_program().into()) });
                 }
                 _ => {}
             }
@@ -841,26 +1012,62 @@ impl Build {
         parallel(self.jobs, jobs, |j| self.run_job(j))
     }
 
-    /// type-check a package's library, or an executable, without building anything
-    pub fn check(&self, pkg: usize, exe: Option<&Exe>) -> Result<(), String> {
-        let m = &self.g.pkgs[pkg].m;
-        let mut args = self.args("check");
-        let what = match exe {
-            Some(e) => {
-                args.extend(e.roots.iter().flat_map(|r| volt_files(r)).map(|f| f.display().to_string()));
-                args.extend(self.pkg_args(&self.closure(pkg, e.kind != Kind::Bin), Some(pkg), false));
-                format!("{} v{} ({} \"{}\")", m.name, m.version.text, e.kind.name(), e.name)
+    /// what package p's code compiles with beyond Volt: where its [foreign] libraries' headers are, and
+    /// the preprocessor flags its build files ask for, with its dependencies' (whose code imports those)
+    fn preprocessor(&mut self, closure: &[usize], link: bool) -> Result<Vec<String>, String> {
+        let mut inc: Vec<String> = Vec::new();
+        for &q in closure {
+            let mut flags = self.foreign_libs(q, link)?;
+            flags.extend(self.plan(q)?.cc);
+            for f in flags {
+                if ["-I", "-D", "-U"].iter().any(|x| f.starts_with(x)) && !inc.contains(&f) {
+                    inc.push(f);
+                }
             }
-            None => {
-                args.extend(["--lib".into(), m.name.clone()]);
-                args.extend(self.pkg_args(&self.closure(pkg, false), None, false));
-                format!("{} v{} ({})", m.name, m.version.text, m.dir.display())
+        }
+        Ok(inc)
+    }
+
+    /// type-check packages' libraries (None) and executables, without building anything
+    pub fn check(&mut self, targets: Vec<(usize, Option<Exe>)>) -> Result<(), String> {
+        let mut jobs = Vec::new();
+        for (pkg, exe) in &targets {
+            let closure = self.closure(*pkg, exe.as_ref().is_some_and(|e| e.kind != Kind::Bin));
+            let mut own = closure.clone();
+            own.retain(|p| p != pkg);
+            own.insert(0, *pkg);
+            let cc = self.preprocessor(&own, false)?;
+            let plan = self.plan(*pkg)?;
+            let m = &self.g.pkgs[*pkg].m;
+            let mut args = self.args("check");
+            let what = match exe {
+                Some(e) => {
+                    let files: Vec<PathBuf> = e.roots.iter().flat_map(|r| volt_files(r)).chain(plan.sources).collect();
+                    if files.is_empty() {
+                        return Err(format!("{} '{}' has no .volt files", e.kind.name(), e.name));
+                    }
+                    args.extend(files.iter().map(|f| f.display().to_string()));
+                    args.extend(self.pkg_args(&closure, Some(*pkg), false));
+                    format!("{} v{} ({} \"{}\")", m.name, m.version.text, e.kind.name(), e.name)
+                }
+                None => {
+                    args.extend(["--lib".into(), m.name.clone()]);
+                    args.extend(self.pkg_args(&closure, None, false));
+                    format!("{} v{} ({})", m.name, m.version.text, m.dir.display())
+                }
+            };
+            for f in self.profile.cc_flags.iter().chain(&cc).filter(|f| ["-I", "-D", "-U"].iter().any(|x| f.starts_with(x))) {
+                args.extend(["--cc".into(), f.clone()]);
             }
-        };
-        status("Checking", &what);
-        let mut c = Command::new(&self.voltc);
-        c.args(args);
-        run_checked(c, &format!("checking {what}"))
+            args.extend(self.show.iter().cloned());
+            jobs.push((what, args));
+        }
+        parallel(self.jobs, jobs, |(what, args)| {
+            status("Checking", &what);
+            let mut c = Command::new(&self.voltc);
+            c.args(args);
+            run_checked(c, &format!("checking {what}"))
+        })
     }
 
     /// the "Finished" line
@@ -871,19 +1078,33 @@ impl Build {
 
     // ---------- build files ----------
 
-    /// run package p's build files; their printed directives make its plan
-    pub fn plan(&self, p: usize, defines: &[String]) -> Result<Plan, String> {
+    /// run package p's build files (once a command); their printed directives make its plan. What one
+    /// asks the C compiler for (cc_arg, link_c, c_source) goes to the package and to every package and
+    /// program built on it, like Cargo's build-script link lines
+    pub fn plan(&self, p: usize) -> Result<Plan, String> {
+        if self.g.pkgs[p].m.build_files.is_empty() {
+            return Ok(Plan::default());
+        }
+        if let Some(plan) = self.plans.lock().unwrap().get(&p) {
+            return Ok(plan.clone());
+        }
+        let plan = self.run_build_files(p)?;
+        self.plans.lock().unwrap().insert(p, plan.clone());
+        Ok(plan)
+    }
+
+    fn run_build_files(&self, p: usize) -> Result<Plan, String> {
         let m = &self.g.pkgs[p].m;
         let mut plan = Plan::default();
-        if m.build_files.is_empty() {
-            return Ok(plan);
-        }
         let api = api_dir();
         let dir = self.target.join("build").join(&m.name);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        for f in &m.build_files {
+        for (i, f) in m.build_files.iter().enumerate() {
+            if !f.is_file() {
+                return Err(format!("[build] files: there's no {}", f.display()));
+            }
+            // (numbered after the first: two directories can each have a build.volt)
             let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("build".into());
-            let exe = dir.join(&stem);
+            let exe = dir.join(format!("{stem}{}{}", if i > 0 { format!("-{i}") } else { String::new() }, std::env::consts::EXE_SUFFIX));
             let mut inputs = vec![f.clone(), self.voltc.clone()];
             inputs.extend(volt_files(&api));
             // the build's std, like everything else it compiles (not optimized: it runs once)
@@ -891,7 +1112,10 @@ impl Build {
             args.extend([f.display().to_string(), "--pkg".into(), format!("bolt={}", api.display()), "-o".into(), exe.display().to_string()]);
             self.run_job(Job { out: exe.clone(), inputs, args, what: format!("build file {}", f.display()), program: None })?;
             let mut c = Command::new(&exe);
-            c.args(defines).current_dir(&m.dir).env("BOLT_PROFILE", &self.profile.name).env("BOLT_PACKAGE", &m.name);
+            if self.roots.contains(&p) {
+                c.args(&self.defines);
+            }
+            c.current_dir(&m.dir).env("BOLT_PROFILE", &self.profile.name).env("BOLT_PACKAGE", &m.name);
             for feat in &self.act.features[p] {
                 c.env(format!("BOLT_FEATURE_{}", feat.to_uppercase().replace('-', "_")), "1");
             }
@@ -900,23 +1124,23 @@ impl Build {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 match line.strip_prefix("@bolt\t") {
                     Some(d) => plan.directive(d, &m.dir).map_err(|e| format!("{}: {e}", f.display()))?,
-                    None => println!("{line}"),
+                    None => say(&format!("{line}\n")),
                 }
             }
-            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            crate::progress::above(&String::from_utf8_lossy(&out.stderr));
             if !out.status.success() {
-                return Err(format!("build file {} failed", f.display()));
+                return Err(format!("build file {} failed ({})", f.display(), ended(out.status)));
             }
         }
         Ok(plan)
     }
 
     /// every executable of package p a plain `bolt build` makes: its [[bin]]s and its build files' exes
-    pub fn install_exes(&self, p: usize, plan: &Plan) -> Vec<Exe> {
-        let m = &self.g.pkgs[p].m;
+    pub fn install_exes(&self, p: usize) -> Result<Vec<Exe>, String> {
+        let (m, plan) = (&self.g.pkgs[p].m, self.plan(p)?);
         let mut v: Vec<Exe> = m.of(Kind::Bin).filter(|t| self.has_features(p, t)).map(|t| self.exe_of(p, t)).collect();
         v.extend(plan.exes.iter().map(|(n, roots)| Exe { pkg: p, kind: Kind::Bin, name: n.clone(), roots: roots.clone(), out: self.exe_path(Kind::Bin, n), unit: false }));
-        v
+        Ok(v)
     }
 
     /// are target t's required features on?
@@ -925,9 +1149,10 @@ impl Build {
     }
 
     /// runs step `name` of package p after its dependencies; "install" builds every executable
-    pub fn run_step(&mut self, p: usize, name: &str, plan: &Plan) -> Result<(), String> {
+    pub fn run_step(&mut self, p: usize, name: &str) -> Result<(), String> {
         let mut built: Option<Vec<Exe>> = None;
-        self.step_in(p, name, plan, &mut Vec::new(), &mut built, &mut Vec::new())
+        let plan = self.plan(p)?;
+        self.step_in(p, name, &plan, &mut Vec::new(), &mut built, &mut Vec::new())
     }
 
     /// run_step, with `done` the steps already run and `path` the chain being entered (to report a cycle)
@@ -940,9 +1165,9 @@ impl Build {
         }
         done.push(name.to_string());
         if name == "install" {
-            let exes = self.install_exes(p, plan);
+            let exes = self.install_exes(p)?;
             self.libraries(&self.closure(p, false))?;
-            self.executables(&exes, &HashMap::from([(p, plan.clone())]))?;
+            self.executables(&exes)?;
             *built = Some(exes);
             return Ok(());
         }
@@ -959,7 +1184,10 @@ impl Build {
         for a in &step.actions {
             let mut c = match a {
                 Action::Cmd(argv) => {
-                    let mut c = Command::new(&argv[0]);
+                    // a path (tools/gen.sh, not a name to look up) is the package's: said in full, as
+                    // Windows would take it from where bolt was started
+                    let path = argv[0].contains('/') || cfg!(windows) && argv[0].contains('\\');
+                    let mut c = Command::new(if path { dir.join(&argv[0]) } else { PathBuf::from(&argv[0]) });
                     c.args(&argv[1..]);
                     c
                 }
@@ -1008,9 +1236,9 @@ impl Build {
             });
             // (an exit code that disagrees, say a leak check's, fails it as a whole below)
             if let (true, Some((p, f))) = (e.unit && (out.status.success() || failed_any(counts)), counts) {
-                print!("{}", text.lines().filter(|l| l.starts_with("test ")).map(|l| format!("{l}\n")).collect::<String>());
+                say(&text.lines().filter(|l| l.starts_with("test ")).map(|l| format!("{l}\n")).collect::<String>());
                 if f > 0 {
-                    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                    crate::progress::above(&String::from_utf8_lossy(&out.stderr));
                 }
                 passed += p;
                 failed += f;
@@ -1019,20 +1247,52 @@ impl Build {
             if out.status.success() {
                 passed += 1;
                 if bench {
-                    println!("bench {} ... {ms:.3} ms", e.name);
+                    say(&format!("bench {} ... {ms:.3} ms\n", e.name));
                 } else {
-                    println!("test {} ... ok", e.name);
+                    say(&format!("test {} ... ok\n", e.name));
                 }
             } else {
                 failed += 1;
-                let why = out.status.code().map_or("killed by a signal".to_string(), |c| format!("exit code {c}"));
-                println!("{} {} ... FAILED ({why})\n{}{}", if bench { "bench" } else { "test" }, e.name, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                say(&format!("{} {} ... FAILED ({})\n{}{}\n", if bench { "bench" } else { "test" }, e.name, ended(out.status), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
             }
         }
         let verdict = if failed == 0 { "ok" } else { "FAILED" };
-        println!("\n{} result: {verdict}. {passed} passed; {failed} failed; finished in {:.2}s", if bench { "bench" } else { "test" }, start.elapsed().as_secs_f64());
+        say(&format!("\n{} result: {verdict}. {passed} passed; {failed} failed; finished in {:.2}s\n", if bench { "bench" } else { "test" }, start.elapsed().as_secs_f64()));
         failed == 0
     }
+}
+
+/// how a program that didn't succeed ended
+pub fn ended(st: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(n) = std::os::unix::process::ExitStatusExt::signal(&st) {
+        let name = match n {
+            2 => ", interrupted",
+            4 | 5 => ", a trap",
+            6 => ", aborted",
+            8 => ", an arithmetic error",
+            9 => ", killed",
+            11 => ", a bad memory access",
+            15 => ", terminated",
+            _ => "",
+        };
+        return format!("signal {n}{name}");
+    }
+    match st.code() {
+        // Windows' own codes: 0xC0000005 is a bad memory access
+        Some(c) if c < 0 => format!("exit code {:#x}", c as u32),
+        Some(c) => format!("exit code {c}"),
+        None => "no exit code".into(),
+    }
+}
+
+/// the exit code that passes on how a program ended: its own, or (as shells do) 128 and the signal
+pub fn exit_code(st: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(n) = std::os::unix::process::ExitStatusExt::signal(&st) {
+        return 128 + n;
+    }
+    st.code().unwrap_or(1)
 }
 
 /// a path as short as possible: relative to the current directory when it's inside it
@@ -1075,19 +1335,13 @@ fn wants(g: &Graph, roots: &[usize], o: &Opts, dev: bool) -> Result<Vec<Want>, S
 
 /// the bolt build API package (Volt sources), for build files
 fn api_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("BOLT_API") {
+    if let Some(p) = std::env::var_os("BOLT_API").filter(|p| !p.is_empty()) {
         return p.into();
     }
-    let exe = std::env::current_exe().unwrap_or_else(|e| fail(e));
-    let dir = exe.parent().unwrap();
+    let near = beside_bolt().into_iter().flat_map(|d| ["api", "../../bolt/api", "../lib/volt/bolt"].map(|p| d.join(p)));
     // last, the source tree bolt was built from: a cargo build whose target directory is elsewhere
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("bolt/api");
-    for cand in [dir.join("api"), dir.join("../../bolt/api"), dir.join("../lib/volt/bolt"), src] {
-        if cand.is_dir() {
-            return cand;
-        }
-    }
-    fail("can't find the bolt build API; set BOLT_API")
+    near.chain([src]).find(|d| d.is_dir()).unwrap_or_else(|| fail("can't find the bolt package that build files use (bolt/api): set $BOLT_API to it"))
 }
 
 // ---------- build-file plans ----------
@@ -1121,13 +1375,19 @@ impl Plan {
     fn directive(&mut self, line: &str, dir: &Path) -> Result<(), String> {
         let parts: Vec<&str> = line.split('\t').collect();
         let (cmd, args) = parts.split_first().unwrap();
-        let need = |n: usize| if args.len() < n { Err(format!("@bolt {cmd} needs {n} arguments")) } else { Ok(()) };
+        let need = |n: usize| if args.len() < n || args[..n].contains(&"") { Err(format!("@bolt {cmd} needs {n} arguments")) } else { Ok(()) };
         let step = |p: &mut Plan, n: &str| -> Result<(), String> {
             if p.steps.contains_key(n) { Ok(()) } else { Err(format!("no step '{n}' (declare it with bolt::step first)")) }
         };
         match *cmd {
             "exe" => {
                 need(2)?;
+                if let Some(why) = manifest::bad_bin_name(args[0]) {
+                    return Err(why);
+                }
+                if self.exes.iter().any(|(n, _)| n == args[0]) {
+                    return Err(format!("two executables called '{}'", args[0]));
+                }
                 self.exes.push((args[0].to_string(), args[1..].iter().map(|a| dir.join(a)).collect()));
             }
             "source" => {

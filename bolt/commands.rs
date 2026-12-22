@@ -5,10 +5,8 @@ use crate::build::Build;
 use crate::manifest::{self, GitRef};
 use crate::resolve::{self, Lock};
 use crate::toml::{self, Value};
-use crate::{Opts, OrFail, fail, status, warn};
-use std::collections::HashMap;
+use crate::{Opts, OrFail, fail, say, status, warn};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 // ---------- new, init ----------
 
@@ -20,6 +18,9 @@ pub fn new_package(o: &Opts, init: bool) {
         (None, true) => std::env::current_dir().or_fail(),
         (None, false) => fail("bolt new PATH: where to make the package"),
     };
+    if let Some(v) = o.vcs.as_ref().filter(|v| !["git", "none"].contains(&v.as_str())) {
+        fail(format!("--vcs takes git or none, not '{v}'"));
+    }
     if !init && dir.exists() {
         fail(format!("{} already exists (bolt init makes a package in an existing directory)", dir.display()));
     }
@@ -28,8 +29,8 @@ pub fn new_package(o: &Opts, init: bool) {
     }
     let base = crate::manifest::real_path(&dir).unwrap_or(dir.clone()).file_name().map(|n| n.to_string_lossy().to_lowercase().replace('-', "_")).unwrap_or_default();
     let name = o.name.clone().unwrap_or(base);
-    if !manifest::ident(&name) {
-        fail(format!("'{name}' can't be a package name: use lowercase letters, digits and _ (it becomes a namespace); pick one with --name NAME"));
+    if let Some(why) = manifest::bad_package_name(&name) {
+        fail(format!("{why}; pick one with --name NAME"));
     }
     let mut files = vec![("bolt.toml".to_string(), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"))];
     if o.lib {
@@ -37,22 +38,25 @@ pub fn new_package(o: &Opts, init: bool) {
     } else {
         files.push(("src/main.volt".into(), format!("use std::io;\n\nfn main() -> void {{\n    std::println(\"hello from {name}\");\n}}\n")));
     }
+    let write = |p: &Path, text: &str| std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(p, text)).unwrap_or_else(|e| fail(format!("can't write {}: {e}", p.display())));
     for (f, text) in files {
         let p = dir.join(&f);
-        if !p.exists() {
-            std::fs::create_dir_all(p.parent().unwrap()).or_fail();
-            std::fs::write(&p, text).or_fail();
+        // (init, where there's code already, adds none: a second main wouldn't compile)
+        let code = p.extension().is_some_and(|x| x == "volt");
+        if !p.exists() && !(code && !crate::build::volt_files(p.parent().unwrap()).is_empty()) {
+            write(&p, &text);
         }
     }
     let ignore = dir.join(".gitignore");
     let old = std::fs::read_to_string(&ignore).unwrap_or_default();
     if !old.lines().any(|l| l.trim() == "/target") {
-        std::fs::write(&ignore, format!("{old}/target\n")).or_fail();
+        let sep = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+        write(&ignore, &format!("{old}{sep}/target\n"));
     }
     // like cargo: a new repository, unless --vcs none or this is inside one already
-    let inside = Command::new("git").args(["rev-parse", "--is-inside-work-tree"]).current_dir(&dir).output().is_ok_and(|o| o.status.success());
+    let inside = resolve::git_command().args(["rev-parse", "--is-inside-work-tree"]).current_dir(&dir).output().is_ok_and(|o| o.status.success());
     if o.vcs.as_deref() != Some("none") && !inside {
-        let _ = Command::new("git").args(["init", "-q"]).current_dir(&dir).status();
+        let _ = resolve::git_command().args(["init", "-q"]).current_dir(&dir).status();
     }
     status("Created", format!("{} package `{name}`", if o.lib { "library" } else { "binary (application)" }));
 }
@@ -70,73 +74,107 @@ fn member_dir(o: &Opts) -> PathBuf {
     ws.members[i].dir.clone()
 }
 
-/// the line index range of `name`'s entry in [section] (an inline table can span lines when its arrays do)
-fn find_entry(lines: &[&str], section: &str, name: &str) -> Option<(usize, usize, usize)> {
-    let h = lines.iter().position(|l| l.trim() == format!("[{section}]"))?;
-    let end = (h + 1..lines.len()).find(|i| lines[*i].trim_start().starts_with('[')).unwrap_or(lines.len());
-    let key = |l: &str| l.split('=').next().map(|k| k.trim().trim_matches('"').to_string());
-    let i = (h + 1..end).find(|i| !lines[*i].trim_start().starts_with('#') && lines[*i].contains('=') && key(lines[*i]).as_deref() == Some(name))?;
-    // the entry ends where its brackets close (strings and comments don't count)
-    let mut depth = 0i32;
-    let mut n = end - i;
-    'lines: for (k, l) in lines[i..end].iter().enumerate() {
-        let mut in_str = false;
-        for c in l.chars() {
-            match c {
-                '"' | '\'' => in_str = !in_str,
-                '#' if !in_str => break,
-                '[' | '{' if !in_str => depth += 1,
-                ']' | '}' if !in_str => depth -= 1,
-                _ => {}
-            }
-        }
-        if depth <= 0 {
-            n = k + 1;
-            break 'lines;
-        }
-    }
-    Some((h, i, n))
-}
-
 /// text with `name`'s entry in [section] replaced by `line` (added at the section's end, or with a
 /// new section, when it isn't there), or removed when line is None
 fn set_entry(text: &str, section: &str, name: &str, line: Option<&str>) -> Result<String, String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.iter().any(|l| l.trim() == format!("[{section}.{name}]")) {
+    let l = toml::layout(text)?;
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    // the whole lines around a stretch of the text, comment and line break included
+    let start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = |at: usize| text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
+    if l.headers.iter().any(|(h, _)| h.len() >= 2 && h[0] == section && h[1] == name) {
         return Err(format!("{name} is written as a [{section}.{name}] table: edit it in bolt.toml"));
     }
-    let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    match (find_entry(&lines, section, name), line) {
-        (Some((_, i, n)), Some(l)) => {
-            out.splice(i..i + n, [l.to_string()]);
-        }
-        (Some((_, i, n)), None) => {
-            out.drain(i..i + n);
-        }
-        (None, None) => return Err(format!("no dependency '{name}' in [{section}]")),
-        (None, Some(l)) => match lines.iter().position(|x| x.trim() == format!("[{section}]")) {
-            Some(h) => {
-                let end = (h + 1..lines.len()).find(|i| lines[*i].trim_start().starts_with('[')).unwrap_or(lines.len());
-                let last = (h + 1..end).rev().find(|i| !lines[*i].trim().is_empty() && !lines[*i].trim_start().starts_with('#')).unwrap_or(h);
-                out.insert(last + 1, l.to_string());
-            }
-            None => {
-                if out.last().is_some_and(|l| !l.trim().is_empty()) {
-                    out.push(String::new());
-                }
-                out.push(format!("[{section}]"));
-                out.push(l.to_string());
-            }
-        },
+    if l.entries.iter().any(|e| e.table.is_empty() && e.key == [section]) {
+        return Err(format!("{section} is written as one inline table: edit it in bolt.toml"));
     }
-    Ok(out.join("\n") + "\n")
+    // an entry's place in the section: NAME under its header, or section.NAME before any
+    let key = |e: &toml::Entry| match (e.table.as_slice(), e.key.as_slice()) {
+        ([t], [k, ..]) if t == section => Some(k.clone()),
+        ([], [t, k, ..]) if t == section => Some(k.clone()),
+        _ => None,
+    };
+    let all: Vec<&toml::Entry> = l.entries.iter().filter(|e| key(e).is_some()).collect();
+    let found: Vec<&&toml::Entry> = all.iter().filter(|e| key(e).as_deref() == Some(name)).collect();
+    // (dotted keys, geo.path = and geo.version =, are several)
+    let mut out = text.to_string();
+    for (i, e) in found.iter().enumerate().rev() {
+        match line {
+            Some(line) if i == 0 => out.replace_range(e.at.clone(), &format!("{}{line}", if e.table.is_empty() { format!("{section}.") } else { String::new() })),
+            _ => out.replace_range(start(e.at.start)..end(e.at.end), ""),
+        }
+    }
+    let Some(line) = line else {
+        return if found.is_empty() { Err(format!("no dependency '{name}' in [{section}]")) } else { Ok(out) };
+    };
+    if !found.is_empty() {
+        return Ok(out);
+    }
+    let header = l.headers.iter().find(|(h, _)| *h == [section]).map(|(_, at)| at.end);
+    match (all.last(), header) {
+        // after the section's last entry, or its header; in the middle of a file that lacks its last
+        // line break, that comes first
+        (Some(_), _) | (_, Some(_)) => {
+            let at = end(all.last().map_or_else(|| header.unwrap(), |e| e.at.end));
+            let dotted = all.last().is_some_and(|e| e.table.is_empty());
+            let gap = if text[..at].ends_with('\n') { "" } else { eol };
+            out.insert_str(at, &format!("{gap}{}{line}{eol}", if dotted { format!("{section}.") } else { String::new() }));
+        }
+        (None, None) => {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(eol);
+            }
+            if out.lines().last().is_some_and(|l| !l.trim().is_empty()) {
+                out.push_str(eol);
+            }
+            out.push_str(&format!("[{section}]{eol}{line}{eol}"));
+        }
+    }
+    Ok(out)
+}
+
+/// `to` as seen from the directory `from` (both canonical): ../lib/geo. None when there's no way, on
+/// another Windows drive
+fn relative(from: &Path, to: &Path) -> Option<PathBuf> {
+    let (a, b): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if same == 0 {
+        return None;
+    }
+    let up = std::iter::repeat_n(std::path::Component::ParentDir, a.len() - same);
+    Some(up.chain(b[same..].iter().copied()).collect::<PathBuf>()).filter(|p| !p.as_os_str().is_empty())
+}
+
+/// a path given on the command line as the manifest in `dir` should say it: as typed when bolt runs
+/// there, else from there, with / between the parts (which every system reads)
+fn stored_path(typed: &str, dir: &Path) -> String {
+    let here = std::env::current_dir().or_fail();
+    let real = |p: &Path| crate::manifest::real_path(p).ok();
+    let p = if Path::new(typed).is_absolute() || real(&here) == real(dir) {
+        typed.to_string()
+    } else {
+        let target = real(&here.join(typed)).unwrap_or_else(|| here.join(typed));
+        real(dir).and_then(|d| relative(&d, &target)).unwrap_or(target).display().to_string()
+    };
+    if cfg!(windows) { p.replace('\\', "/") } else { p }
+}
+
+/// --rev, --branch or --tag: which commit of --git's repository
+fn git_ref(o: &Opts) -> GitRef {
+    match (&o.rev, &o.branch, &o.tag) {
+        (Some(r), None, None) => GitRef::Rev(r.clone()),
+        (None, Some(b), None) => GitRef::Branch(b.clone()),
+        (None, None, Some(t)) => GitRef::Tag(t.clone()),
+        (None, None, None) => GitRef::Default,
+        _ => fail("give at most one of --rev, --branch and --tag"),
+    }
 }
 
 /// `bolt add [NAME[@REQ]] (--path DIR | --git URL [--rev R | --branch B | --tag T])`
 pub fn add(o: &Opts) {
     let dir = member_dir(o);
     let file = dir.join("bolt.toml");
-    let text = std::fs::read_to_string(&file).or_fail();
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| fail(format!("can't read {}: {e}", file.display())));
     let (given, req) = match o.words.first().map(|w| w.split_once('@').map_or((w.clone(), None), |(n, r)| (n.to_string(), Some(r.to_string())))) {
         Some((n, r)) => (Some(n), r),
         None => (None, None),
@@ -144,35 +182,35 @@ pub fn add(o: &Opts) {
     let mut parts = Vec::new();
     // what the entry names, and where that package is now (to check it)
     let (pkg_dir, shown) = if let Some(p) = &o.path {
-        let here = std::env::current_dir().or_fail();
-        let target = here.join(p);
-        // as typed when bolt runs in the package's directory, else absolute
-        let stored = if crate::manifest::real_path(&here).ok() == crate::manifest::real_path(&dir).ok() { p.clone() } else { crate::manifest::real_path(&target).unwrap_or(target.clone()).display().to_string() };
+        if o.git.is_some() || o.rev.is_some() || o.branch.is_some() || o.tag.is_some() {
+            fail("a dependency is --path DIR, or --git URL with at most one of --rev, --branch and --tag");
+        }
+        let stored = stored_path(p, &dir);
         parts.push(format!("path = {}", toml::quote(&stored)));
-        (target, format!("path {stored}"))
-    } else if let Some(url) = &o.git {
-        parts.push(format!("git = {}", toml::quote(url)));
-        let at = match (&o.rev, &o.branch, &o.tag) {
-            (Some(r), None, None) => GitRef::Rev(r.clone()),
-            (None, Some(b), None) => GitRef::Branch(b.clone()),
-            (None, None, Some(t)) => GitRef::Tag(t.clone()),
-            (None, None, None) => GitRef::Default,
-            _ => fail("give at most one of --rev, --branch and --tag"),
-        };
+        (std::env::current_dir().or_fail().join(p), format!("path {stored}"))
+    } else if let Some(typed) = &o.git {
+        // (a repository can be a path too)
+        let url = &resolve::git_url(typed, &std::env::current_dir().or_fail());
+        parts.push(format!("git = {}", toml::quote(&if url == typed { typed.clone() } else { stored_path(typed, &dir) })));
+        let at = git_ref(o);
         for (k, v) in [("rev", &o.rev), ("branch", &o.branch), ("tag", &o.tag)] {
             if let Some(v) = v {
                 parts.push(format!("{k} = {}", toml::quote(v)));
             }
         }
-        let mut lock = Lock::read(&dir, o.offline).or_fail();
+        let root = manifest::workspace(o.manifest_path.as_deref()).or_fail().root;
+        let mut lock = Lock::read(&root, o.offline).or_fail();
         let (co, _) = {
-            let _cache = crate::build::lock_file(&resolve::cache_dir().join("lock"));
+            let _cache = resolve::cache_lock();
             resolve::fetch(url, &at, &mut lock).or_fail()
         };
-        (co, format!("git {url}"))
+        (co, format!("git {typed}"))
     } else {
         fail("bolt has no registry: add a dependency with --path DIR or --git URL")
     };
+    if !pkg_dir.join("bolt.toml").is_file() {
+        fail(format!("{} has no bolt.toml", o.path.as_ref().or(o.git.as_ref()).unwrap()));
+    }
     let dep = manifest::load(&pkg_dir).or_fail();
     let name = given.unwrap_or(dep.name.clone());
     if dep.name != name {
@@ -194,6 +232,9 @@ pub fn add(o: &Opts) {
     if o.no_default_features {
         parts.push("default-features = false".into());
     }
+    if let Some(f) = o.features.iter().find(|f| !f.contains('/') && !dep.features.contains_key(*f)) {
+        fail(format!("{name} has no feature '{f}'"));
+    }
     if !o.features.is_empty() {
         parts.push(format!("features = [{}]", o.features.iter().map(|f| toml::quote(f)).collect::<Vec<_>>().join(", ")));
     }
@@ -201,7 +242,7 @@ pub fn add(o: &Opts) {
     let line = format!("{name} = {{ {} }}", parts.join(", "));
     let new = set_entry(&text, section, &name, Some(&line)).or_fail();
     check_manifest(&dir, &new);
-    std::fs::write(&file, new).or_fail();
+    std::fs::write(&file, new).unwrap_or_else(|e| fail(format!("can't write {}: {e}", file.display())));
     status("Adding", format!("{name} ({shown}) to {section}"));
 }
 
@@ -220,13 +261,13 @@ pub fn remove(o: &Opts) {
     }
     let dir = member_dir(o);
     let file = dir.join("bolt.toml");
-    let mut text = std::fs::read_to_string(&file).or_fail();
+    let mut text = std::fs::read_to_string(&file).unwrap_or_else(|e| fail(format!("can't read {}: {e}", file.display())));
     let section = if o.dev { "dev-dependencies" } else { "dependencies" };
     for name in &o.words {
         text = set_entry(&text, section, name, None).or_fail();
     }
     check_manifest(&dir, &text);
-    std::fs::write(&file, text).or_fail();
+    std::fs::write(&file, text).unwrap_or_else(|e| fail(format!("can't write {}: {e}", file.display())));
     for name in &o.words {
         status("Removing", format!("{name} from {section}"));
     }
@@ -295,7 +336,7 @@ fn describe(b: &Build, p: usize) -> String {
 
 /// `bolt tree`: what the selected packages use, as a tree; (*) marks a package shown above
 pub fn tree(o: &Opts) {
-    let b = Build::new(o, "dev", true);
+    let b = Build::graph(o, "dev", true);
     fn node(b: &Build, p: usize, prefix: &str, seen: &mut Vec<bool>) {
         let mut kids = b.act.deps[p].clone();
         kids.sort_by(|x, y| b.g.pkgs[*x].m.name.cmp(&b.g.pkgs[*y].m.name));
@@ -303,7 +344,7 @@ pub fn tree(o: &Opts) {
         for (i, &k) in kids.iter().enumerate() {
             let last = i + 1 == kids.len();
             let again = seen[k] && !b.act.deps[k].is_empty();
-            println!("{prefix}{}{}{}", if last { "└── " } else { "├── " }, describe(b, k), if again { " (*)" } else { "" });
+            say(&format!("{prefix}{}{}{}\n", if last { "└── " } else { "├── " }, describe(b, k), if again { " (*)" } else { "" }));
             if !again {
                 seen[k] = true;
                 node(b, k, &format!("{prefix}{}", if last { "    " } else { "│   " }), seen);
@@ -312,19 +353,19 @@ pub fn tree(o: &Opts) {
     }
     for (n, &r) in b.roots.iter().enumerate() {
         if n > 0 {
-            println!();
+            say("\n");
         }
-        println!("{}", describe(&b, r));
+        say(&format!("{}\n", describe(&b, r)));
         let mut seen = vec![false; b.g.pkgs.len()];
         node(&b, r, "", &mut seen);
         let mut dev = b.act.dev_deps[r].clone();
         dev.sort();
         dev.dedup();
         if !dev.is_empty() {
-            println!("[dev-dependencies]");
+            say("[dev-dependencies]\n");
             for (i, &k) in dev.iter().enumerate() {
                 let last = i + 1 == dev.len();
-                println!("{}{}", if last { "└── " } else { "├── " }, describe(&b, k));
+                say(&format!("{}{}\n", if last { "└── " } else { "├── " }, describe(&b, k)));
                 node(&b, k, if last { "    " } else { "│   " }, &mut seen);
             }
         }
@@ -340,7 +381,7 @@ fn js(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_ascii_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -357,7 +398,7 @@ fn js_list<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
 pub fn metadata(o: &Opts) {
     let mut all = o.clone();
     all.workspace = true;
-    let b = Build::new(&all, "dev", true);
+    let b = Build::graph(&all, "dev", true);
     let mut pkgs = Vec::new();
     for p in &b.g.pkgs {
         let m = &p.m;
@@ -366,7 +407,7 @@ pub fn metadata(o: &Opts) {
             .iter()
             .map(|d| {
                 let src = match &d.source {
-                    manifest::Source::Path(x) => format!("path+{}", crate::manifest::real_path(&x).unwrap_or(x.clone()).display()),
+                    manifest::Source::Path(x) => format!("path+{}", crate::manifest::real_path(x).unwrap_or(x.clone()).display()),
                     manifest::Source::Git { url, at } => format!("git+{url}{}", if at.spec().is_empty() { String::new() } else { format!("?{}", at.spec()) }),
                 };
                 format!(
@@ -407,27 +448,26 @@ pub fn metadata(o: &Opts) {
         .map(|p| format!("{{\"id\":{},\"dependencies\":{},\"dev_dependencies\":{},\"features\":{}}}", js(&b.g.pkgs[p].m.name), names(&b.act.deps[p]), names(&b.act.dev_deps[p]), js_list(&b.act.features[p])))
         .collect();
     let members: Vec<String> = b.g.pkgs.iter().filter(|p| p.member).map(|p| p.m.name.clone()).collect();
-    println!(
-        "{{\"version\":1,\"workspace_root\":{},\"target_directory\":{},\"workspace_members\":{},\"packages\":[{}],\"resolve\":{{\"nodes\":[{}]}}}}",
+    say(&format!(
+        "{{\"version\":1,\"workspace_root\":{},\"target_directory\":{},\"workspace_members\":{},\"packages\":[{}],\"resolve\":{{\"nodes\":[{}]}}}}\n",
         js(&b.ws_root.display().to_string()),
         js(&b.target.parent().unwrap_or(&b.target).display().to_string()),
         js_list(&members),
         pkgs.join(","),
         nodes.join(",")
-    );
+    ));
 }
 
 // ---------- install, uninstall ----------
 
 /// where install puts executables: --root, $BOLT_INSTALL_ROOT, else ~/.local (then ROOT/bin)
 fn install_root(o: &Opts) -> PathBuf {
-    if let Some(r) = &o.root {
-        return r.clone();
-    }
-    if let Some(r) = std::env::var_os("BOLT_INSTALL_ROOT") {
-        return r.into();
-    }
-    crate::manifest::home_dir().unwrap_or_else(|| fail("HOME isn't set; pass --root DIR")).join(".local")
+    let root = match (&o.root, std::env::var_os("BOLT_INSTALL_ROOT").filter(|r| !r.is_empty())) {
+        (Some(r), _) => r.clone(),
+        (None, Some(r)) => r.into(),
+        (None, None) => crate::manifest::home_dir().unwrap_or_else(|| fail("HOME isn't set; pass --root DIR")).join(".local"),
+    };
+    std::path::absolute(&root).unwrap_or(root)
 }
 
 /// what install recorded: ROOT/share/bolt/installs.toml, package -> (source, executables)
@@ -451,8 +491,7 @@ fn write_installs(file: &Path, v: &[(String, String, Vec<String>)]) {
     for (p, s, bins) in v {
         out.push_str(&format!("\n[[install]]\npackage = {}\nsource = {}\nbins = [{}]\n", toml::quote(p), toml::quote(s), bins.iter().map(|b| toml::quote(b)).collect::<Vec<_>>().join(", ")));
     }
-    std::fs::create_dir_all(file.parent().unwrap()).or_fail();
-    std::fs::write(file, out).or_fail();
+    std::fs::create_dir_all(file.parent().unwrap()).and_then(|_| std::fs::write(file, out)).unwrap_or_else(|e| fail(format!("can't write {}: {e}", file.display())));
 }
 
 /// `bolt install [--path DIR | --git URL] [--root DIR]`: build a package's executables with the
@@ -461,16 +500,15 @@ pub fn install(o: &Opts) {
     let root = install_root(o);
     let mut b_opts = o.clone();
     if let Some(url) = &o.git {
-        let at = match (&o.rev, &o.branch, &o.tag) {
-            (Some(r), _, _) => GitRef::Rev(r.clone()),
-            (_, Some(b), _) => GitRef::Branch(b.clone()),
-            (_, _, Some(t)) => GitRef::Tag(t.clone()),
-            _ => GitRef::Default,
-        };
+        if o.path.is_some() {
+            fail("install takes --path DIR or --git URL, not both");
+        }
+        let url = &resolve::git_url(url, &std::env::current_dir().or_fail());
+        let at = git_ref(o);
         let mut lock = Lock::default();
         lock.offline = o.offline;
         let (co, _) = {
-            let _cache = crate::build::lock_file(&resolve::cache_dir().join("lock"));
+            let _cache = resolve::cache_lock();
             resolve::fetch(url, &at, &mut lock).or_fail()
         };
         // a checkout is shared: build it in the cache's own target directory
@@ -482,8 +520,10 @@ pub fn install(o: &Opts) {
     let start = std::time::Instant::now();
     let mut b = Build::new(&b_opts, "release", false);
     let [p] = b.roots[..] else { fail("that's a workspace: install one member with --path MEMBER_DIR") };
-    let plan = b.plan(p, &o.defines).or_fail();
-    let mut exes = b.install_exes(p, &plan);
+    let mut exes = b.install_exes(p).or_fail();
+    if let Some(n) = o.bins.iter().find(|n| !exes.iter().any(|e| e.name == **n)) {
+        fail(format!("package {} has no bin called '{n}'", b.g.pkgs[p].m.name));
+    }
     if !o.bins.is_empty() {
         exes.retain(|e| o.bins.contains(&e.name));
     }
@@ -503,15 +543,18 @@ pub fn install(o: &Opts) {
             });
         }
     }
-    b.executables(&exes, &HashMap::from([(p, plan.clone())])).or_fail();
+    b.executables(&exes).or_fail();
     b.finished(start);
-    std::fs::create_dir_all(&bin_dir).or_fail();
+    std::fs::create_dir_all(&bin_dir).unwrap_or_else(|e| fail(format!("can't make {}: {e}", bin_dir.display())));
     for e in &exes {
         let dest = bin_dir.join(format!("{}{}", e.name, std::env::consts::EXE_SUFFIX));
         // copy next to it, then rename: a running copy of the old one keeps working
-        let tmp = bin_dir.join(format!(".{}.bolt-tmp", e.name));
+        let tmp = bin_dir.join(format!(".{}.{}.bolt-tmp", e.name, std::process::id()));
         std::fs::copy(&e.out, &tmp).unwrap_or_else(|err| fail(format!("can't copy {} to {}: {err}", e.out.display(), tmp.display())));
-        std::fs::rename(&tmp, &dest).or_fail();
+        std::fs::rename(&tmp, &dest).unwrap_or_else(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            fail(format!("can't replace {}: {err}{}", dest.display(), if cfg!(windows) { " (is it running?)" } else { "" }))
+        });
         status("Installing", dest.display());
     }
     let names: Vec<String> = exes.iter().map(|e| e.name.clone()).collect();
@@ -539,9 +582,11 @@ pub fn uninstall(o: &Opts) {
     for name in &o.words {
         let i = records.iter().position(|r| r.0 == *name).unwrap_or_else(|| fail(format!("package '{name}' isn't installed in {}", root.display())));
         for b in &records[i].2 {
-            let p = root.join("bin").join(b);
-            let _ = std::fs::remove_file(&p);
-            status("Removing", p.display());
+            let p = root.join("bin").join(format!("{b}{}", std::env::consts::EXE_SUFFIX));
+            match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => fail(format!("can't remove {}: {e}", p.display())),
+                _ => status("Removing", p.display()),
+            }
         }
         records.remove(i);
     }
