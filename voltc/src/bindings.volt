@@ -7196,7 +7196,24 @@ attach fn pyi_body(this: bind&, f: u32) -> std::string {
     return fmt("\"\"\"{}\"\"\"", move q);
 }
 
-// a stub's annotation with each of names, where it's a whole word, as builtins.NAME
+// which of names are Python's types (int, str): in the class whose members they are, those types are
+// builtins.int, builtins.str (see unhide_types)
+fn hidden_types(names: std::vec<std::string>&) -> std::vec<str> {
+    var hidden: std::vec<str> = {};
+    val types: str[] = { "int", "str", "bytes", "float", "bool", "list" };
+    for (t) in types {
+        for (n&) in names.items() {
+            if (n.as_str() == t) {
+                put(&hidden, t);
+                break;
+            }
+        }
+    }
+    return hidden;
+}
+
+// a stub's annotation (or parameters) with each of names, where it's a whole word and no parameter's
+// name, as builtins.NAME
 fn unhide_types(ann: str, names: std::vec<str>&) -> std::string {
     var out = S(ann);
     for (n) in names.items() {
@@ -7206,7 +7223,7 @@ fn unhide_types(ann: str, names: std::vec<str>&) -> std::string {
         while (i < a.len) {
             val ends = i + n.len;
             val before_ok = i == 0 || !(is_word_char(a[i - 1]) || a[i - 1] == '.');
-            val after_ok = ends >= a.len || !is_word_char(a[ends]);
+            val after_ok = ends >= a.len || !(is_word_char(a[ends]) || a[ends] == ':');
             if (ends <= a.len && a[i..ends] == n && before_ok && after_ok) {
                 next.append("builtins.");
                 next.append(n);
@@ -7241,20 +7258,8 @@ attach fn pyi_text(this: bind&) -> std::string {
         // the receiver's name, which a field named self (a keyword argument) would repeat
         var me = S("self");
         val fs = this.py_fields(*s);
-        // a field named like a type (int, str) hides it in the class's body: there the type is
-        // builtins.int
-        var hidden: std::vec<str> = {};
-        val types: str[5] = { "int", "str", "bytes", "float", "bool" };
-        for (k) in 0..fs.len {
-            for (b) in types {
-                if (fs.at(k).as_str() == b) {
-                    put(&hidden, b);
-                }
-            }
-        }
-        if (hidden.len > 0) {
-            builtins = true;
-        }
+        val hidden = hidden_types(&fs);
+        builtins = builtins || hidden.len > 0;
         for (k) in 0..fs.len {
             val f = info.fields.at(k);
             out.append(fmt2("    {}: {}\n", copy *fs.at(k), unhide_types(this.pyi_ty(f.ty, false).as_str(), &hidden)).as_str());
@@ -7289,42 +7294,59 @@ attach fn pyi_text(this: bind&) -> std::string {
     }
     for (t&) in this.traits.items() {
         out.append(fmt2("\n\nclass {}(abc.ABC):\n    \"\"\"trait {}: subclass it to hand Volt one\"\"\"\n\n", this.tname(*t), this.c.ty_name(*t)).as_str());
+        var names: std::vec<std::string> = {};
+        for (f&) in this.fns_of(*t).items() {
+            put(&names, this.trait_member(*t, f.name, py_method, PY_MEMBERS, true));
+        }
+        val hidden = hidden_types(&names);
+        builtins = builtins || hidden.len > 0;
         for (f&) in this.fns_of(*t).items() {
             var ps = S("self");
             for (k) in 0..f.params.len {
                 ps.append(fmt2(", a{}: {}", unum(@cast<u64>(k)), this.pyi_ty(*f.params.at(k), false)).as_str());
             }
-            out.append(fmt3("    @abc.abstractmethod\n    def {}({}) -> {}: ...\n", this.trait_member(*t, f.name, py_method, PY_MEMBERS, true), move ps, this.pyi_ty(f.ret, true)).as_str());
+            val r = this.pyi_ty(f.ret, true);
+            out.append(fmt3("    @abc.abstractmethod\n    def {}({}) -> {}: ...\n", this.trait_member(*t, f.name, py_method, PY_MEMBERS, true), unhide_types(ps.as_str(), &hidden), unhide_types(r.as_str(), &hidden)).as_str());
         }
     }
     for (s&) in this.handles.items() {
         val cls = this.local(this.c.si(*s).name);
         out.append(fmt2("\n\nclass {}:\n    \"\"\"export struct {}: close() (or a with block) frees it\"\"\"\n", copy cls, S(this.c.si(*s).name)).as_str());
         out.append(fmt("\n    def close(self) -> None: ...\n    def __enter__(self) -> {}: ...\n    def __exit__(self, *exc: object) -> None: ...\n", copy cls).as_str());
+        var names: std::vec<std::string> = {};
+        for (e&) in ents.items() {
+            if (e.free_of == null) {
+                val m = this.member_of(e.f, *s) ?? continue;
+                put(&names, this.method_name(e.f, m, ""));
+            }
+        }
+        val hidden = hidden_types(&names);
+        builtins = builtins || hidden.len > 0;
         for (e&) in ents.items() {
             if (e.free_of != null) {
                 continue;
             }
             val m = this.member_of(e.f, *s) ?? continue;
             val info = this.c.fi(e.f);
+            val ret = unhide_types(this.pyi_ty(info.ret, false).as_str(), &hidden);
             if (this.node_is_method(e.f, *s)) {
                 var ps = S("self");
-                val rest = this.pyi_params(e.f, 1);
+                val rest = unhide_types(this.pyi_params(e.f, 1).as_str(), &hidden);
                 if (rest.len() > 0) {
                     ps.append(", ");
                     ps.append(rest.as_str());
                 }
-                out.append(fmt4("    def {}({}) -> {}: {}\n", this.method_name(e.f, m, ""), move ps, this.pyi_ty(info.ret, false), this.pyi_body(e.f)).as_str());
+                out.append(fmt4("    def {}({}) -> {}: {}\n", this.method_name(e.f, m, ""), move ps, move ret, this.pyi_body(e.f)).as_str());
             } else if (m == "new") {
                 var ps = S("self");
-                val rest = this.pyi_params(e.f, 0);
+                val rest = unhide_types(this.pyi_params(e.f, 0).as_str(), &hidden);
                 if (rest.len() > 0) {
                     ps.append(", ");
                     ps.append(rest.as_str());
                 }
                 out.append(fmt2("    def __init__({}) -> None: {}\n", move ps, this.pyi_body(e.f)).as_str());
             } else {
-                out.append(fmt4("    @staticmethod\n    def {}({}) -> {}: {}\n", this.method_name(e.f, m, ""), this.pyi_params(e.f, 0), this.pyi_ty(info.ret, false), this.pyi_body(e.f)).as_str());
+                out.append(fmt4("    @staticmethod\n    def {}({}) -> {}: {}\n", this.method_name(e.f, m, ""), unhide_types(this.pyi_params(e.f, 0).as_str(), &hidden), move ret, this.pyi_body(e.f)).as_str());
             }
         }
     }

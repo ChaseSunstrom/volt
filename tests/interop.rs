@@ -548,9 +548,12 @@ fn bindings_names() {
     let want = "1 1 1\ntrue 4 é\n3 3 7\n0\n";
     bindings("python", "names.py");
     bindings("pyi", "names.pyi");
-    write("use.py", "import names\nwith names.session('é') as s:\n    print(names.names_live(), s.close_(), s.token().close() or names.names_live())\n    print(str(s.in_(1)).lower(), s.self(), s.toString())\nprint(names.len_('one'), names.print(2), names.enumerate_(5))\nassert names.names_say('len') == 'len' and names.names_list([1, 2]) == [1, 2]\nassert names.names_event(names.event(at=5, kind=names.lambda_.on)).at == 5\nassert names.names_huge(names.huge.most) == names.huge.most and names.names_huge(None) is None\nwith names.session('x') as s, s.client() as c:\n    assert (c.close__(), c.close_(), c.from__(), c.from_()) == (1, 2, 3, 4)\nprint(names.names_live())\n");
+    write("use.py", "import names\nwith names.session('é') as s:\n    print(names.names_live(), s.close_(), s.token().close() or names.names_live())\n    print(str(s.in_(1)).lower(), s.self(), s.toString())\nprint(names.len_('one'), names.print(2), names.enumerate_(5))\nassert names.names_say('len') == 'len' and names.names_list([1, 2]) == [1, 2]\nassert names.names_event(names.event(at=5, kind=names.lambda_.on)).at == 5\nassert names.names_huge(names.huge.most) == names.huge.most and names.names_huge(None) is None\nwith names.session('x') as s, s.client() as c:\n    assert (c.close__(), c.close_(), c.from__(), c.from_(), c.int(5), c.str('y')) == (1, 2, 3, 4, 5, 'y')\nprint(names.names_live())\n");
     assert_eq!(at("", Path::new("python3"), &["-W", "error", "use.py"]), want, "Python");
     at("", Path::new("python3"), &["-c", "import ast; ast.parse(open('names.pyi', encoding='utf-8').read())"]);
+    if let Some(mypy) = tool("mypy", "--version") {
+        at("", &mypy, &["names.pyi"]);
+    }
     match node_include() {
         Some(inc) => {
             bindings("node", "names_node.c");
