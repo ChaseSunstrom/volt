@@ -12,6 +12,9 @@ written for Volt, and there are no signatures, start calls or VM values in the V
 compiles the sources with `javac`, asks the JVM what the classes export, and writes Volt that calls
 them through JNI. The JVM starts the first time Java is called.
 
+It needs a JDK: `$JAVA_HOME`, else the one whose `javac` is on the PATH (for `javac` and its
+`jni.h`). The program links its `libjvm` with an rpath to it.
+
 ```volt ignore
 use std::io;
 use { "geo/Point.java", "geo/Color.java" } as geo;    // or { "lib.jar" }, or use java { "classes" }
@@ -43,22 +46,21 @@ fn main() -> !void {
 | a class the import doesn't have (`java.time.Duration`, `Object`), and a generic class's own type variable (`Box<T>`'s `T`, which Java erases to `Object`) | a `java_object`: `toString()`, `equals(&o)` and `is_null()` |
 | a method that declares exceptions (`throws`) | `java_error!T`; `java_error::THROWN` holds the exception's `toString()` |
 
-An exception a method doesn't declare stops the program with its text, as a Volt panic does. So
-does a `null` in a collection of numbers, or a value of another class where a generic's type was given. A
-method whose types aren't in the table (an array of an imported class, a collection of another
-library's classes, a collection of collections, a wildcard such as `List<? extends Shape>`, a
-`Map` keyed by anything but a `String` or an integer) is left out, listed in a comment of the generated
-declarations (`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them). Each import loads its classes through
-a class loader of its own, so a program can import several, and they share the process's JVM.
+An exception a method doesn't declare stops the program with its text, as a Volt panic does. So does
+a `null` in a collection of numbers, or a value of another class where a generic's type was given.
+Each import loads its classes through a class loader of its own, so a program can import several,
+and they share the process's JVM.
 
-bolt needs a JDK: `$JAVA_HOME`, else the one whose `javac` is on the PATH (for `javac` and its
-`jni.h`). The program links its `libjvm` with an rpath to it.
+A method whose types aren't in the table is left out: an array of an imported class, a collection of
+another library's classes, a collection of collections, a wildcard such as `List<? extends Shape>`,
+a `Map` keyed by anything but a `String` or an integer. `VOLT_SHOW_IMPORT=1 voltc check main.volt`
+prints the generated declarations, with those in a comment.
 
 ## The interop/java package
 
 The `interop/java` package (in the repository) starts a Java VM inside a Volt program through JNI's
-invocation API, for calls made by hand. Depend on it and call Java methods with Volt values; its build file finds the JDK at
-`$JAVA_HOME` (or the one whose `java` is on the PATH) and links `libjvm` with an rpath to it.
+invocation API, for calls made by hand. Its build file finds the JDK at `$JAVA_HOME` (or the one
+whose `java` is on the PATH) and links `libjvm` with an rpath to it.
 
 ```toml
 # bolt.toml
@@ -154,20 +156,20 @@ The class loads `libNAME.so` (`libNAME.dylib` on macOS, `NAME.dll` on Windows: J
 `VoltException` subclass, thrown with the error's name (its `code` and `name` say which, and the
 class has the codes as constants). Structs are mutable classes: what Volt changes through a `T&`
 comes back to the object. Enums are Java enums, each with its `value`. Unsigned integers use the
-Java type of the same size, as `int` for `u32`; slices and lists (`std::vec`) are arrays,
-optionals the value or `null`, and a callback is a functional interface. A pointer to anything
-but a struct, a number by reference (`n: i32*`) too, is a `MemorySegment`. An export struct a
-program doesn't close is freed by a `Cleaner`.
+Java type of the same size, as `int` for `u32`; slices and lists (`std::vec`) are arrays, optionals
+the value or `null`, and a callback is a functional interface. A pointer to anything but a struct, a
+number by reference (`n: i32*`) too, is a `MemorySegment`. An export struct a program doesn't close
+is freed by a `Cleaner`.
 
 Java takes [every shape](/volt/interop/other-languages/#every-shape):
+
 - **Owned values as parameters.** A `std::string` parameter takes a `String` (Volt copies it); an
   export struct by value takes its object, which gives its handle up (closing it after does
-  nothing). One lent to a call that hasn't returned can't be closed or given away until it does
-  (a callback trying throws `IllegalStateException`), nor lent and given in one call.
-- **Traits.** A Volt trait is a Java interface: any object implementing it can be lent (`s:
-  shape&`) or given (`s: shape`; Volt closes it when it's done, when it's `AutoCloseable`). A Volt
-  value of the trait comes back as `volt_shape`, which implements the interface and is
-  `AutoCloseable`.
+  nothing). One lent to a call that hasn't returned can't be closed or given away until it does (a
+  callback trying throws `IllegalStateException`), nor lent and given in one call.
+- **Traits.** A Volt trait is a Java interface: any object implementing it can be lent (`s: shape&`)
+  or given (`s: shape`; Volt closes it when it's done, when it's `AutoCloseable`). A Volt value of
+  the trait comes back as `volt_shape`, which implements the interface and is `AutoCloseable`.
 - **Callbacks taking and giving text and handles.** A lambda gets `String`s and the objects (one
   Volt lends is never closed by Java) and gives them back; one for an `E!T` callback throws
   `VoltException.of(code)` to give that error.
@@ -176,9 +178,9 @@ Java takes [every shape](/volt/interop/other-languages/#every-shape):
   the objects, which the caller closes); `String[]` and object arrays go in for `std::string[..]`,
   slices of handles and lists; an optional text or handle is the value or `null`.
 
-For a library `shapes` with a trait `shape` (`area`, `name`, `grow`), `describe(s: shape&) ->
-std::string`, `make_square(side: f64) -> shape` and `owners(xs: account&[..]) ->
-std::vec<std::string>`:
+For a library `shapes` with a trait `shape` (`area`, `name`, `grow`),
+`describe(s: shape&) -> std::string`, `make_square(side: f64) -> shape` and
+`owners(xs: account&[..]) -> std::vec<std::string>`:
 
 ```java
 class Circle implements shapes.shape, AutoCloseable {

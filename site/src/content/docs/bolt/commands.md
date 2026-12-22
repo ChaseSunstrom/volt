@@ -5,14 +5,24 @@ sidebar:
   order: 3
 ---
 
+Run bolt anywhere inside a package: it looks for `bolt.toml` in the directory you're in, then in the
+ones above it.
+
+```sh
+bolt run -- input.txt      # build and run the package; what follows -- goes to the program
+bolt test parse            # build and run the tests with "parse" in their name
+bolt check                 # errors only, nothing built
+bolt build --release       # an optimized build, in target/release
+```
+
 ## Building
 
 | Command | |
 | --- | --- |
-| `bolt build [STEP] [-Dname=value]` | build the package; with STEP, run that build-file step. `-D` sets build-file options |
+| `bolt build [STEP] [-Dname=value]` | build the package; with STEP, run that [build-file](/volt/bolt/build-files/) step. `-D` sets a build file's option |
 | `bolt check` | type-check the library and executables without building (`--all-targets`: tests, examples and benchmarks too) |
-| `bolt run [-- ARGS]` | build and run an executable (`--bin NAME`, `--example NAME`) |
-| `bolt test [FILTER]` | build and run the tests (`--no-run` builds only) |
+| `bolt run [-- ARGS]` | build and run an executable (`--bin NAME`, `--example NAME`), and exit with its exit code |
+| `bolt test [FILTER]` | build and run the [tests](/volt/bolt/testing/) (`--no-run` builds only) |
 | `bolt bench [FILTER]` | build the benchmarks with the bench profile and time them |
 | `bolt hot [FILES] [-- ARGS]` | run the executable (or `.volt` FILES) sampled, and show where it spends its time (`--html FILE`: as a page with a call-tree graph too; `--folded FILE`: as folded stacks) |
 | `bolt clean` | remove `target/` (with `--release` or `--profile`, only that profile's) |
@@ -60,9 +70,8 @@ writes the call paths as folded stacks (`main;work;mix 812`, one line per path) 
 
 The program samples itself (it asks for a sample every 100 µs of CPU time, and the kernel delivers
 them on its timer tick, usually 250 to 1000 times a second), so this needs no `perf`, debugger or
-root; it runs on Linux (x86-64 and aarch64), and
-names the samples with `llvm-symbolizer` or `addr2line`. Run the program long enough to get a few
-hundred samples.
+root. It runs on Linux (x86-64 and aarch64), and names the samples with `llvm-symbolizer` or
+`addr2line`. Run the program long enough to get a few hundred samples.
 
 ## Packages
 
@@ -72,11 +81,11 @@ hundred samples.
 | `bolt init [PATH] [--lib]` | a package in an existing directory |
 | `bolt add [NAME] --path DIR` | add a dependency; or `--git URL [--rev R \| --branch B \| --tag T]`; `NAME@REQ` adds a version requirement |
 | `bolt remove NAME...` | remove dependencies (`--dev`: from `[dev-dependencies]`) |
-| `bolt update [NAME...]` | move git dependencies to their newest commits |
+| `bolt update [NAME...]` | move git dependencies to their newest commits, in `bolt.lock` |
 | `bolt fetch` | download every git dependency, for `--offline` builds later |
 | `bolt tree` | print the dependency tree |
 | `bolt metadata` | the workspace as JSON: packages, targets, dependencies, features |
-| `bolt install [--path DIR]` | build with the release profile and copy the executables to `~/.local/bin` (or `--git URL`, at a `--rev`, `--branch` or `--tag`; `--root DIR`, `$BOLT_INSTALL_ROOT`; `--bin NAME` picks some, `--force` replaces ones already there) |
+| `bolt install [--path DIR]` | build with the release profile and copy the executables to `~/.local/bin` (or `--git URL`, at a `--rev`, `--branch` or `--tag`; to `DIR/bin` with `--root DIR` or `$BOLT_INSTALL_ROOT`; `--bin NAME` picks some, `--force` (`-f`) replaces ones already there) |
 | `bolt uninstall NAME...` | remove what `install` put there |
 
 `bolt add` also takes `--dev`, `--optional`, `--features A,B` and `--no-default-features`. `add`
@@ -105,14 +114,19 @@ name the package after its directory (lowercased, `-` as `_`) unless `--name NAM
 | `-V, --version`, `-h, --help` | print bolt's version, or its usage |
 
 Options go before or after the command, and `--option=value` works too. `b`, `c`, `r`, `t` and `rm`
-are short for `build`, `check`, `run`, `test` and `remove`.
+are short for `build`, `check`, `run`, `test` and `remove`. bolt exits with `1` when something fails,
+an unknown command or option included, and `2` when it's given no command.
 
 ## Environment
 
 | Variable | |
 | --- | --- |
 | `VOLTC` | the compiler bolt runs |
-| `BOLT_HOME` | where git dependencies are cloned (default `$XDG_CACHE_HOME/bolt`, else `~/.cache/bolt`) |
+| `BOLT_HOME` | where git dependencies are cloned (default `$XDG_CACHE_HOME/bolt`, else `~/.cache/bolt`; `~` is `%USERPROFILE%` on Windows) |
 | `BOLT_INSTALL_ROOT` | where `install` puts executables (`ROOT/bin`) |
 | `BOLT_API` | the `bolt` package build files use (default: `api/` next to bolt, the checkout's `bolt/api`, `lib/volt/bolt` beside its `bin/`, or the `bolt/api` of the checkout bolt was built from) |
 | `CARGO`, `ZIG`, `GO`, `CC` | what builds `[foreign]` libraries and the Node, Lua and Ruby modules (defaults `cargo`, `zig`, `go`, `cc`) |
+| `NO_COLOR` | turn colour off (`--color always` still turns it on) |
+
+voltc reads variables of its own, which bolt passes on: [voltc's](/volt/voltc/commands/#environment),
+with the tools that imports in other languages run.

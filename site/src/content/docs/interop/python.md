@@ -9,8 +9,12 @@ sidebar:
 
 A Python module is imported like a header: a `.py` file, or a package's directory (one with an
 `__init__.py`). Nothing in the Python is written for Volt, and the Volt code has no interpreter
-handles or object juggling: bolt asks Python what the module exports, typed by its annotations,
-and writes Volt that calls it through Python's C API. Python starts the first time it's called.
+handles or object juggling: bolt asks Python what the module exports, typed by its annotations, and
+writes Volt that calls it through Python's C API. Python starts the first time it's called.
+
+It needs Python 3.12 or later with its development files (Debian's `python3-dev`): bolt runs
+`python3` (or `$PYTHON`) to read the module and `python3-config` (or `$PYTHON_CONFIG`) for
+`Python.h` and the library.
 
 ```volt ignore
 use std::io;
@@ -49,19 +53,21 @@ fn main() -> void {
 | no return annotation, `-> None` | `void` |
 | an `UPPER_CASE` constant (a number, `bool` or string) | a `val` |
 
-An exception stops the program with its type and message, as a Volt panic does (Python declares
-none to make an error of). What the table doesn't cover — a dict of lists, a tuple of classes, a
-callable taking a class — is left out, listed in a comment of the generated declarations
-(`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them). Calls hold the GIL, so any thread can make them. bolt runs
-`python3` (or `$PYTHON`) to read the module and `python3-config` (or `$PYTHON_CONFIG`) for
-`Python.h` and the library; it needs Python 3.12 or later.
+An exception stops the program with its type and message, as a Volt panic does: Python doesn't
+declare what a function raises, so there's no error to return. Catch it in Python, or make the call
+through [the package](#the-interoppython-package), whose calls return errors. Calls hold the GIL, so
+any thread can make them.
+
+What the table doesn't cover (a dict of lists, a tuple of classes, a callable taking a class) is
+left out, listed in a comment of the generated declarations:
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them.
 
 ## The interop/python package
 
 The `interop/python` package (in the repository) embeds the Python interpreter for calls made by
-hand. Depend on it and
-call Python with Volt values; its build file asks `python3-config` (or `$PYTHON_CONFIG`) for the
-headers and the library, and bolt passes them to your program.
+hand, to modules known only at run time or whose exceptions the program handles. Its build file asks
+`python3-config` (or `$PYTHON_CONFIG`) for the headers and the library, and bolt passes them to your
+program.
 
 ```toml
 # bolt.toml
@@ -165,21 +171,27 @@ PYTHONPATH=target/debug/bindings python3 main.py
 ```
 
 The module loads the library from `$VOLT_NAME_LIB` (the package's name in capitals), else
-`libNAME.so` (`libNAME.dylib`, `NAME.dll`) from next to itself or the directory above. An error set becomes an exception class deriving from the module's `Error`, raised
-with the error's name (its `code` and `name` say which, and the class has the codes: for `error
-math_error { NEGATIVE }`, `greet.math_error.NEGATIVE`). Structs are `ctypes` structures made from
-their fields (`greet.vec2(1, 2)`), and what Volt changes in one it takes by reference comes back;
-an enum is a class of its values; slices are lists, optionals are the value or `None`, and a
-callback is any callable. A number by reference (`n: i32*`, `x: f64&`) takes a `ctypes` number,
-`ctypes.c_int32(7)`, whose `value` gets what Volt writes (`None` is a null `i32*`). The module
-takes [every shape](/volt/interop/other-languages/#every-shape):
-owned text and objects go in (an object given to Volt is Python's no longer; a closed or lent one
-is refused with `ValueError` before anything is given, and so is closing or giving away one that a
-call that hasn't returned holds, as its callback might), a Volt trait is a class to subclass (any
-object with its fns passes), a callback can take and give text and objects and raise an error
-set's class for `E!T` (any other exception comes out of the call once Volt returns), a closure Volt
-gives back is a callable (`close()` or a `with` block frees it, else the garbage collector), and a
-`std::vec` comes back as a `list`.
+`libNAME.so` (`libNAME.dylib`, `NAME.dll`) from next to itself or the directory above.
+
+- **Errors**: an error set becomes an exception class deriving from the module's `Error`, raised
+  with the error's name. Its `code` and `name` say which, and the class has the codes: for
+  `error math_error { NEGATIVE }`, `greet.math_error.NEGATIVE`.
+- **Structs** are `ctypes` structures made from their fields (`greet.vec2(1, 2)`), and what Volt
+  changes in one it takes by reference comes back. An enum is a class of its values.
+- **Slices** are lists, optionals are the value or `None`, and a callback is any callable. A
+  `std::vec` comes back as a `list`.
+- **A number by reference** (`n: i32*`, `x: f64&`) takes a `ctypes` number, `ctypes.c_int32(7)`,
+  whose `value` gets what Volt writes (`None` is a null `i32*`).
+- **Objects given to Volt** are Python's no longer. A closed or lent one is refused with
+  `ValueError` before anything is given, and so is closing or giving away one that a call that
+  hasn't returned holds, as its callback might.
+- **A Volt trait** is a class to subclass (any object with its fns passes).
+- **Callbacks** can take and give text and objects, and raise an error set's class for `E!T`. Any
+  other exception comes out of the call once Volt returns.
+- **A closure Volt gives back** is a callable: `close()` or a `with` block frees it, else the
+  garbage collector.
+
+[Every shape](/volt/interop/other-languages/#every-shape) has the rest.
 
 A Python project can install a Volt library with `pip install`, which runs bolt: see
 [pip install and npm install](/volt/interop/other-languages/#pip-install-and-npm-install).
