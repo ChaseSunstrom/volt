@@ -1,0 +1,24 @@
+warning: 'p' points at 't', which was moved: 'p' may read freed memory; use the value where it went, or give 't' a new value first
+   ┌─ tests/diag/borrow_moved.volt:16:12
+   │
+15 │     val u = move t;
+   │             ------ moved here
+16 │     return p.len() + u.name.len();
+   │            ^
+
+warning: 'r' points at 's', which was moved: 'r' may read freed memory; use the value where it went, or give 's' a new value first
+   ┌─ tests/diag/borrow_moved.volt:25:12
+   │
+23 │         eat(move s);
+   │             ------ moved here
+   ·
+25 │     return r->len();
+   │            ^
+
+warning: 'r' points at 's', which was moved: 'r' may read freed memory; use the value where it went, or give 's' a new value first
+   ┌─ tests/diag/borrow_moved.volt:58:24
+   │
+57 │     eat(move s);
+   │         ------ moved here
+58 │     std::println("{}", r.len());
+   │                        ^

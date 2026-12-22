@@ -381,6 +381,37 @@ attach fn cast_scalar(this: checker&, t: u32) -> bool {
     }
 }
 
+val FIELD_DEFAULT_ARGS: str = "@field_default(T, \"name\") takes a struct type and a field's name";
+
+// a field a literal may leave out
+struct default_at {
+    sid: u32;
+    f: field_info;
+}
+
+// the field @field_default(t, name) is about; one with nothing to give is an error
+attach fn default_field(this: checker&, t: u32, name: cval, name_at: span, span: span) -> compile_error!default_at {
+    var fname = S("");
+    match (name) {
+        .STR(s) => { fname = copy s; },
+        default => { return fails(name_at, "@field_default(T, \"name\"): the name is a comptime string"); },
+    }
+    match (*this.t.get(t)) {
+        .STRUCT(sid) => {
+            for (f&) in (try this.struct_fields(sid, span)).items() {
+                if (f.name == fname.as_str()) {
+                    if (f.fallback == null && this.t.opt_inner(f.ty) == null && !this.t.is_ptr(f.ty)) {
+                        return fail(span, fmt2("{}'s field '{}' has no default", this.ty_name(t), move fname));
+                    }
+                    return { sid: sid, f: *f };
+                }
+            }
+        },
+        default => {},
+    }
+    return fail(span, fmt2("{} has no field '{}'", this.ty_name(t), move fname));
+}
+
 // The @builtins that generate code: sizeof, alignof, offsetof, cast, write, slice, read, volatile_read,
 // volatile_write, typeid, panic.
 // The compile-time ones (@typeinfo...) are evaluated by comptime instead.
@@ -457,31 +488,12 @@ attach fn builtin(this: checker&, name: str, gargs: std::vec<garg>&, args_opt: s
     if (name == "field_default") {
         // @field_default(T, "name"): what a literal of struct T that leaves the field out gives it
         if (args.len != 2) {
-            return fails(span, "@field_default(T, \"name\") takes a struct type and a field's name");
+            return fails(span, FIELD_DEFAULT_ARGS);
         }
         val t = try this.garg_type(args.at(0));
         val n = try this.garg_value(args.at(1));
-        var fname = S("");
-        match (try this.ct_eval(n, null)) {
-            .STR(s) => { fname = copy s; },
-            default => { return fails(n.span, "@field_default(T, \"name\"): the name is a comptime string"); },
-        }
-        match (*this.t.get(t)) {
-            .STRUCT(sid) => {
-                val nf = (try this.struct_fields(sid, span)).len;
-                for (i) in 0..nf {
-                    val f = *(try this.struct_fields(sid, span)).at(i);
-                    if (f.name == fname.as_str()) {
-                        if (f.fallback == null && this.t.opt_inner(f.ty) == null && !this.t.is_ptr(f.ty)) {
-                            return fail(span, fmt2("{}'s field '{}' has no default", this.ty_name(t), move fname));
-                        }
-                        return this.field_default(sid, &f, span);
-                    }
-                }
-            },
-            default => {},
-        }
-        return fail(span, fmt2("{} has no field '{}'", this.ty_name(t), move fname));
+        val d = try this.default_field(t, try this.ct_eval(n, null), n.span, span);
+        return this.field_default(d.sid, &d.f, span);
     }
     if (name == "offsetof") {
         if (args.len != 2) {

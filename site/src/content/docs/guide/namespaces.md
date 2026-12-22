@@ -70,7 +70,7 @@ function.
 
 `val` and `var` work at the top level and in namespaces. A global's value must be known at compile
 time: arithmetic and bit operations over constants and other `val` globals work (`1 << 13`,
-`FLAG | 0x10`), and so do calls to `comptime` functions. The result must fit the global's type. A
+`FLAG | 0x10`), `@cast` and `@bitcast` between numbers too, and so do calls to `comptime` functions. The result must fit the global's type. A
 literal of constants works too (an array, a struct, an enum variant with its payload, an
 optional), and so does another global's address (`val at: i32* = &hits;`).
 

@@ -365,6 +365,7 @@ attach fn let_stmt(this: checker&, l: let_stmt&) -> compile_error!code {
             this.note_loan(o.c, name, &v);
             if (l.init) {
                 this.note_held(o.c, t, &l.init, true);
+                this.note_pointing(o.c, &l.init);
             }
             var stmts: std::vec<u32> = {};
             put(&stmts, this.decl_at(o.c, v.c));
