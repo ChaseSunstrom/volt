@@ -3428,13 +3428,26 @@ fn c_header_mistake() {
     }
 }
 
+/// clang++ with libc++ as a $CXX, when its headers are installed
+fn clang_libcxx() -> Option<String> {
+    let clang = common::llvm_tool("clang++");
+    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
+    probe.is_ok_and(|o| o.status.success()).then(|| format!("{clang} -stdlib=libc++"))
+}
+
 #[test]
 fn cpp_std_alone() {
-    // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
-    // to_chars writes into a char array a cstr would hide the constness of
+    // C++ headers, each imported by itself: every generated wrapper compiles, and to_chars writes into
+    // a char array a cstr would hide the constness of. Under libc++ too, which declares most of a
+    // header's names in files of a directory (__charconv/to_chars_integral.h)
     let e = Env::new("cpp-std-alone");
+    let want = "4 1234\nC\ntrue\nfalse true\n";
     for backend in ["c", "llvm"] {
-        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), "4 1234\nC\ntrue\n", "C++ headers alone ({backend})");
+        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), want, "C++ headers alone ({backend})");
+    }
+    match clang_libcxx() {
+        Some(cxx) => assert_eq!(ok(e.voltc_cxx(&["run", "cpp_std_alone.volt"], Some(&cxx)), "with libc++"), want, "C++ headers alone (libc++)"),
+        None => eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers"),
     }
 }
 
@@ -3447,14 +3460,14 @@ fn cpp_cxx_flags() {
     if !cfg!(any(target_os = "macos", windows)) {
         assert_eq!(ok(run(None), "voltc run cpp_cxx_flags.volt"), "libstdc++ 1\n123\n");
     }
-    assert!(ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2").ends_with("+ 2\n123\n"));
-    let clang = common::llvm_tool("clang++");
-    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
-    if !probe.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped libc++: {clang} -stdlib=libc++ has no headers");
+    let defined = ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2");
+    assert!(defined.ends_with("+ 2\n123\n"), "with CXX=c++ -DFROM_CXX=2: {defined}");
+    let Some(cxx) = clang_libcxx() else {
+        eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers");
         return;
-    }
-    assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    };
+    assert_eq!(ok(run(Some(&format!("{cxx} -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    let clang = common::llvm_tool("clang++");
     // a C++ library named in place of the compiler's own is the only one read, not one of two
     if cfg!(target_os = "linux") {
         let said = Command::new(&clang).args(["-stdlib=libc++", "-E", "-v", "-x", "c++", "/dev/null"]).output().unwrap();
@@ -3738,13 +3751,17 @@ fn cpp_cache_emptied() {
     let start = std::time::Instant::now();
     ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
     let whole = start.elapsed();
-    for part in [3, 5, 7] {
+    // (and, the last time, a file in its place clang can't read: the headers themselves are read)
+    for (part, unreadable) in [(3, false), (5, false), (7, false), (5, true)] {
         let run = check().spawn().unwrap();
         std::thread::sleep(whole * part / 10);
         for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
             let f = f.unwrap().path();
             if f.extension().is_some_and(|x| x == "pch") {
-                let _ = std::fs::remove_file(f); // (Windows keeps one that's open)
+                let _ = std::fs::remove_file(&f); // (Windows keeps one that's open)
+                if unreadable {
+                    let _ = std::fs::write(&f, "");
+                }
             }
         }
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
