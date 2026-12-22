@@ -1,0 +1,21 @@
+# How the files here are written, for editors that read it (editorconfig.org)
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,css,js,ts,rb,dart}]
+indent_size = 2
+
+[*.go]
+indent_style = tab
+
+# what a program printed, byte for byte, and the site's theme as it's served
+[{*.stderr,*.snap,expected*.txt,site/theme/**}]
+insert_final_newline = unset
+indent_style = unset
+indent_size = unset

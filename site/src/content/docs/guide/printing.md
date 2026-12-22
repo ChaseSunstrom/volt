@@ -49,13 +49,16 @@ fn main() -> void {
 
 ## Working with text
 
-`std::text` gives `str` the usual tools as methods: searching (`find`, `rfind`, `contains`,
-`starts_with`, `ends_with`, `count`), trimming (`trim`, `strip_prefix`, `strip_suffix`), splitting
-(`split`, `split_once`, `lines`, `words`), new text (`replace`, `repeat`, `to_upper`, `to_lower`)
-and parsing (`parse_int`, `parse_uint`, `parse_float`, `parse_bool`). Splitting gives views into the
-text, so nothing is copied; the functions that make new text return a `std::string`. `parse_float`
-gives the double nearest the text, ties to even, so it reads back exactly what printing wrote, however
-many digits it has.
+`std::text` gives `str` the usual tools as methods:
+
+- searching: `find`, `rfind`, `contains`, `starts_with`, `ends_with`, `count`;
+- trimming: `trim`, `trim_start`, `trim_end`, `strip_prefix`, `strip_suffix`;
+- splitting: `split`, `split_once`, `lines`, `words`;
+- new text: `replace`, `repeat`, `to_upper`, `to_lower`;
+- parsing: `parse_int`, `parse_uint`, `parse_float`, `parse_bool`.
+
+Splitting gives views into the text, so nothing is copied; the functions that make new text return a
+`std::string`. [Strings and text](/volt/std/strings/) has them all.
 
 ```volt
 use std::io;
@@ -107,17 +110,20 @@ fn main() -> void {
 // expect: 3.5
 ```
 
-Everything prints: numbers, booleans, text, arrays and slices, tuples, structs (their fields),
-enums (the variant and its payload), optionals, and error unions (`error.NAME` for an error). A
-struct that attaches `as_str(this: T&) -> str` prints as that text, as `std::string` does, and one
-that attaches `to_string(this: T&)` giving a string prints that string (deleted after: a Rust type's
-`Display` comes through it); a box
-prints the value it holds, and a `fn` value `<fn>`. Other structs print their fields, a `std::vec`
-too: print `v.items()` for its elements. A float prints as the shortest text that reads back as
-the same value (`0.1`, not `0.10000000000000001`, and `2` for `2.0`), with an exponent when it's
-very large or small (`1e+21`, `1e-05`); infinities print as `inf` and `-inf`, and NaN as `nan`. A
-reference or pointer prints the address it holds (a null pointer `null`); print `*r` for the
-value.
+Everything prints:
+
+- **Enums** print as the variant and its payload, **optionals** as the value or `null`, and **error
+  unions** as the value or `error.NAME`.
+- **Structs** print their fields, a `std::vec` too: print `v.items()` for its elements. One that
+  attaches `as_str(this: T&) -> str` prints as that text, as `std::string` does, and one that attaches
+  `to_string(this: T&)` giving a string prints that string (a Rust type's `Display` comes through it).
+- An `f32` or `f64` prints as the shortest text that reads back as the same value (`0.1`, not
+  `0.10000000000000001`, and `2` for `2.0`), with an exponent when it's very large or small (`1e+21`,
+  `1e-05`). An `f16` or `f128` prints as the `f64` it converts to: `0.1` as an `f16` is
+  `0.0999755859375`, and an `f128` shows an `f64`'s digits, not all of its own. Infinities print as
+  `inf` and `-inf`, and NaN as `nan`.
+- A **box** prints the value it holds. A **reference** or **pointer** prints its address (`null` for a
+  null pointer): print `*r` for the value. A `fn` value prints `<fn>`.
 
 ```volt fail
 use std::io;
@@ -154,7 +160,8 @@ fn main() -> void {
 
 ## Format specifiers
 
-A `{}` can carry a spec after a colon, as in Rust: `{:[[fill]align][sign][#][0][width][.precision][type]}`.
+A `{}` can carry a spec after a colon, as in Rust:
+`{:[[fill]align][sign][#][0][width][.precision][type]}`.
 
 | Part | Means |
 | --- | --- |

@@ -1,7 +1,6 @@
-// Markdown to HTML: the subset the site's pages use, rendered as Astro's Markdown (remark with GFM
-// and SmartyPants) and Starlight render it, so pages come out as they did. Blocks: headings (with
-// ids and anchor links), paragraphs, lists, tables and fenced code (code.volt); inline: code, links,
-// strong and em, with typographic quotes, dashes and ellipses in prose.
+// Markdown to HTML: the subset of GitHub's the site's pages use. Blocks: headings (with ids and
+// anchor links), paragraphs, lists, tables and fenced code (code.volt); inline: code, links, strong
+// and em, with typographic quotes, dashes and ellipses in prose.
 use std::fmt;
 use std::html;
 use std::json;
@@ -16,13 +15,13 @@ struct heading {
 struct rendered {
     html: std::string;
     headings: std::vec<heading>;
+    found: std::vec<finding>;        // what search finds on the page
 }
 
 // what rendering a page keeps track of
 struct md_state {
     ids: std::vec<std::string>;      // heading ids taken
     headings: std::vec<heading>;
-    code_blocks: usize = 0;
 }
 
 // md (a page without its frontmatter) as HTML; th has the code frame and heading templates
@@ -31,8 +30,8 @@ fn render_md(md: str, th: theme&) -> rendered {
     var html: std::string = {};
     val lines = md.lines();
     blocks(&lines, false, &st, th, &html);
-    html.push('\n');
-    return { html: move html, headings: copy st.headings };
+    var found = findings(html.as_str());
+    return { html: move html, headings: copy st.headings, found: move found };
 }
 
 // lines as blocks, each after a newline; in a tight list's item a paragraph has no <p>
@@ -74,8 +73,7 @@ fn blocks(lines: std::vec<str>&, tight: bool, st: md_state&, th: theme&, out: st
             }
             i += 1; // the closing fence
             block_start(out);
-            code_frame(th, info, body.as_str(), st.code_blocks == 0, false, out);
-            st.code_blocks += 1;
+            code_frame(th, info, body.as_str(), out);
             continue;
         }
         if (t.starts_with("## ") || t.starts_with("### ")) {
@@ -205,6 +203,7 @@ fn plain_text(s: str, out: std::string&) -> void {
 }
 
 // github-slugger: lower case, punctuation dropped, spaces to dashes; a repeated id gets -1, -2, ...
+// (the ids of the page around the content start with _, as no heading does: _main, _menu, _toc)
 fn slug(text: str, ids: std::vec<std::string>&) -> std::string {
     var s: std::string = {};
     var i: usize = 0;
@@ -368,11 +367,13 @@ fn table(rows: std::vec<str>&, out: std::string&) -> void {
             }
         }
     }
-    out.append("<table>\n<thead>\n<tr>");
+    out.append("<div class=\"table\"><table>\n<thead>\n<tr>");
     for (c&, k) in cells(*rows.at(0)).items() {
-        std::write(out, "\n<th{}>", column(&align, k));
+        // (a column with no name has no header)
+        val tag = either(c.as_str().trim().len > 0, "th scope=\"col\"", "td");
+        std::write(out, "\n<{}{}>", tag, column(&align, k));
         inline(c.as_str(), out);
-        out.append("</th>");
+        std::write(out, "</{}>", tag[0..2]);
     }
     out.append("\n</tr>\n</thead>");
     if (rows.len > 2) {
@@ -388,7 +389,7 @@ fn table(rows: std::vec<str>&, out: std::string&) -> void {
         }
         out.append("\n</tbody>");
     }
-    out.append("\n</table>");
+    out.append("\n</table></div>");
 }
 
 fn column(align: std::vec<str>&, k: usize) -> str {
@@ -454,7 +455,7 @@ fn inline(s: str, out: std::string&) -> void {
                 if (body.len > 1 && body[0] == ' ' && body[body.len - 1] == ' ') {
                     body = body[1..body.len - 1];
                 }
-                out.append("<code dir=\"auto\">");
+                out.append("<code>");
                 // a line break inside a code span is a space
                 for (k) in 0..body.len {
                     if (body[k] == '\n') {

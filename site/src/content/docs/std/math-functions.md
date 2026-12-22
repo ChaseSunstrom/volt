@@ -43,7 +43,7 @@ Each function takes and returns an `f64`, and has an `f32` overload that stays i
 from Sun's fdlibm and Arm's optimized routines), needing no C math library. `sqrt`, `floor`, `ceil`,
 `round`, `trunc` and `fmod` are exact; the rest are within an ulp of the true value, and give the same
 bits on every machine. A test compares them with glibc's on edge cases and random values of every
-size.
+size. It has `expm1` too, which `std::math` doesn't.
 
 On an OS, `std::math`'s functions are the system's libm, which has the CPU's own square root and
 rounding instructions behind it. With no OS ([`--target`](/volt/voltc/bare-metal/)) they
@@ -86,28 +86,13 @@ fn main() -> void {
 
 ## SIMD vectors
 
-`std::simd` has vectors of numbers that one instruction works on lane by lane: `f32x4`, `f32x8`,
-`f64x2`, `f64x4`, `i32x4`, `i32x8`, `i64x2` and `u8x16`, or `vec(T, n)` for any other (ints of up to
-64 bits or `f32`/`f64`, a power of two lanes, 64 bytes at most). Two vectors of one type add,
-subtract and multiply (int lanes wrap), float lanes divide too and int lanes take `&`, `|` and `^`;
-`-v` negates every lane, `~v` flips an int vector's bits, and `v[i]` reads or writes one lane
-(checked, as an array's index is). Int lanes
-shift, `v << n` and `v >> n`, by a vector of amounts (lane by lane) or one amount for every lane;
-`>>` is arithmetic on signed lanes. As a scalar shift, an amount past the lanes' width stops a
-debug build before any lane is shifted (`shift amount too large (lane 2)`, naming the lane of a
-vector of amounts) and `--release` takes it modulo the width. `a == b` is whether every lane is equal, one `bool` as every `==` gives (a NaN
-lane makes it false, as a NaN float does), `!=` its opposite, and `lanes_eq(a, b)` the lanes'
-answers one by one, a `bool[n]`. A vector prints as its lanes do, `{ 1, 2, 3, 4 }`, a format spec
-applying to each (`{:.2}`; an array's elements take one too). A `{ }`
-literal lists the lanes (`{}` is every lane 0), `splat<V>(x)` puts `x` in every lane, `sum(v)` adds
-them up, and `load<V>(xs)` and `store(v, xs)` move a slice's first lanes in and out; `lanes(V)` and
-`lane(V)` are a vector type's lane count and lane type. A vector can be a struct's field (aligned
-to its size, as C aligns one). The LLVM backend makes them LLVM vectors, the C backend GNU C's
-`vector_size` types, and both keep them in SIMD registers: the dot product below takes about a
-quarter of the plain loop's time (an `f64` sum can't be split into lanes by the optimizer, since it
-changes the rounding; here the program chooses to). A vector wider
-than the CPU's registers (`f64x4` without AVX) is split in two; gcc does that slowly, so through the
-C backend prefer the 16-byte ones there.
+A SIMD vector is a few numbers (its *lanes*) that one CPU instruction works on together. `std::simd`
+names the common ones, `f32x4`, `f32x8`, `f64x2`, `f64x4`, `i32x4`, `i32x8`, `i64x2` and `u8x16`, and
+`vec(T, n)` is any other (integers of up to 64 bits or `f32`/`f64`, a power of two lanes, 64 bytes at
+most).
+
+The dot product below takes about a quarter of the plain loop's time. The optimizer can't do that by
+itself, since adding `f64`s in another order changes the rounding; here the program chooses to.
 
 ```volt
 use std::io;
@@ -136,13 +121,28 @@ fn main() -> void {
 // expect: 27
 ```
 
-Compile-time code makes and works on vectors too, by the same rules (a shift past the width is a
-compile error naming the lane), and a `comptime val` vector is a constant one.
+| | |
+| --- | --- |
+| make one | `{ 1.0, 2.0, ... }` lists the lanes (`{}` is all zeros), `splat<V>(x)` puts `x` in every lane, `load<V>(xs)` takes a slice's first ones |
+| take it apart | `v[i]` reads or writes a lane (checked, as an array's index is), `store(v, xs)` writes them to a slice, `sum(v)` adds them up |
+| arithmetic | `+`, `-`, `*` (integers wrap), `/` on floats, `-v`; `&`, `\|`, `^`, `~v` on integers |
+| shifts | `v << n` and `v >> n` on integers, by one amount or a vector of them; `>>` is arithmetic on signed lanes |
+| comparing | `a == b` is one `bool`, whether every lane is equal (a NaN never is); `lanes_eq(a, b)` is a `bool[n]`, lane by lane |
+| the type | `lanes(V)` is its lane count, `lane(V)` its lane type |
+
+An amount past the lanes' width stops a debug build before any lane is shifted (`shift amount too
+large (lane 2)`), and `--release` takes it modulo the width. A vector prints as its lanes do,
+`{ 1, 2, 3, 4 }`, a format spec applying to each. It can be a struct's field, aligned to its size as C
+aligns one. Compile-time code works on vectors too, by the same rules.
+
+Both backends keep vectors in SIMD registers: LLVM's as LLVM vectors, C's as GNU C's `vector_size`
+types. A vector wider than the CPU's registers (`f64x4` without AVX) is split in two; gcc does that
+slowly, so through the C backend prefer the 16-byte ones.
 
 An `export fn` takes and gives vectors: to C and every language with bindings, a vector is the
 array of its lanes (`f32x4` is `mathlib_array_f32_4`, `float[4]` in C#, `[f32; 4]` in Rust),
 because C has no vector type every language shares and a vector's alignment is its whole size.
-`voltc lib` (`--shared`, `--static` or `--standalone`) puts a shim in front of such an export fn,
+`voltc lib` puts a shim in front of such an export fn,
 copying the lanes between the array and the vector; built any other way, it takes the vector as the
 platform passes one, which the bindings don't describe. A vector elsewhere in a signature (an
 optional, an `E!`, a callback's parameter) has no C form, and a struct holding one crosses as a

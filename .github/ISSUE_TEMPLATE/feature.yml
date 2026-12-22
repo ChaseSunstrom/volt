@@ -1,0 +1,16 @@
+name: Idea
+description: Something Volt, std or its tools should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What can't you do today, or what is harder than it should be?
+      description: The program you'd like to write, and what you have to write now.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should it look like?
+      description: Syntax or API, and how another language does it, if one does.

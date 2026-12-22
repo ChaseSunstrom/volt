@@ -2,8 +2,8 @@
 
 Small programs, each runnable on its own with `sh run.sh`. The script holds the exact commands, and
 `expected.txt` holds what it prints. `cargo test --test interop interop_examples` runs every one,
-skipping those whose toolchain isn't installed. They're tested on Linux; elsewhere, point `VOLT_STD`
-at Volt's `std` directory.
+skipping those whose toolchain isn't installed, and CI does on Linux, macOS and Windows. They need
+`voltc` and `bolt` on `PATH` (or in `$VOLTC` and `$BOLT`), and the language's own compiler or runtime.
 
 ## Other languages call Volt
 

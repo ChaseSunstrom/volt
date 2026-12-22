@@ -188,6 +188,9 @@ fn bare_metal_align() {
 /// expected.txt and exits 0. A board whose qemu (or ld.lld) isn't installed is skipped: its run.sh
 /// exits 77
 fn bare_metal(voltc: &Path, std_dir: &Path) {
+    // the scripts build PROGRAM.elf beside the sources, so the two tests that come here take turns
+    static BOARDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = BOARDS.lock().unwrap_or_else(|e| e.into_inner());
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bare-metal");
     let boards = [("riscv-virt", "riscv32-none"), ("riscv-virt", "riscv64-none"), ("aarch64-virt", "aarch64-none"), ("microbit", "thumbv6m-none"), ("cortex-m3", "thumbv7m-none"), ("cortex-m3", "thumbv7em-none")];
     for (board, target) in boards {

@@ -1,0 +1,52 @@
+name: Bug
+description: voltc, bolt, std, the language server or the docs do something wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: program
+    attributes:
+      label: What did you run?
+      description: The smallest program (or package) that shows it, and the command.
+      placeholder: |
+        ```volt
+        use std::io;
+
+        fn main() -> void {
+            std::println("hi");
+        }
+        ```
+
+        voltc run hi.volt
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: The whole output, errors included.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Volt's commit
+      description: "`git rev-parse --short HEAD` in the repository you built voltc from"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: OS and CPU, the C compiler (`cc --version`) and LLVM (`llvm-config --version`)
+      placeholder: Ubuntu 24.04 x86-64, gcc 13.3, LLVM 23.1.5
+    validations:
+      required: true
+  - type: checkboxes
+    id: backends
+    attributes:
+      label: Does it happen with
+      description: What you've tried; leave the rest empty.
+      options:
+        - label: "`--backend c`"
+        - label: "`--backend llvm`"
+        - label: "`--release`"

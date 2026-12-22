@@ -76,12 +76,16 @@ cargo test --release --test bench -- --ignored --nocapture
 The harness builds each program eight ways. C is built with clang `-O2` and with gcc `-O2`, C++
 with clang++ `-O2 -std=c++20`, Rust with `rustc --edition 2024 -C opt-level=3`, and Zig with
 `zig build-exe -O ReleaseFast` (which builds for the host CPU, Zig's default). Zig is found on
-`PATH` or in `~/.local/bin`; without it the Zig column shows "—". Volt is built with `--release`
-through both of voltc's backends: C, compiled by clang and by gcc, and LLVM. Each build runs best of
-three, and every build has to print the same output.
-`BENCH_ONLY=nbody,sort` runs only some of the programs, and `BENCH_RUNS=5` takes the best of five.
-`BENCH_MAX_RATIO=1.25` fails when a Volt build takes more than 1.25 times as long as C (clang). A
-full run rewrites the table below.
+`PATH` or in `~/.local/bin`; without it the Zig column shows "—". The others have to be installed.
+Volt is built with `--release` through both of voltc's backends: C, compiled by clang and by gcc, and
+LLVM. Each build runs best of three, and every build has to print the same output. A run of every
+program rewrites the table below; run it on a machine doing nothing else.
+
+| Variable | |
+| --- | --- |
+| `BENCH_ONLY=nbody,sort` | only these programs (and the table stays as it is) |
+| `BENCH_RUNS=5` | the best of five |
+| `BENCH_MAX_RATIO=1.25` | fail when a Volt build takes more than 1.25 times as long as C (clang) |
 
 To see where one of them spends its time, run it under [`bolt hot`](/volt/bolt/commands/#finding-the-hot-spots):
 `bolt hot bench/binary_trees/main.volt -- 18`.
@@ -90,7 +94,7 @@ To see where one of them spends its time, run it under [`bolt hot`](/volt/bolt/c
 
 A full run writes what follows: the machine and toolchain it ran on, then the times. Each time is
 the best of the runs, and each one after C (clang) also shows its ratio to it (below 1.00x is
-faster); "—" marks a compiler that wasn't installed. Times move a few percent between runs;
+faster); "—" means Zig wasn't installed. Times move a few percent between runs;
 differences that small are noise.
 
 <!-- bench:start -->

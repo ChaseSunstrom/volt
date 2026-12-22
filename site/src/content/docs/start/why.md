@@ -13,9 +13,10 @@ what it looks like it does, the compiler catches what it can, and debug builds c
 **C's speed, with nothing running behind you.** There's no garbage collector, scheduler, exception
 unwinder or vtable. Every method and trait call is resolved when compiling, and every allocation is
 one you wrote. On the [benchmarks](/volt/internals/benchmarks/) Volt matches or beats
-clang-compiled C on most programs, and wins by most where std does more than libc: `sort` sorts
-integers by radix (a tenth of C's time with `qsort`), and the allocator takes small blocks from
-free lists (`binary_trees`).
+clang-compiled C on most programs, and wins by most where std does more than libc: `print` formats
+the shortest floats itself (a twentieth of the time C takes to try `printf` precisions), `sort` sorts
+integers by radix (a tenth of `qsort`'s), and the allocator takes small blocks from free lists
+(`binary_trees`).
 
 **Mistakes stop, loudly.** Debug builds check what C leaves undefined: integer overflow,
 out-of-bounds indexing, null unwraps and double frees stop the program and name the line.
@@ -35,22 +36,23 @@ specialization, packs and constant parameters. Code can run in the compiler (`co
 are values there.
 
 **Every other language is one step away.** Volt reads C headers and C++ headers and modules
-(classes, templates, and the standard library, or none of it) directly, and imports ordinary Rust crates and Zig,
+(classes, templates and the standard library) directly, and imports ordinary Rust crates and Zig,
 Swift, Kotlin, Go, Java, C#, Python, TypeScript and JavaScript code the same way
 (`use { "geom.rs" } as geom;`, like a header); Lua it embeds through a package. The other way
-round, `voltc bindings` (or a `bindings` list in `bolt.toml`) makes a
-Volt library usable from C, C++, Rust, Zig, Python, JavaScript and TypeScript, C#, Java, Go, Lua,
-Dart, Swift, Kotlin and Ruby, and [libvoltvm](/volt/interop/embedding/) runs Volt source
-inside another program, as Lua is embedded. See [Interop](/volt/interop/c/).
+round, `voltc bindings` (or a `bindings` list in `bolt.toml`) makes a Volt library usable from C,
+C++, Rust, Zig, Python, JavaScript and TypeScript, C#, Java, Go, Lua, Dart, Swift, Kotlin and Ruby,
+and [libvoltvm](/volt/interop/embedding/) runs Volt source inside another program, as Lua is
+embedded. See [Interop](/volt/interop/c/).
 
 **One toolchain.** bolt builds packages and workspaces, fetches git dependencies, runs tests and
 benches, and runs build files written in Volt. Diagnostics show the code they're about and suggest
 fixes; a language server and a VS Code extension come with it.
 
-**It compiles to C.** The C backend writes readable C, so Volt runs wherever a C compiler does. The
-LLVM backend makes native code directly, for [bare metal](/volt/voltc/bare-metal/)
-microcontrollers too, with no C compiler or C library at all. The compiler is written in Volt and
-builds itself through both.
+**It runs where you do.** The compiler, std and tools run on Linux, macOS and Windows, on x86-64 and
+arm64, and are tested on all six. There are two ways to a program: the C backend writes readable C for
+the system's C compiler, and the LLVM backend makes native code directly, for
+[bare metal](/volt/voltc/bare-metal/) microcontrollers and WebAssembly too, with no C compiler or C
+library at all. The compiler is written in Volt and builds itself through both.
 
 ## Next to the others
 

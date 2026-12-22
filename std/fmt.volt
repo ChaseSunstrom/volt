@@ -310,7 +310,8 @@ namespace fmt {
     @attributes([@runtime("volt_fmt_u")])
     fn fmt_u(sink: void*, v: u128, neg: i32, fill: u32, align: i32, flags: i32, width: i32, ty: i32) -> void {
         if (ty == 'c') {
-            fmt_char(sink, @cast<u32>(v), fill, align, flags, width);
+            // past U+10FFFF is no character, whatever its low 32 bits would be
+            fmt_char(sink, if (v > 0x10FFFF) 0xFFFD else @cast<u32>(v), fill, align, flags, width);
             return;
         }
         var base: u32 = 10;

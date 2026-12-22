@@ -142,7 +142,7 @@ SysTick's control register).
 `--link-script` says where memory is. It must put the start code where the CPU begins (on RISC-V and
 `aarch64-none`, the `.text.volt_start` section at the reset or load address; on a Cortex-M,
 `.vector_table` at the start of flash, with `.vector_table.irq`, the program's device interrupts,
-right after it: `KEEP(*(.vector_table)) KEEP(*(.vector_table.irq))`) and define the symbols the start code and the heap read:
+right after it) and define the symbols the start code and the heap read:
 
 | Symbol | Is |
 | --- | --- |
@@ -153,14 +153,44 @@ right after it: `KEEP(*(.vector_table)) KEEP(*(.vector_table.irq))`) and define 
 | `__init_array_start`, `__init_array_end` | the constructors to run before `main` |
 | `__heap_start`, `__heap_end` | the memory `box`, `vec` and the rest allocate from |
 
+Leave the script out, or a symbol out of it, and `ld.lld` lists what's missing (`undefined symbol:
+__data_load`). This is the whole of one for a Cortex-M3 with flash at 0 and RAM at `0x20000000`,
+which keeps the top 8 KB of RAM for the stack. For another Cortex-M, change the two `MEMORY` lines
+and that size:
+
+```text
+/* the LM3S6965: 256K of flash at 0, where the vector table must start, and 64K of RAM at 0x20000000.
+   .data lives in RAM but is loaded into flash, and the start code copies it over. */
+MEMORY {
+  FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 256K
+  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 64K
+}
+SECTIONS {
+  .vector_table : { KEEP(*(.vector_table)) KEEP(*(.vector_table.irq)) } > FLASH
+  .text : { *(.text .text.*) } > FLASH
+  .rodata : { *(.rodata .rodata.*) } > FLASH
+  .ARM.exidx : { *(.ARM.exidx .ARM.exidx.*) } > FLASH
+  .init_array : { __init_array_start = .; KEEP(*(.init_array .init_array.*)) __init_array_end = .; } > FLASH
+  .data : ALIGN(4) { __data_start = .; *(.data .data.*) . = ALIGN(4); __data_end = .; } > RAM AT > FLASH
+  __data_load = LOADADDR(.data);
+  .bss (NOLOAD) : ALIGN(4) { __bss_start = .; *(.bss .bss.* COMMON) . = ALIGN(4); __bss_end = .; } > RAM
+  . = ALIGN(16);
+  __heap_start = .;
+  __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+  __heap_end = __stack_top - 0x2000;
+}
+```
+
+On RISC-V and `aarch64-none`, where everything is loaded into RAM, the
+[examples](#examples)' `virt.ld` is the one to start from.
+
 ## Examples
 
 [examples/bare-metal](https://github.com/ChaseSunstrom/volt/tree/main/examples/bare-metal)
 has blinky for four boards qemu emulates: its RISC-V `virt` board, its AArch64 `virt` board, the
 LM3S6965 (a Cortex-M3) and the BBC micro:bit (an nRF51822, a Cortex-M0 with 16 KB of RAM), and on
-the two Cortex-M boards an interrupts program that handles PendSV, SVCall, SysTick (through its own `volt_fault`) and a
-device interrupt.
-Each has its `board.volt`, its linker script and a `run.sh` that builds it and runs it under qemu.
+the two Cortex-M boards an interrupts program that handles PendSV, SVCall, SysTick (through its own
+`volt_fault`) and a device interrupt. Each has its `board.volt`, its linker script and a `run.sh` that builds it and runs it under qemu.
 The test suite runs each, in debug and release builds, with the C compiler set to `false`.
 
 ## Not yet

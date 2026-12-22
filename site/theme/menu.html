@@ -1,0 +1,11 @@
+<nav id="_menu" popover aria-label="Documentation">
+<ul>
+{{for g in groups}}<li><details{{if g.open}} open{{end}}><summary>{{g.label}}<svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary><ul>
+{{for e in g.pages}}<li><a href="{{base}}/{{e.path}}/"{{if e.current}} aria-current="page"{{end}}>{{e.title}}</a></li>
+{{end}}</ul></details></li>
+{{end}}</ul>
+<div class="menu-links">
+<a class="source-link" href="{{repo}}" aria-label="Volt on GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+<theme-select><label><span class="visually-hidden">Theme</span><select autocomplete="off"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></label></theme-select>
+</div>
+</nav>

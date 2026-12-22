@@ -16,7 +16,8 @@ pub(crate) enum Tok {
     P(String), // punctuation: one char, or ::, ->
 }
 
-/// Rust or Zig source as tokens (comments, char literals and lifetimes dropped)
+/// Rust or Zig source as tokens (comments, char literals and lifetimes dropped). << and >> are
+/// tokens where they shift by a number; elsewhere each < and > can be a type's
 pub(crate) fn lex(src: &str) -> Vec<Tok> {
     let b = src.as_bytes();
     let mut out = Vec::new();
@@ -45,6 +46,14 @@ pub(crate) fn lex(src: &str) -> Vec<Tok> {
                     i += 1;
                 }
             }
+        } else if b[i..].starts_with(b"\\\\") {
+            // a line of a Zig multi-line string: the rest of it is text
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if let Some((text, end)) = raw_string(src, i) {
+            out.push(Tok::Str(text.to_string()));
+            i = end;
         } else if c == b'"' {
             let s = i + 1;
             i += 1;
@@ -54,9 +63,11 @@ pub(crate) fn lex(src: &str) -> Vec<Tok> {
             out.push(Tok::Str(src[s..i.min(b.len())].to_string()));
             i += 1;
         } else if c == b'\'' {
-            // a char literal ('a', '\n') or a lifetime ('a): neither matters here
-            if i + 2 < b.len() && (b[i + 2] == b'\'' || b[i + 1] == b'\\') {
-                i += 2;
+            // a char literal ('a', 'é', '\n') or a lifetime ('a): neither matters here
+            let one = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+            if b.get(i + 1) == Some(&b'\\') || b.get(i + 1 + one) == Some(&b'\'') {
+                // (past what a \ escapes: '\'' and '\\' too)
+                i += if b.get(i + 1) == Some(&b'\\') { 3 } else { 2 };
                 while i < b.len() && b[i] != b'\'' {
                     i += 1;
                 }
@@ -84,6 +95,9 @@ pub(crate) fn lex(src: &str) -> Vec<Tok> {
         } else if b[i..].starts_with(b"::") || b[i..].starts_with(b"->") {
             out.push(Tok::P(src[i..i + 2].to_string()));
             i += 2;
+        } else if (b[i..].starts_with(b"<<") || b[i..].starts_with(b">>")) && src[i + 2..].trim_start().starts_with(|c: char| c.is_ascii_digit()) {
+            out.push(Tok::P(src[i..i + 2].to_string()));
+            i += 2;
         } else {
             out.push(Tok::P((c as char).to_string()));
             i += 1;
@@ -92,13 +106,24 @@ pub(crate) fn lex(src: &str) -> Vec<Tok> {
     out
 }
 
+/// a Rust raw string starting at byte i (r"C:\", br#"a "quoted" word"#): its text and where it ends
+fn raw_string(src: &str, i: usize) -> Option<(&str, usize)> {
+    let after = ["r", "br", "cr"].iter().find_map(|p| src.get(i..)?.strip_prefix(p).filter(|t| t.starts_with(['"', '#'])))?;
+    let text = after.trim_start_matches('#');
+    let close = format!("\"{}", "#".repeat(after.len() - text.len()));
+    // (r#type is a name)
+    let text = text.strip_prefix('"')?;
+    let n = text.find(&close).unwrap_or(text.len());
+    Some((&text[..n], (src.len() - text.len() + n + close.len()).min(src.len())))
+}
+
 /// a cursor over tokens
 pub(crate) struct Cur<'a> {
     pub(crate) t: &'a [Tok],
     pub(crate) i: usize,
 }
 
-impl Cur<'_> {
+impl<'a> Cur<'a> {
     pub(crate) fn peek(&self) -> Option<&Tok> {
         self.t.get(self.i)
     }
@@ -156,32 +181,39 @@ impl Cur<'_> {
             self.i += 1;
         }
     }
-    /// the tokens of a group's inside, split at its top-level commas
-    pub(crate) fn group_items(&mut self) -> Vec<Vec<Tok>> {
+    /// past the group that starts at the current token: what's inside it (nothing when there's no
+    /// group here, and all there is when the file ends before it does)
+    fn group(&mut self) -> &'a [Tok] {
         let start = self.i;
         self.skip_group();
-        let inner = &self.t[start + 1..self.i.saturating_sub(1)];
+        self.t.get(start + 1..self.i.saturating_sub(1)).unwrap_or_default()
+    }
+    /// the tokens of a group's inside, split at its top-level commas
+    pub(crate) fn group_items(&mut self) -> Vec<Vec<Tok>> {
+        let mut c = Cur { t: self.group(), i: 0 };
         let mut out = Vec::new();
         let mut cur = Vec::new();
+        // of the <s; a nested group goes in whole, as a < in some code there compares
         let mut depth = 0;
-        let mut k = 0;
-        while k < inner.len() {
-            let t = &inner[k];
-            if let Tok::P(p) = t {
+        while c.i < c.t.len() {
+            let start = c.i;
+            c.i += 1;
+            if let Tok::P(p) = &c.t[start] {
                 match p.as_str() {
-                    "(" | "[" | "{" | "<" => depth += 1,
-                    ")" | "]" | "}" => depth -= 1,
-                    ">" if !(k > 0 && inner[k - 1] == Tok::P("-".into())) => depth -= 1,
+                    "(" | "[" | "{" => {
+                        c.i = start;
+                        c.skip_group();
+                    }
+                    "<" => depth += 1,
+                    ">" if start == 0 || c.t[start - 1] != Tok::P("-".into()) => depth -= 1,
                     "," if depth == 0 => {
                         out.push(std::mem::take(&mut cur));
-                        k += 1;
                         continue;
                     }
                     _ => {}
                 }
             }
-            cur.push(t.clone());
-            k += 1;
+            cur.extend_from_slice(&c.t[start..c.i]);
         }
         if !cur.is_empty() {
             out.push(cur);
@@ -198,10 +230,31 @@ struct Api {
     enums: Vec<(String, String, Vec<(String, i128)>, String)>, // name, C tag type, (variant, value), the constants' prefix
     aliases: Vec<(String, String)>,                    // a transparent type: name, its field's C type
     typedefs: Vec<String>,                             // typedef struct N N; and the like, in order
-    bodies: Vec<String>,                               // their definitions, in source order
+    bodies: Vec<Body>,                                 // their definitions, in source order
     fns: Vec<String>,                                  // C prototypes
     left_out: Vec<String>,
     known: BTreeSet<String>, // struct, union and enum names, which C types can name
+}
+
+/// the definition of a struct or union, and the C types of what it holds
+struct Body {
+    name: String,
+    holds: Vec<String>,
+    text: String,
+}
+
+/// items (by their name, and the C types each needs whole) in an order C takes: what one needs before
+/// it, else as they came
+fn needed_first<T>(items: &[T], of: impl Fn(&T) -> (&str, Vec<&str>)) -> Vec<&T> {
+    let mut out: Vec<&T> = Vec::new();
+    let mut left: Vec<&T> = items.iter().collect();
+    while !left.is_empty() {
+        let waits = |x: &T| of(x).1.iter().any(|t| left.iter().any(|y| of(y).0 == t.split('[').next().unwrap_or_default().trim_end()));
+        // (types that hold each other are no program: whatever's first)
+        let k = left.iter().position(|x| !waits(x)).unwrap_or(0);
+        out.push(left.remove(k));
+    }
+    out
 }
 
 /// fields as C declares them, each on its own line at this indent
@@ -227,12 +280,12 @@ impl Api {
         if !self.typedefs.is_empty() {
             out.push('\n');
         }
-        for (n, t) in &self.aliases {
+        for (n, t) in needed_first(&self.aliases, |(n, t)| (n, vec![t])) {
             out.push_str(&format!("\ntypedef {};\n", declare(t, n)));
         }
-        for b in &self.bodies {
+        for b in needed_first(&self.bodies, |b| (&b.name, b.holds.iter().map(String::as_str).collect())) {
             out.push('\n');
-            out.push_str(b);
+            out.push_str(&b.text);
         }
         if !self.fns.is_empty() {
             out.push('\n');
@@ -251,6 +304,12 @@ impl Api {
 
 /// a C declaration of name with type t ("int32_t x", "int32_t (*f)(int32_t)", "char buf[4]")
 fn declare(t: &str, name: &str) -> String {
+    // (a parameter or field can have a name that's C's own word)
+    const WORDS: [&str; 36] = [
+        "auto", "bool", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+        "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "asm",
+    ];
+    let name = &if WORDS.contains(&name) { format!("{name}_") } else { name.to_string() };
     if let Some(at) = t.find("(*)") {
         return format!("{}(*{name}){}", &t[..at], &t[at + 3..]);
     }
@@ -397,12 +456,21 @@ fn rust_field_ty(api: &Api, t: &[Tok]) -> Option<String> {
     Some(format!("{}[{n}]{}", &inner[..at], &inner[at..]))
 }
 
+/// a field, variant or parameter without the #[...]s before it
+fn bare(item: &[Tok]) -> &[Tok] {
+    let mut c = Cur { t: item, i: 0 };
+    while c.eat("#") {
+        c.skip_group();
+    }
+    &item[c.i..]
+}
+
 /// a struct's, union's or variant's fields from its braces or parentheses (a tuple's are _0, _1..),
 /// or why one can't be declared
 fn rust_fields(api: &Api, group: &[Vec<Tok>], tuple: bool) -> Result<Vec<(String, String)>, String> {
     let mut fields = Vec::new();
     for f in group {
-        let f: Vec<Tok> = f.iter().skip_while(|t| matches!(t, Tok::P(p) if p == "#")).cloned().collect();
+        let f = bare(f);
         let (fname, ty) = if tuple {
             // (pub T, pub(crate) U)
             let mut k = 0;
@@ -415,7 +483,7 @@ fn rust_fields(api: &Api, group: &[Vec<Tok>], tuple: bool) -> Result<Vec<(String
             (format!("_{}", fields.len()), f[k..].to_vec())
         } else {
             let Some(colon) = f.iter().position(|t| *t == Tok::P(":".into())) else { continue };
-            let Some(Tok::Id(fname)) = f.get(colon - 1) else { continue };
+            let Some(Tok::Id(fname)) = f[..colon].last() else { continue };
             (fname.clone(), f[colon + 1..].to_vec())
         };
         match rust_field_ty(api, &ty) {
@@ -453,17 +521,31 @@ fn rust_api(files: &[String]) -> Api {
     // the names first: a fn may use a struct declared after it
     for t in &toks {
         for_items(t, &mut |attrs, item| {
-            if (has_attr(attrs, "repr", "C") || repr_int(attrs).is_some() || has_attr(attrs, "repr", "transparent")) && item.len() > 2 {
+            if (repr(attrs, "C") || repr_int(attrs).is_some() || repr(attrs, "transparent")) && item.len() > 2 {
                 if let Some(n) = item_name(item, &["struct", "enum", "union"]) {
                     api.known.insert(n);
                 }
             }
         });
     }
-    for t in &toks {
-        for_items(t, &mut |attrs, item| rust_item(&mut api, attrs, item));
+    settled(api.known, |api| {
+        for t in &toks {
+            for_items(t, &mut |attrs, item| rust_item(api, attrs, item));
+        }
+    })
+}
+
+/// the API `read` finds when these types can be named. One it has to leave out isn't there for what
+/// was read before it either: read again without it
+fn settled(mut known: BTreeSet<String>, mut read: impl FnMut(&mut Api)) -> Api {
+    loop {
+        let mut api = Api { known: known.clone(), ..Api::default() };
+        read(&mut api);
+        if api.known == known {
+            return api;
+        }
+        known = api.known;
     }
-    api
 }
 
 /// calls f with each top-level item's attributes (the tokens of each #[...]) and its tokens
@@ -475,9 +557,7 @@ fn for_items(t: &[Tok], f: &mut dyn FnMut(&[Vec<Tok>], &[Tok])) {
             c.i += 1;
             c.eat("!");
             if c.is("[") {
-                let s = c.i;
-                c.skip_group();
-                attrs.push(t[s + 1..c.i - 1].to_vec());
+                attrs.push(c.group().to_vec());
             }
             continue;
         }
@@ -494,9 +574,7 @@ fn for_items(t: &[Tok], f: &mut dyn FnMut(&[Vec<Tok>], &[Tok])) {
             }
             if c.is("{") {
                 if is_mod {
-                    let s = c.i;
-                    c.skip_group();
-                    for_items(&t[s + 1..c.i - 1], f);
+                    for_items(c.group(), f);
                 } else {
                     c.skip_group();
                     // a struct body ends the item; so does a fn's
@@ -516,29 +594,32 @@ fn for_items(t: &[Tok], f: &mut dyn FnMut(&[Vec<Tok>], &[Tok])) {
     }
 }
 
-fn has_attr(attrs: &[Vec<Tok>], name: &str, arg: &str) -> bool {
-    attrs.iter().any(|a| {
-        let s: Vec<String> = a.iter().map(tok_text).collect();
-        let joined = s.join("");
-        joined == name || joined.starts_with(&format!("{name}({arg}")) || joined == format!("unsafe({name})") || (arg.is_empty() && joined.starts_with(name))
-    })
+/// what's in the #[repr(...)]s: C, u8, packed, align(8)
+fn reprs(attrs: &[Vec<Tok>]) -> Vec<String> {
+    let lists = attrs.iter().filter(|a| a.first() == Some(&Tok::Id("repr".into())));
+    lists.flat_map(|a| Cur { t: a, i: 1 }.group_items()).map(|r| r.iter().map(tok_text).collect()).collect()
+}
+
+fn repr(attrs: &[Vec<Tok>], what: &str) -> bool {
+    reprs(attrs).iter().any(|r| r == what)
 }
 
 /// #[repr(u8)] and the like: the C tag type
 fn repr_int(attrs: &[Vec<Tok>]) -> Option<&'static str> {
-    for a in attrs {
-        let s: String = a.iter().map(tok_text).collect::<Vec<_>>().join("");
-        if let Some(r) = s.strip_prefix("repr(").and_then(|r| r.strip_suffix(')')) {
-            for part in r.split(',') {
-                if let Some(p) = prim(part.trim()) {
-                    if part.trim().starts_with('i') || part.trim().starts_with('u') {
-                        return Some(p);
-                    }
-                }
-            }
+    reprs(attrs).iter().filter(|r| r.starts_with(['i', 'u'])).find_map(|r| prim(r))
+}
+
+/// the C name of a fn other languages can call: #[no_mangle]'s is its own, #[export_name = "x"]'s is x
+/// (either in unsafe(...)); None when it has neither
+fn exported_name(attrs: &[Vec<Tok>], name: &str) -> Option<String> {
+    attrs.iter().find_map(|a| {
+        let inner = Cur { t: a, i: 1 }.group_items();
+        match if a.first() == Some(&Tok::Id("unsafe".into())) { inner.first()?.as_slice() } else { a } {
+            [Tok::Id(w)] if w == "no_mangle" => Some(name.to_string()),
+            [Tok::Id(w), Tok::P(eq), Tok::Str(s)] if w == "export_name" && eq == "=" => Some(s.clone()),
+            _ => None,
         }
-    }
-    None
+    })
 }
 
 /// tokens back as one line of source: `pub fn area(w: f64) -> f64`, `fn get(self: *Self) u32`
@@ -578,21 +659,22 @@ fn rust_item(api: &mut Api, attrs: &[Vec<Tok>], item: &[Tok]) {
     let is_pub = matches!(item.first(), Some(Tok::Id(w)) if w == "pub");
     let words: Vec<&str> = item.iter().take_while(|t| !matches!(t, Tok::P(p) if p == "(" || p == "{" || p == "<")).filter_map(|t| if let Tok::Id(w) = t { Some(w.as_str()) } else { None }).collect();
     if words.contains(&"fn") {
-        let no_mangle = has_attr(attrs, "no_mangle", "") || has_attr(attrs, "export_name", "");
-        let extern_c = item.windows(2).any(|w| w[0] == Tok::Id("extern".into()) && matches!(&w[1], Tok::Str(s) if s == "C" || s == "C-unwind"));
-        if !(no_mangle && extern_c) {
-            return;
-        }
-        let Some(name) = item_name(item, &["fn"]) else { return };
+        // (extern with no "C" is that too)
+        let before = &item[..item.iter().position(|t| *t == Tok::Id("fn".into())).unwrap_or(0)];
+        let extern_c = before.iter().position(|t| *t == Tok::Id("extern".into())).is_some_and(|k| match before.get(k + 1) {
+            Some(Tok::Str(s)) => s == "C" || s == "C-unwind",
+            _ => true,
+        });
+        let Some(name) = item_name(item, &["fn"]).and_then(|n| exported_name(attrs, &n)).filter(|_| extern_c) else { return };
         let mut c = Cur { t: item, i: 0 };
         while c.i < item.len() && !c.is("(") {
             c.i += 1;
         }
         let params = c.group_items();
         let mut ps = Vec::new();
-        for p in &params {
+        for p in params.iter().map(|p| bare(p)) {
             let Some(colon) = p.iter().position(|t| *t == Tok::P(":".into())) else { continue };
-            let pname = match p.get(colon - 1) {
+            let pname = match p[..colon].last() {
                 Some(Tok::Id(n)) if n != "_" => n.clone(),
                 _ => format!("a{}", ps.len()),
             };
@@ -621,7 +703,7 @@ fn rust_item(api: &mut Api, attrs: &[Vec<Tok>], item: &[Tok]) {
         };
         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
         api.fns.push(format!("{}({ps})", declare(&ret, &name)));
-    } else if (words.contains(&"struct") || words.contains(&"union")) && is_pub && (has_attr(attrs, "repr", "C") || has_attr(attrs, "repr", "transparent")) {
+    } else if (words.contains(&"struct") || words.contains(&"union")) && is_pub && (repr(attrs, "C") || repr(attrs, "transparent")) {
         let union = words.contains(&"union");
         let Some(name) = item_name(item, &["struct", "union"]) else { return };
         let kind = if union { "union" } else { "struct" };
@@ -643,7 +725,7 @@ fn rust_item(api: &mut Api, attrs: &[Vec<Tok>], item: &[Tok]) {
                 return;
             }
         };
-        if has_attr(attrs, "repr", "transparent") {
+        if repr(attrs, "transparent") {
             // its one field's type, which it has the layout of
             match fields.as_slice() {
                 [(_, t)] => api.aliases.push((name, t.clone())),
@@ -654,31 +736,50 @@ fn rust_item(api: &mut Api, attrs: &[Vec<Tok>], item: &[Tok]) {
             }
             return;
         }
+        // packed, packed(2), align(16): C's attributes for the same layout
+        let mut layout = String::new();
+        for r in reprs(attrs) {
+            match r.split_once('(').map(|(w, n)| (w, n.trim_end_matches(')'))) {
+                Some(("align", n)) => layout.push_str(&format!("__attribute__((aligned({n}))) ")),
+                None if r == "packed" => layout.push_str("__attribute__((packed)) "),
+                Some(("packed", "1")) => layout.push_str("__attribute__((packed)) "),
+                Some(("packed", n)) => {
+                    api.left_out.push(format!("{kind} {name} (packed to {n} bytes)"));
+                    api.known.remove(&name);
+                    return;
+                }
+                _ => {}
+            }
+        }
         api.typedefs.push(format!("typedef {kind} {name} {name};"));
-        api.bodies.push(format!("{kind} {name} {{\n{}}};\n", fields_text(&fields, "    ")));
+        let text = format!("{kind} {layout}{name} {{\n{}}};\n", fields_text(&fields, "    "));
+        api.bodies.push(Body { name, holds: fields.into_iter().map(|(_, t)| t).collect(), text });
     } else if words.contains(&"enum") && is_pub && item.iter().any(|t| *t == Tok::P("{".into())) && enum_has_data(item) {
         // with data, as RFC 2195 lays it out: repr(C) (a tag of its own type, then a union of each
         // variant's fields), or a primitive repr alone (a union of structs each starting with it)
         let Some(name) = item_name(item, &["enum"]) else { return };
-        let wrapped = has_attr(attrs, "repr", "C");
+        let wrapped = repr(attrs, "C");
         let Some(tag) = repr_int(attrs).or(wrapped.then_some("int")) else { return };
         let Some(open) = item.iter().position(|t| *t == Tok::P("{".into())) else { return };
         let mut c = Cur { t: item, i: open };
         let mut tags = Vec::new();
         let mut arms = String::new();
+        let mut holds = Vec::new();
         let mut next: i128 = 0;
         let tn = format!("{name}_Tag");
         for v in c.group_items() {
-            let Some(vk) = v.iter().position(|t| matches!(t, Tok::Id(_))) else { continue };
-            let Tok::Id(vn) = &v[vk] else { continue };
-            if let Some(eq) = v.iter().position(|t| *t == Tok::P("=".into())) {
-                next = int_value(&v[eq + 1..]).unwrap_or(next);
-            }
-            tags.push((vn.clone(), next));
-            next += 1;
-            let Some(g) = v.iter().position(|t| *t == Tok::P("(".into()) || *t == Tok::P("{".into())) else { continue };
+            let v = bare(&v);
+            let Some(Tok::Id(vn)) = v.first() else { continue };
+            let Some(value) = variant_value(v, next) else {
+                api.left_out.push(format!("enum {name} (variant {vn}'s value)"));
+                api.known.remove(&name);
+                return;
+            };
+            tags.push((vn.clone(), value));
+            next = value.wrapping_add(1);
+            let Some(g) = variant_data(v) else { continue };
             let tuple = v[g] == Tok::P("(".into());
-            let mut vc = Cur { t: &v, i: g };
+            let mut vc = Cur { t: v, i: g };
             let fields = match rust_fields(api, &vc.group_items(), tuple) {
                 Ok(f) => f,
                 Err(why) => {
@@ -687,6 +788,7 @@ fn rust_item(api: &mut Api, attrs: &[Vec<Tok>], item: &[Tok]) {
                     return;
                 }
             };
+            holds.extend(fields.iter().map(|(_, t)| t.clone()));
             if wrapped {
                 arms.push_str(&format!("        struct {{\n{}        }} {vn};\n", fields_text(&fields, "            ")));
             } else {
@@ -697,61 +799,137 @@ fn rust_item(api: &mut Api, attrs: &[Vec<Tok>], item: &[Tok]) {
         api.enums.push((tn.clone(), tag.to_string(), tags, name.clone()));
         if wrapped {
             api.typedefs.push(format!("typedef struct {name} {name};"));
-            api.bodies.push(format!("struct {name} {{\n    {tn} tag;\n    union {{\n{arms}    }};\n}};\n"));
+            let text = format!("struct {name} {{\n    {tn} tag;\n    union {{\n{arms}    }};\n}};\n");
+            api.bodies.push(Body { name, holds, text });
         } else {
             api.typedefs.push(format!("typedef union {name} {name};"));
-            api.bodies.push(format!("union {name} {{\n    {tn} tag;\n{arms}}};\n"));
+            let text = format!("union {name} {{\n    {tn} tag;\n{arms}}};\n");
+            api.bodies.push(Body { name, holds, text });
         }
     } else if words.contains(&"enum") && is_pub {
         let Some(name) = item_name(item, &["enum"]) else { return };
-        let tag = repr_int(attrs).or(has_attr(attrs, "repr", "C").then_some("int"));
+        let tag = repr_int(attrs).or(repr(attrs, "C").then_some("int"));
         let Some(tag) = tag else { return };
         let Some(open) = item.iter().position(|t| *t == Tok::P("{".into())) else { return };
         let mut c = Cur { t: item, i: open };
         let mut vs = Vec::new();
         let mut next: i128 = 0;
         for v in c.group_items() {
-            let Some(Tok::Id(vn)) = v.iter().find(|t| matches!(t, Tok::Id(_))) else { continue };
-            if v.iter().any(|t| matches!(t, Tok::P(p) if p == "(" || p == "{")) {
-                api.left_out.push(format!("enum {name} (variant {vn} holds data)"));
+            let v = bare(&v);
+            let Some(Tok::Id(vn)) = v.first() else { continue };
+            let Some(value) = variant_value(v, next) else {
+                api.left_out.push(format!("enum {name} (variant {vn}'s value)"));
                 api.known.remove(&name);
                 return;
-            }
-            if let Some(eq) = v.iter().position(|t| *t == Tok::P("=".into())) {
-                next = int_value(&v[eq + 1..]).unwrap_or(next);
-            }
-            vs.push((vn.clone(), next));
-            next += 1;
+            };
+            vs.push((vn.clone(), value));
+            next = value.wrapping_add(1);
         }
         api.enums.push((name.clone(), tag.to_string(), vs, name));
     }
+}
+
+/// where an enum variant's fields start: its ( or {, not one in its value
+fn variant_data(v: &[Tok]) -> Option<usize> {
+    v.iter().take_while(|t| **t != Tok::P("=".into())).position(|t| *t == Tok::P("(".into()) || *t == Tok::P("{".into()))
+}
+
+/// an enum variant's value: what's after its =, else the next one; None when that isn't plain numbers
+fn variant_value(v: &[Tok], next: i128) -> Option<i128> {
+    v.iter().position(|t| *t == Tok::P("=".into())).map_or(Some(next), |eq| int_value(&v[eq + 1..]))
 }
 
 /// whether an enum item's variants hold data (a variant with parentheses or braces)
 fn enum_has_data(item: &[Tok]) -> bool {
     let Some(open) = item.iter().position(|t| *t == Tok::P("{".into())) else { return false };
     let mut c = Cur { t: item, i: open };
-    c.group_items().iter().any(|v| v.iter().any(|t| *t == Tok::P("(".into()) || *t == Tok::P("{".into())))
+    c.group_items().iter().any(|v| variant_data(bare(v)).is_some())
 }
 
-/// an integer literal, maybe negative (-1, 0x10, 0b11)
+/// the integer a constant expression of literals comes to (-1, 0x10, 1 << 3, 4 * 1024 as usize), or
+/// None when it's anything else: a name, say
 pub(crate) fn int_value(t: &[Tok]) -> Option<i128> {
-    let (neg, rest) = match t {
-        [Tok::P(m), rest @ ..] if m == "-" => (true, rest),
-        _ => (false, t),
-    };
-    let Some(Tok::Num(n)) = rest.first() else { return None };
-    let n = n.trim_end_matches(|c: char| c.is_ascii_alphabetic() && !c.is_ascii_hexdigit() || c == 'u' || c == 'i');
-    let v = if let Some(h) = n.strip_prefix("0x") {
-        i128::from_str_radix(h, 16).ok()?
-    } else if let Some(b) = n.strip_prefix("0b") {
-        i128::from_str_radix(b, 2).ok()?
-    } else if let Some(o) = n.strip_prefix("0o") {
-        i128::from_str_radix(o, 8).ok()?
+    let mut c = Cur { t, i: 0 };
+    let v = int_expr(&mut c, 0)?;
+    (c.i == t.len()).then_some(v)
+}
+
+/// operators binding tighter than `least`, over int_atoms
+fn int_expr(c: &mut Cur, least: u32) -> Option<i128> {
+    let mut v = int_atom(c)?;
+    loop {
+        let Some(Tok::P(op)) = c.peek() else { return Some(v) };
+        let (op, binds) = match op.as_str() {
+            "|" => ('|', 1),
+            "^" => ('^', 2),
+            "&" => ('&', 3),
+            "<<" => ('<', 4),
+            ">>" => ('>', 4),
+            "+" => ('+', 5),
+            "-" => ('-', 5),
+            "*" => ('*', 6),
+            "/" => ('/', 6),
+            "%" => ('%', 6),
+            _ => return Some(v),
+        };
+        if binds <= least {
+            return Some(v);
+        }
+        c.i += 1;
+        let w = int_expr(c, binds)?;
+        v = match op {
+            '|' => v | w,
+            '^' => v ^ w,
+            '&' => v & w,
+            // (past 64 bits it's no value of a type C has)
+            '<' => v.checked_mul(1i128.checked_shl(u32::try_from(w).ok().filter(|w| *w < 64)?)?)?,
+            '>' => v.checked_shr(u32::try_from(w).ok()?)?,
+            '+' => v.checked_add(w)?,
+            '-' => v.checked_sub(w)?,
+            '*' => v.checked_mul(w)?,
+            '/' => v.checked_div(w)?,
+            _ => v.checked_rem(w)?,
+        };
+    }
+}
+
+/// a literal, a negated one or one in parentheses, with any `as u8` after it
+fn int_atom(c: &mut Cur) -> Option<i128> {
+    let negative = c.eat("-");
+    let mut v = if c.is("(") {
+        int_value(c.group())?
     } else {
-        n.parse().ok()?
+        let Some(Tok::Num(n)) = c.peek() else { return None };
+        // (a literal can say its type: Rust's 1u8 and 0xffu32, Kotlin's 10L; none of those letters is a
+        // digit)
+        let n = n.find(['u', 'i', 'U', 'L']).map_or(n.as_str(), |k| &n[..k]);
+        let (digits, radix) = match n.get(..2) {
+            Some("0x") => (&n[2..], 16),
+            Some("0b") => (&n[2..], 2),
+            Some("0o") => (&n[2..], 8),
+            _ => (n, 10),
+        };
+        let v = i128::from_str_radix(digits, radix).ok()?;
+        c.i += 1;
+        v
     };
-    Some(if neg { -v } else { v })
+    if negative {
+        v = v.checked_neg()?;
+    }
+    while c.eat("as") {
+        v = match c.id()?.as_str() {
+            "u8" => v as u8 as i128,
+            "i8" => v as i8 as i128,
+            "u16" => v as u16 as i128,
+            "i16" => v as i16 as i128,
+            "u32" => v as u32 as i128,
+            "i32" => v as i32 as i128,
+            "u64" | "usize" => v as u64 as i128,
+            "i64" | "isize" => v as i64 as i128,
+            _ => return None,
+        };
+    }
+    Some(v)
 }
 
 /// every .rs file under dir (a crate's src)
@@ -865,7 +1043,7 @@ fn zig_fn_ptr(api: &Api, c: &mut Cur) -> Option<String> {
 /// the C API of a Zig file: its export fns, extern structs and enum(T)s
 fn zig_api(src: &str) -> Api {
     let t = lex(src);
-    let mut api = Api::default();
+    let mut known = BTreeSet::new();
     // pub const NAME = extern struct { ... }; / enum(c_int) { ... };
     let decl = |k: usize| -> Option<(String, usize)> {
         if t.get(k) != Some(&Tok::Id("const".into())) {
@@ -880,26 +1058,31 @@ fn zig_api(src: &str) -> Api {
             let packed = t.get(at) == Some(&Tok::Id("packed".into())) && t.get(at + 1) == Some(&Tok::Id("struct".into())) && t.get(at + 2) == Some(&Tok::P("(".into()));
             let opaque = t.get(at) == Some(&Tok::Id("opaque".into()));
             if extern_agg || packed || opaque || (t.get(at) == Some(&Tok::Id("enum".into())) && t.get(at + 1) == Some(&Tok::P("(".into()))) {
-                api.known.insert(n);
+                known.insert(n);
             }
         }
     }
+    settled(known, |api| zig_items(api, &t, &decl))
+}
+
+/// zig_api's reading, given the declaration at a token (its name, and where its value starts)
+fn zig_items(api: &mut Api, t: &[Tok], decl: &dyn Fn(usize) -> Option<(String, usize)>) {
     let mut k = 0;
     while k < t.len() {
         if let Some((n, at)) = decl(k) {
             if t.get(at) == Some(&Tok::Id("opaque".into())) {
                 // an opaque type: an incomplete struct, which a pointer takes
                 api.typedefs.push(format!("typedef struct {n} {n};"));
-                let mut c = Cur { t: &t, i: at + 1 };
+                let mut c = Cur { t, i: at + 1 };
                 c.skip_group();
                 k = c.i;
                 continue;
             }
             if t.get(at) == Some(&Tok::Id("packed".into())) && t.get(at + 1) == Some(&Tok::Id("struct".into())) && t.get(at + 2) == Some(&Tok::P("(".into())) {
                 // packed struct(uN): its backing integer's ABI, a typedef of it
-                let mut c = Cur { t: &t, i: at + 2 };
+                let mut c = Cur { t, i: at + 2 };
                 let backing = c.group_items();
-                match backing.first().and_then(|x| zig_ty(&api, x)) {
+                match backing.first().and_then(|x| zig_ty(api, x)) {
                     Some(b) => api.aliases.push((n.clone(), b)),
                     None => {
                         api.left_out.push(format!("packed struct {n} (its backing integer)"));
@@ -912,15 +1095,16 @@ fn zig_api(src: &str) -> Api {
             }
             if t.get(at) == Some(&Tok::Id("extern".into())) && (t.get(at + 1) == Some(&Tok::Id("struct".into())) || t.get(at + 1) == Some(&Tok::Id("union".into()))) {
                 let kind = if t.get(at + 1) == Some(&Tok::Id("union".into())) { "union" } else { "struct" };
-                let mut c = Cur { t: &t, i: at + 2 };
+                let mut c = Cur { t, i: at + 2 };
                 let mut fields = Vec::new();
                 let mut ok = true;
                 for f in c.group_items() {
+                    let f = zig_field(&f);
                     let Some(colon) = f.iter().position(|x| *x == Tok::P(":".into())) else { continue };
-                    let Some(Tok::Id(fname)) = f.get(colon - 1) else { continue };
+                    let Some(Tok::Id(fname)) = f[..colon].last() else { continue };
                     // a default value (= ...) isn't part of the type
                     let end = f.iter().position(|x| *x == Tok::P("=".into())).unwrap_or(f.len());
-                    match zig_field_ty(&api, &f[colon + 1..end]) {
+                    match zig_field_ty(api, &f[colon + 1..end]) {
                         Some(ty) => fields.push((fname.clone(), ty)),
                         None => {
                             api.left_out.push(format!("{kind} {n} (field {fname}'s type)"));
@@ -931,7 +1115,8 @@ fn zig_api(src: &str) -> Api {
                 }
                 if ok {
                     api.typedefs.push(format!("typedef {kind} {n} {n};"));
-                    api.bodies.push(format!("{kind} {n} {{\n{}}};\n", fields_text(&fields, "    ")));
+                    let text = format!("{kind} {n} {{\n{}}};\n", fields_text(&fields, "    "));
+                    api.bodies.push(Body { name: n, holds: fields.into_iter().map(|(_, t)| t).collect(), text });
                 } else {
                     api.known.remove(&n);
                 }
@@ -939,23 +1124,30 @@ fn zig_api(src: &str) -> Api {
                 continue;
             }
             if t.get(at) == Some(&Tok::Id("enum".into())) && t.get(at + 1) == Some(&Tok::P("(".into())) {
-                let mut c = Cur { t: &t, i: at + 1 };
+                let mut c = Cur { t, i: at + 1 };
                 let tag = c.group_items();
-                let tag = tag.first().and_then(|x| zig_ty(&api, x)).unwrap_or("int".into());
+                let tag = tag.first().and_then(|x| zig_ty(api, x)).unwrap_or("int".into());
                 let mut vs = Vec::new();
                 let mut next: i128 = 0;
+                let mut ok = true;
                 for v in c.group_items() {
+                    let v = zig_field(&v);
                     let Some(Tok::Id(vn)) = v.first() else { continue };
-                    if v.first() == Some(&Tok::Id("_".into())) {
+                    if vn == "_" {
                         continue;
                     }
-                    if let Some(eq) = v.iter().position(|x| *x == Tok::P("=".into())) {
-                        next = int_value(&v[eq + 1..]).unwrap_or(next);
-                    }
-                    vs.push((vn.clone(), next));
-                    next += 1;
+                    let Some(value) = variant_value(v, next) else {
+                        api.left_out.push(format!("enum {n} (field {vn}'s value)"));
+                        api.known.remove(&n);
+                        ok = false;
+                        break;
+                    };
+                    vs.push((vn.clone(), value));
+                    next = value.wrapping_add(1);
                 }
-                api.enums.push((n.clone(), tag, vs, n));
+                if ok {
+                    api.enums.push((n.clone(), tag, vs, n));
+                }
                 k = c.i;
                 continue;
             }
@@ -965,17 +1157,17 @@ fn zig_api(src: &str) -> Api {
                 k += 1;
                 continue;
             };
-            let mut c = Cur { t: &t, i: k + 3 };
+            let mut c = Cur { t, i: k + 3 };
             let params = c.group_items();
             let mut ps = Vec::new();
             let mut ok = true;
             for p in &params {
                 let Some(colon) = p.iter().position(|x| *x == Tok::P(":".into())) else { continue };
-                let pname = match p.get(colon - 1) {
+                let pname = match p[..colon].last() {
                     Some(Tok::Id(n)) if n != "_" => n.clone(),
                     _ => format!("a{}", ps.len()),
                 };
-                match zig_ty(&api, &p[colon + 1..]) {
+                match zig_ty(api, &p[colon + 1..]) {
                     Some(ty) => ps.push(declare(&ty, &pname)),
                     None => {
                         api.left_out.push(format!("fn {name} (parameter {pname}'s type)"));
@@ -992,7 +1184,7 @@ fn zig_api(src: &str) -> Api {
                 c.i += 1;
             }
             if ok {
-                match zig_ty(&api, &t[s..c.i]) {
+                match zig_ty(api, &t[s..c.i]) {
                     Some(r) => {
                         let ps = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
                         api.fns.push(format!("{}({ps})", declare(&r, name)));
@@ -1006,7 +1198,36 @@ fn zig_api(src: &str) -> Api {
         }
         k += 1;
     }
-    api
+}
+
+/// a field among a container's comma-separated items, without the declarations (fns, constants,
+/// tests) that come before it: they end with a ; or their body, not a comma
+fn zig_field(item: &[Tok]) -> &[Tok] {
+    let mut rest = item;
+    while let Some(Tok::Id(w)) = rest.first() {
+        if !["pub", "const", "var", "fn", "inline", "noinline", "export", "extern", "threadlocal", "test", "comptime", "usingnamespace"].contains(&w.as_str()) {
+            break;
+        }
+        // (a comptime field, name: T = v, is only in structs C can't see)
+        let body = !rest.iter().take_while(|t| !matches!(t, Tok::P(p) if p == ";" || p == "{")).any(|t| matches!(t, Tok::Id(w) if w == "const" || w == "var" || w == "usingnamespace"));
+        let mut c = Cur { t: rest, i: 0 };
+        while c.i < rest.len() {
+            if c.is("{") {
+                c.skip_group();
+                if body {
+                    break;
+                }
+            } else if c.is("(") || c.is("[") {
+                c.skip_group();
+            } else if c.eat(";") {
+                break;
+            } else {
+                c.i += 1;
+            }
+        }
+        rest = &rest[c.i..];
+    }
+    rest
 }
 
 /// the C header of a Zig file
@@ -1018,6 +1239,23 @@ pub fn zig_header(file: &Path, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// does h compile as C?
+    fn compiles(h: &str, name: &str) {
+        let dir = std::env::temp_dir().join(format!("bolt-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.h");
+        std::fs::write(&file, h).unwrap();
+        let o = std::process::Command::new("cc").args(["-fsyntax-only", "-std=c11", "-Wall", "-Werror", "-x", "c"]).arg(&file).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(o.status.success(), "the header doesn't compile:\n{}\n{h}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn assert_has(h: &str, wants: &[&str]) {
+        for want in wants {
+            assert!(h.contains(want), "missing {want:?} in\n{h}");
+        }
+    }
 
     #[test]
     fn rust() {
@@ -1105,13 +1343,100 @@ pub extern "C" fn run(o: Op, buf: *const Buf) {}
             assert!(h.contains(want), "missing {want:?} in\n{h}");
         }
         assert!(!h.contains("left out"), "{h}");
-        let dir = std::env::temp_dir().join(format!("bolt-rc-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("rc.h");
-        std::fs::write(&file, &h).unwrap();
-        let o = std::process::Command::new("cc").args(["-fsyntax-only", "-std=c11", "-Wall", "-Werror", "-x", "c"]).arg(&file).output().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(o.status.success(), "the header doesn't compile:\n{}\n{h}", String::from_utf8_lossy(&o.stderr));
+        compiles(&h, "rc");
+    }
+
+    #[test]
+    fn rust_layouts() {
+        // a constant expression is worked out whole, or the item is left out: never a wrong value or
+        // size. Types in any order, packed and aligned ones, names that are C's words
+        let src = r##"
+#[repr(u32)]
+pub enum Flag { #[default] A = 1 << 0, B = 1 << 4, C, D = 0x10u32 | (2 + 3) * 2, E = -1i32 as u32 }
+#[repr(C)]
+pub struct Outer { pub inner: Inner, pub grid: [Inner; 2] }
+#[repr(C)]
+pub struct Inner { pub data: [u8; 4 * 1024], pub int: i32, pub r#type: u8 }
+#[repr(C, packed)]
+pub struct Tight { #[cfg(not(any()))] pub a: u8, pub b: u32 }
+#[repr(align(16), C)]
+pub struct Wide(pub u8);
+#[repr(transparent)]
+pub struct Alias(pub Wrapped);
+#[repr(transparent)]
+pub struct Wrapped(pub i32);
+#[repr(C)]
+pub struct UsesBad { pub b: *const Bad }
+#[repr(C)]
+pub struct Bad { pub n: [u8; SIZE] }
+#[repr(u8)]
+pub enum Named { X = FIRST }
+const TEXT: &str = r#"a " { quote"#;
+const BRACE: [char; 2] = ['é', '{'];
+const QUOTE: char = '\'';
+#[unsafe(export_name = "c_side")]
+pub extern fn rust_side(default: i32) {}
+#[no_mangle]
+pub extern "C" fn bad(x: *const Bad, y: *const UsesBad) {}
+#[no_mangle]
+pub fn not_c() {}
+"##;
+        let h = rust_api(&[src.to_string()]).header("rl", "x");
+        assert_has(
+            &h,
+            &[
+                "Flag_A = 1,\n    Flag_B = 16,\n    Flag_C = 17,\n    Flag_D = 26,\n    Flag_E = 4294967295,",
+                "uint8_t data[4096];\n    int32_t int_;\n    uint8_t type;",
+                "struct __attribute__((packed)) Tight {",
+                "struct __attribute__((aligned(16))) Wide {",
+                "void c_side(int32_t default_);",
+                "// left out: struct Bad (field n's type)",
+                "// left out: struct UsesBad (field b's type)",
+                "// left out: enum Named (variant X's value)",
+                "// left out: fn bad (parameter x's type)",
+            ],
+        );
+        assert!(!h.contains("not_c") && !h.contains("rust_side"), "{h}");
+        compiles(&h, "rl");
+    }
+
+    #[test]
+    fn zig_containers() {
+        // declarations among a container's fields aren't fields
+        let src = r#"
+pub const Outer = extern struct {
+    inner: Inner,
+    pub fn total(self: Outer) i32 { return if (self.inner.a < 3) 1 else 2; }
+    test "t" {}
+};
+pub const Inner = extern struct {
+    pub const zero = Inner{ .a = 0, .b = 0 };
+    pub fn less(x: i32, y: i32) bool { return x < y; }
+    a: i32,
+    b: i32 = 1 << 3,
+};
+pub const Bits = enum(u8) { one = 1 << 0, two = 1 << 1, _, pub fn any(b: Bits) bool { return b == .one; } };
+const text =
+    \\an "unclosed { quote
+;
+export fn zg_sum(o: *const Outer, b: Bits) i32 { _ = b; return o.inner.a; }
+"#;
+        let h = zig_api(src).header("zc", "x");
+        assert_has(&h, &["struct Outer {\n    Inner inner;\n};", "struct Inner {\n    int32_t a;\n    int32_t b;\n};", "enum {\n    Bits_one = 1,\n    Bits_two = 2,\n};", "int32_t zg_sum(const Outer *o, Bits b);"]);
+        compiles(&h, "zc");
+    }
+
+    #[test]
+    fn unfinished_source() {
+        // a file cut off anywhere is for cargo or zig to report: reading it ends, whatever comes out
+        let src = r##"#[repr(C)] pub struct P(pub i32); mod m { #[repr(u8)] pub enum E { A = 1 << 2, B(u8) } } #[no_mangle] pub extern "C" fn f(x: [u8; 2], y: Option<&P>) -> P { "é\"" ; r#"x"# ; 'é' ; '\'' }
+pub const S = extern struct { a: [4]u8, pub fn g() void {} }; pub const F = packed struct(u8) { x: u8 }; const O = opaque {}; const N = enum(u8) { a = 1 }; export fn z(a: *const fn (i32) callconv(.c) i32) callconv(.c) void {}"##;
+        for (at, _) in src.char_indices() {
+            for part in [&src[..at], &src[at..]] {
+                rust_api(&[part.to_string()]).header("u", "x");
+                zig_api(part).header("u", "x");
+            }
+        }
     }
 
     #[test]
@@ -1165,13 +1490,7 @@ export fn zg_use(b: Bits, h: *Handle, f: Flags, buf: *const Buf) void { _ = b; _
             assert!(h.contains(want), "missing {want:?} in\n{h}");
         }
         assert!(!h.contains("left out"), "{h}");
-        let dir = std::env::temp_dir().join(format!("bolt-ze-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("ze.h");
-        std::fs::write(&file, &h).unwrap();
-        let o = std::process::Command::new("cc").args(["-fsyntax-only", "-std=c11", "-Wall", "-Werror", "-x", "c"]).arg(&file).output().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(o.status.success(), "the header doesn't compile:\n{}\n{h}", String::from_utf8_lossy(&o.stderr));
+        compiles(&h, "ze");
     }
 }
 
@@ -1182,8 +1501,7 @@ pub(crate) fn rust_target() -> Option<String> {
     if !cfg!(windows) {
         return None;
     }
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-    let o = std::process::Command::new(cc).arg("-dumpmachine").output().ok()?;
+    let o = crate::build::c_compiler().arg("-dumpmachine").output().ok()?;
     let m = String::from_utf8_lossy(&o.stdout).trim().to_string();
     let arch = m.split('-').next()?;
     Some(format!("{arch}-pc-windows-{}", if m.ends_with("mingw32") { "gnu" } else { "gnullvm" }))

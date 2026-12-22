@@ -100,17 +100,19 @@ fn main() -> !void {
 - **A standard library** with collections, text, JSON, files, processes, networking, threads,
   allocators you choose per container, hashing and encodings.
 - **Interop**: real C headers (unions and bitfields too), C++ classes, templates and the standard
-  library (or none: `-nostdinc++`, `-nostdlib++`, `-fno-exceptions`, freestanding targets); Rust crates, Go packages, and Zig, Swift, Kotlin, Java, C#, Python, TypeScript and
-  JavaScript files imported by name (`use { "fm.zig" } as fm;`); Lua through a package; and
-  libraries with bindings for C, C++, Rust, Zig, Python, JavaScript and TypeScript, C#, Java, Go,
-  Lua, Dart, Swift, Kotlin and Ruby.
+  library (or none: `-nostdinc++`, `-nostdlib++`, `-fno-exceptions`, freestanding targets); Rust
+  crates, Go packages, and Zig, Swift, Kotlin, Java, C#, Python, TypeScript and JavaScript files
+  imported by name (`use { "fm.zig" } as fm;`); Lua through a package; and libraries with bindings
+  for C, C++, Rust, Zig, Python, JavaScript and TypeScript, C#, Java, Go, Lua, Dart, Swift, Kotlin
+  and Ruby.
 - **Tooling**: diagnostics that point at the problem, the **bolt** build tool, a language server,
   and a VS Code extension.
 
 ## Build
 
-You need stable Rust, a C compiler, and LLVM 23 with libclang (`llvm-c/` and `clang-c/` headers; on
-Debian and Ubuntu, `llvm-23-dev` and `libclang-23-dev` from [apt.llvm.org](https://apt.llvm.org)).
+You need stable Rust, a C compiler, and LLVM 23 with libclang and their C headers. The
+[install guide](https://chasesunstrom.github.io/volt/start/install/) has the commands that get them on
+Arch, Debian, Ubuntu, Fedora, macOS and Windows, and what to do when a step fails.
 
 ```sh
 cargo build --release                                        # voltc-bootstrap and bolt
@@ -119,8 +121,7 @@ export PATH="$PWD/voltc/target/release:$PWD/target/release:$PATH"   # for this s
 voltc run examples/tour.volt
 ```
 
-Then `bolt new hello && cd hello && bolt run`. The
-[install guide](https://chasesunstrom.github.io/volt/start/install/) has the details.
+Then `bolt new hello && cd hello && bolt run`.
 
 ## Repository
 
@@ -151,10 +152,10 @@ then through LLVM, and runs the golden suite on both backends. See
 
 ## Status
 
-Volt is young. The LLVM backend is the default on x86-64 and aarch64; Windows builds through C until
-voltc can be tested there. There's no package registry (bolt uses paths and git). std's OS code has
-branches for macOS, FreeBSD and Windows, which the tests compile for each of them, but they run on
-Linux only.
+Volt is young: the language, std and tools still change, and there's no package registry (bolt uses
+paths and git). It runs on Linux, macOS and Windows, on x86-64 and arm64, and CI runs the whole test
+suite on all six. The LLVM backend is the default, except on Windows, which builds through C unless you
+ask for `--backend llvm`. std has code for FreeBSD too, which the tests compile but don't run.
 
 ## License
 

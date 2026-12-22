@@ -1,0 +1,20 @@
+# Monthly pull requests for what goes out of date: the workflows' actions, and the npm packages of the
+# VS Code extension and the logo's generator. (The Rust crates have no dependencies.) A project's
+# updates come together, major versions apart from the rest.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directories: [/editors/vscode, /assets/logo]
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        patterns: ["*"]
+        update-types: [minor, patch]

@@ -14,9 +14,39 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State { running: Vec::new(), next: 0, drawn: false });
 static TICKER: OnceLock<()> = OnceLock::new();
 
+/// is stderr a terminal that takes colours and redraws a line?
+pub fn terminal() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb") && escapes_work())
+}
+
+#[cfg(not(windows))]
+fn escapes_work() -> bool {
+    true
+}
+
+/// Windows' console acts on escape sequences only once asked to, and before Windows 10 not at all
+#[cfg(windows)]
+fn escapes_work() -> bool {
+    use std::ffi::c_void;
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+    }
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 4;
+    // SAFETY: this process's own handle, and a mode that lives through the call
+    unsafe {
+        let console = GetStdHandle(STD_ERROR_HANDLE);
+        let mut mode = 0;
+        // (a terminal that isn't a console, like Git Bash's, needs no asking)
+        GetConsoleMode(console, &mut mode) == 0 || SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !crate::ui().quiet && std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"))
+    !crate::ui().quiet && terminal()
 }
 
 /// a unit that is compiling, until it's dropped
@@ -61,7 +91,7 @@ pub fn above(text: &str) {
 
 fn clear(s: &mut State) {
     if s.drawn {
-        eprint!("\r\x1b[2K");
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
         s.drawn = false;
     }
 }
