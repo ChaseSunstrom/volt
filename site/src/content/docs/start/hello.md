@@ -27,7 +27,9 @@ voltc run hello.volt
 
 `use std::io;` makes `std::io`'s functions reachable as `std::name`, so `std::println` is
 `std::io::println`. The format string is checked while compiling: each `{}` takes one argument, and
-passing too few or too many is an error.
+passing too few or too many is an error. The `// expect:` comment is what the program prints: this
+site's examples end with one, and its tests run them and check. (`// expect-windows:` is what one
+prints on Windows, where that differs.)
 
 `voltc build hello.volt -o hello` makes an executable instead; `voltc check hello.volt` only type
 checks. Every file on the command line is part of one program: `voltc run main.volt util.volt`.
@@ -57,7 +59,7 @@ program in `tests/`, and `bolt add` adds dependencies. The
 ## What main returns
 
 `main` returns `void`, an integer (the exit code), or an error union like `!void`: an error that
-reaches the end of `main` prints its name and exits with 1.
+reaches the end of `main` prints its name (a debug build adds where it came from) and exits with 1.
 
 ```volt
 use std::io;
