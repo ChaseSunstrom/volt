@@ -17,7 +17,7 @@
 //   a fieldless enum -> a Volt enum; pub const of a number, bool or string -> val; pub mod -> namespace
 // Generics, traits, closures and references returned into Rust-owned data are left out, with a
 // comment in the Volt source (VOLT_SHOW_IMPORT=1 makes voltc print it).
-use super::glue::{base, ident, key_of, number, prim, substitute, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, TraitDef, TraitInst, Ty, TypeDef, TypeInfo, Variant};
+use super::glue::{base, blame, ident, key_of, number, prim, substitute, tag, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, TraitDef, TraitInst, Ty, TypeDef, TypeInfo, Variant};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use crate::foreign::{int_value, lex, tok_text, toks_line, Cur, Tok};
 use crate::json::Json;
@@ -121,11 +121,14 @@ pub fn import(r: &Req) -> Result<(), String> {
     let lang = Rust { lib: lib.clone(), tokio };
     // the shim crate, with the instances of generics asked for: its own target directory, cargo run
     // from the crate's (its rust-toolchain.toml); its Volt side, or cargo's errors
-    let build = |lines: &[String], skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
+    let barred = RefCell::default();
+    let build = |lines: &[String], skip: &BTreeMap<String, String>| super::build_glue(&barred, lines, |lines, barred| {
         let mut m = model.clone();
+        m.barred = barred.clone();
         instances(&mut m, lines, &r.alias, &lib, skip);
-        let (shim, volt) = Gen::new(&m, &r.alias, &lang).write("the crate");
-        crate::build::write_if_changed(&shim_dir.join("lib.rs"), &shim)?;
+        let (shim, volt, parts) = Gen::new(&m, &r.alias, &lang).write("the crate");
+        let shim_file = shim_dir.join("lib.rs");
+        crate::build::write_if_changed(&shim_file, &shim)?;
         let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
         c.current_dir(&dir).args(["rustc", "-q", "--lib", "--crate-type", "staticlib", "--manifest-path"]).arg(shim_dir.join("Cargo.toml")).arg("--target-dir").arg(r.out.join("target"));
         if r.release {
@@ -137,8 +140,8 @@ pub fn import(r: &Req) -> Result<(), String> {
         c.args(["--", "--print", "native-static-libs"]);
         let o = c.output().map_err(|e| format!("can't run cargo: {e}"))?;
         let err = String::from_utf8_lossy(&o.stderr).into_owned();
-        if o.status.success() { Ok((volt, err)) } else { Err(err) }
-    };
+        if o.status.success() { Ok((volt, err)) } else { Err(super::Rejected { parts: blame(&parts, &shim_file, &err), errors: err }) }
+    });
     let methods = |l: &str, skip: &BTreeMap<String, String>| -> Vec<String> {
         let mut probe = model.clone();
         let made = instances(&mut probe, std::slice::from_ref(&l.to_string()), &r.alias, &lib, skip);
@@ -294,7 +297,8 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
                 s.ret = s.ret.as_ref().map(|t| substitute(t, &subst));
                 s
             };
-            let fields: Vec<Sig> = m.fields.get(&gt.name).cloned().unwrap_or_default().into_iter().map(put).collect();
+            // its fields read as the types they have here (a T that's a String isn't copied)
+            let fields: Vec<Sig> = gt.fields.iter().flatten().filter(|f| f.1).flat_map(|(f, _, t)| field_fns(&gt.name, f, t.as_ref().map(|t| substitute(t, &subst)).as_ref())).collect();
             m.fields.insert(inst.clone(), fields);
             let mut ms: Vec<Sig> = Vec::new();
             for s in m.methods.get(&gt.name).cloned().unwrap_or_default() {
@@ -431,25 +435,66 @@ fn dyn_key(name: &str) -> String {
     format!("{}dyn_{own}", &name[..name.len() - own.len()])
 }
 
+/// how a field of type t is read in place, as $p names it: a copy of what's Copy, the rest lent (a
+/// reference to it, or its own parts'), and the type that gives; None for what can't be (a closure,
+/// a trait's object). Nothing is moved out of the field, or cloned: rustdoc doesn't always say
+/// whether a type can be
+fn lend(t: &Ty, p: &str) -> Option<(String, Ty)> {
+    // the parts of something that holds one
+    let part = |x: &Ty| lend(x, "(*w)").map(|(e, t)| (format!("|w| {e}"), t));
+    Some(match t {
+        t if copied(t) => (p.to_string(), t.clone()),
+        Ty::Ref(x, _) => (format!("&*{p}"), Ty::Ref(x.clone(), false)),
+        Ty::Slice(e, _) => (format!("&*{p}"), Ty::Slice(e.clone(), false)),
+        Ty::String => (format!("{p}.as_str()"), Ty::Str),
+        Ty::Vec(e) | Ty::Array(e, _) => (format!("{p}.as_slice()"), Ty::Slice(e.clone(), false)),
+        Ty::Named(_) | Ty::SelfTy => (format!("&{p}"), Ty::Ref(Box::new(t.clone()), false)),
+        // what a Box, an Rc or an Arc points to; what a Cow holds
+        Ty::Boxed(x) | Ty::Shared(x, _) => lend(x, &format!("(*{p})"))?,
+        Ty::Cow(x) => (format!("&*{p}"), (**x).clone()),
+        Ty::Opt(x) => {
+            let (e, t) = part(x)?;
+            (format!("{p}.as_ref().map({e})"), Ty::Opt(Box::new(t)))
+        }
+        Ty::Res(x) => {
+            let (e, t) = part(x)?;
+            (format!("{p}.as_ref().map({e})"), Ty::Res(Box::new(t)))
+        }
+        Ty::Fails(x, err) => {
+            let (e, t) = part(x)?;
+            (format!("{p}.as_ref().map({e})"), Ty::Fails(Box::new(t), err.clone()))
+        }
+        Ty::Tuple(es) => {
+            let parts = es.iter().enumerate().map(|(i, (n, x))| lend(x, &format!("{p}.{i}")).map(|(e, t)| (e, (n.clone(), t)))).collect::<Option<Vec<_>>>()?;
+            let (exprs, tys): (Vec<String>, Vec<(String, Ty)>) = parts.into_iter().unzip();
+            (format!("({},)", exprs.join(", ")), Ty::Tuple(tys))
+        }
+        // its entries, which a map or set result is stored from
+        Ty::Map(k, v) => (format!("{p}.iter().map(|(k, v)| ({}, {}))", lend(k, "(*k)")?.0, lend(v, "(*v)")?.0), t.clone()),
+        Ty::Set(x) => (format!("{p}.iter().map({})", part(x)?.0), t.clone()),
+        _ => return None,
+    })
+}
+
+/// a type that's Copy, whatever it names
+fn copied(t: &Ty) -> bool {
+    match t {
+        Ty::Unit | Ty::Prim(_) | Ty::Char | Ty::Str | Ty::Ptr(..) | Ty::Ref(_, false) | Ty::Slice(_, false) => true,
+        Ty::Opt(x) | Ty::Array(x, _) => copied(x),
+        Ty::Tuple(es) => es.iter().all(|(_, x)| copied(x)),
+        _ => false,
+    }
+}
+
 /// a handle's public field f: f(), a copy of it (lent, where a method's & result would be), and
 /// set_f(v), for a type the value can be moved into (one that borrows can't: Volt's text is freed)
 fn field_fns(ty: &str, f: &str, t: Option<&Ty>) -> Vec<Sig> {
-    let (get, ret) = match t {
-        Some(Ty::String) => (".as_str()", Some(Ty::Str)),
-        Some(Ty::Vec(e)) => (".as_slice()", Some(Ty::Slice(e.clone(), false))),
-        Some(Ty::Array(e, _)) => (".as_slice()", Some(Ty::Slice(e.clone(), false))),
-        Some(Ty::Opt(e)) if **e == Ty::String => (".as_deref()", Some(Ty::Opt(Box::new(Ty::Str)))),
-        Some(Ty::Opt(e)) if matches!(**e, Ty::Named(_)) => (".as_ref()", Some(Ty::Opt(Box::new(Ty::Ref(e.clone(), false))))),
-        Some(Ty::Map(..) | Ty::Set(_)) => (".clone()", t.cloned()),
-        Some(Ty::Tuple(es)) if es.iter().any(|(_, e)| !matches!(e, Ty::Prim(_) | Ty::Char)) => (".clone()", t.cloned()),
-        Some(x @ Ty::Named(_)) => ("", Some(Ty::Ref(Box::new(x.clone()), false))),
-        t => ("", t.cloned()),
-    };
-    let lent = if matches!(t, Some(Ty::Named(_))) { "&" } else { "" };
-    let sig = |name: String, recv: Recv, params, ret, call| Sig { name, recv, params, ret, skip: None, src: format!("{ty}'s field {f}"), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(call) };
-    let mut out = vec![sig(f.to_string(), Recv::Ref, Vec::new(), ret, format!("{lent}$r.{}{get}", raw(f)))];
+    let place = format!("$r.{}", raw(f));
+    let (get, ret) = t.and_then(|t| lend(t, &place)).unzip();
+    let sig = |name: String, recv: Recv, params, ret, call| Sig { name, recv, params, ret, skip: None, src: format!("{ty}'s field {f}"), generics: Vec::new(), thread_bounds: Vec::new(), field: true, call: Some(call) };
+    let mut out = vec![sig(f.to_string(), Recv::Ref, Vec::new(), ret, get.unwrap_or_else(|| place.clone()))];
     if let Some(t) = t.filter(|t| arg_ok(t) || matches!(t, Ty::Map(k, v) if arg_ok(k) && arg_ok(v)) || matches!(t, Ty::Set(e) if arg_ok(e))) {
-        out.push(sig(format!("set_{f}"), Recv::Mut, vec![("value".to_string(), Some(t.clone()))], Some(Ty::Unit), format!("$r.{} = $a", raw(f))));
+        out.push(sig(format!("set_{f}"), Recv::Mut, vec![("value".to_string(), Some(t.clone()))], Some(Ty::Unit), format!("{place} = $a")));
     }
     out
 }
@@ -712,7 +757,7 @@ impl<'a> Doc<'a> {
                 } else if count[&(ty.clone(), c.clone())] > 1 {
                     self.m.left_out.push(format!("{ty}'s {tr}::{c} (another trait's const has its name)"));
                 } else {
-                    self.m.methods.entry(ty.clone()).or_default().push(Sig { name: c.clone(), recv: Recv::None, params: Vec::new(), ret: Some(cty), skip: None, src: format!("const {c} (of {tr})"), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("<{recv} as {tpath}>::{}", raw(&c))) });
+                    self.m.methods.entry(ty.clone()).or_default().push(Sig { name: c.clone(), recv: Recv::None, params: Vec::new(), ret: Some(cty), skip: None, src: format!("const {c} (of {tr})"), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("<{recv} as {tpath}>::{}", raw(&c))) });
                 }
             }
         }
@@ -888,7 +933,7 @@ impl<'a> Doc<'a> {
 
     /// a function or method, under the name it's called by
     fn sig(&self, it: &Json, f: &Json, name: &str) -> Sig {
-        let mut s = Sig { name: name.to_string(), recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: self.src(it, name), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let mut s = Sig { name: name.to_string(), recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: self.src(it, name), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         let generics = f.get("generics");
         let is_async = f.get("header").and_then(|h| h.get("is_async")).and_then(Json::bool) == Some(true);
         // type parameters make a generic fn, built per instance a program uses (their bounds are
@@ -1196,10 +1241,12 @@ impl<'a> Doc<'a> {
         let mut d = TypeDef { module, name: name.clone(), generic: generic(body.get("generics")), fields: None, variants: None, is_enum, clone: false, opaque, params, rust_name: None };
         if let Some(p) = body.get("kind").and_then(|k| k.get("plain")) {
             let mut fields = Vec::new();
+            // (no reference to a #[repr(packed)] struct's field can be made: only what's Copy is read)
+            let packed = it.get("attrs").map_or(&[][..], Json::arr).iter().any(|a| a.get("repr").and_then(|r| r.get("packed")).is_some_and(|p| !p.is_null()) || a.str().or(a.get("other").and_then(Json::str)).is_some_and(|s| s.contains("repr") && s.contains("packed")));
             for fid in p.get("fields").map_or(&[][..], Json::arr) {
                 let Some(f) = fid.key().and_then(|k| self.idx.get(&k)) else { continue };
                 let public = f.get("visibility").and_then(Json::str) == Some("public");
-                let ty = f.get("inner").and_then(|i| i.get("struct_field")).and_then(|t| self.ty(t));
+                let ty = f.get("inner").and_then(|i| i.get("struct_field")).and_then(|t| self.ty(t)).filter(|t| !packed || copied(t));
                 fields.push((f.get("name").and_then(Json::str).unwrap_or("_").to_string(), public, ty));
             }
             // fields rustdoc doesn't show are private
@@ -1234,11 +1281,11 @@ impl<'a> Doc<'a> {
                 if var.and_then(|x| x.get("kind")).and_then(Json::str) != Some("plain") {
                     plain = false;
                 }
-                if let Some(n) = var.and_then(|x| x.get("discriminant")).and_then(|x| x.get("value")).and_then(Json::str).and_then(|x| int_text(x).parse().ok()) {
+                if let Some(n) = var.and_then(|x| x.get("discriminant")).and_then(|x| x.get("value")).and_then(Json::str).map(|x| int_text(x).parse().unwrap_or(i128::MAX)) {
                     next = n;
                 }
                 vs.push((v.get("name").and_then(Json::str).unwrap_or("_").to_string(), next));
-                next += 1;
+                next = next.wrapping_add(1);
             }
             d.variants = plain.then_some(vs);
             self.m.enums.insert(name.clone(), (full, stripped || opaque));
@@ -1287,7 +1334,7 @@ impl<'a> Doc<'a> {
         // (Volt's own compare and hash it)
         let have: BTreeSet<String> = self.m.methods.get(&name).map(|v| v.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
         let me = Ty::Ref(Box::new(Ty::Named(name.clone())), false);
-        let mk = |n: &str, call: Option<&str>, params: Vec<(String, Option<Ty>)>, ret: Ty, tr: &str| Sig { name: n.into(), recv: Recv::Ref, params, ret: Some(ret), skip: None, src: format!("{n} (impl {tr} for {name})"), generics: Vec::new(), thread_bounds: Vec::new(), call: call.map(String::from) };
+        let mk = |n: &str, call: Option<&str>, params: Vec<(String, Option<Ty>)>, ret: Ty, tr: &str| Sig { name: n.into(), recv: Recv::Ref, params, ret: Some(ret), skip: None, src: format!("{n} (impl {tr} for {name})"), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: call.map(String::from) };
         let mut extra = Vec::new();
         if std_tr.contains("Display") {
             extra.push(mk("to_string", None, Vec::new(), Ty::String, "std::fmt::Display"));
@@ -1716,7 +1763,7 @@ impl Walker {
                             next = x;
                         }
                         vs.push((vn.clone(), next));
-                        next += 1;
+                        next = next.wrapping_add(1);
                     }
                     d.variants = plain.then_some(vs);
                 }
@@ -1868,7 +1915,7 @@ fn sig(item: &[Tok]) -> Sig {
         _ => String::new(),
     };
     let head = item.iter().position(|x| matches!(x, Tok::P(p) if p == "{" || p == ";")).unwrap_or(item.len());
-    let mut s = Sig { name, recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: toks_line(&item[..head]), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+    let mut s = Sig { name, recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: toks_line(&item[..head]), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
     if item[..k].iter().any(|x| *x == Tok::Id("async".into())) {
         s.skip = Some("it's async");
     }
@@ -2835,7 +2882,7 @@ impl Lang for Rust {
                     (format!(" -> {}", self.cb_rust_ty(g, r)?), p1.iter().map(|l| format!("{l} ")).collect(), format!(" {v}"))
                 }
             };
-            let head = format!("fn {n}({}){rret}", rps.join(", "));
+            let (head, method) = (format!("fn {}({}){rret}", raw(n), rps.join(", ")), format!("{tp}::{}", raw(n)));
             let pre = ppre.iter().map(|l| format!("{l} ")).collect::<String>() + &pre;
             let post: String = post.iter().map(|l| format!(" {l}")).collect();
             let call = |f: &str| format!("unsafe {{ {pre}{f}({});{post}{value} }}", args.join(", "));
@@ -2849,12 +2896,12 @@ impl Lang for Rust {
             let me = if s.recv == Recv::Mut { "&mut " } else { "&" };
             let mut fwd = vec![format!("{me}self.0")];
             fwd.extend(names.iter().cloned());
-            fwds.push((n.clone(), format!("    {head} {{\n        {tp}::{n}({})\n    }}\n", fwd.join(", ")), *provided));
+            fwds.push((n.clone(), format!("    {head} {{\n        {method}({})\n    }}\n", fwd.join(", ")), *provided));
             if *provided {
                 fields.push(format!("    m_{n}: Option<{fty}>,"));
                 let mut d = vec![format!("{me}d")];
                 d.extend(names.iter().cloned());
-                let default = format!("{{\n                let {}d = Def_{mg}_{n}(Volt_{mg} {{ env: self.env, t: VT_{mg} {{ drop: None, ..self.t }} }});\n                {tp}::{n}({})\n            }}", if s.recv == Recv::Mut { "mut " } else { "" }, d.join(", "));
+                let default = format!("{{\n                let {}d = Def_{mg}_{n}(Volt_{mg} {{ env: self.env, t: VT_{mg} {{ drop: None, ..self.t }} }});\n                {method}({})\n            }}", if s.recv == Recv::Mut { "mut " } else { "" }, d.join(", "));
                 let _ = write!(imp, "    {head} {{\n        match self.t.m_{n} {{\n            Some(f) => {{\n                let mut w = false;\n                match {asked} {{\n                    Some(v) => v,\n                    None => {default},\n                }}\n            }}\n            None => {default}\n        }}\n    }}\n");
             } else {
                 fields.push(format!("    m_{n}: {fty},"));
@@ -2879,7 +2926,7 @@ impl Lang for Rust {
     fn call(&self, _g: &Gen, module: &[String], s: &Sig, self_ty: Option<&TypeInfo>, recv: Option<&str>, args: &[String]) -> String {
         let args = args.join(", ");
         // a field of a handle's: read, or set to $a
-        if let (Some(r), Some(f), true) = (recv, &s.call, s.is_field()) {
+        if let (Some(r), Some(f), true) = (recv, &s.call, s.field) {
             return f.replace("$r", r).replace("$a", &args);
         }
         match (recv, self_ty) {
@@ -3046,14 +3093,14 @@ impl Lang for Rust {
                 let mut from = format!("fn from_{mg}(x: i64) -> {rp} {{\n    match x {{\n");
                 let mut to = format!("fn to_{mg}(x: &{rp}) -> i64 {{\n    match x {{\n");
                 for (n, x) in &vs {
-                    let n = raw(n);
+                    let (n, x) = (raw(n), tag(*x));
                     let _ = writeln!(from, "        {x} => {rp}::{n},");
                     let _ = writeln!(to, "        {rp}::{n} => {x},");
                 }
                 let first = vs.first().map_or(String::new(), |x| raw(&x.0));
                 let _ = write!(from, "        _ => {rp}::{first},\n    }}\n}}\n");
                 // a wildcard for #[non_exhaustive] enums (unreachable, and allowed, for the others)
-                let _ = write!(to, "        _ => {},\n    }}\n}}\n\n", vs.first().map_or(0, |x| x.1));
+                let _ = write!(to, "        _ => {},\n    }}\n}}\n\n", vs.first().map_or(0, |x| tag(x.1)));
                 out.push_str(&from);
                 out.push_str(&to);
             }
@@ -3198,7 +3245,7 @@ mod tests {
         assert_eq!(odd.types.len(), 1);
         assert_eq!(odd.types[0].variants, Some(vec![("Read".into(), 4), ("Write".into(), 5), ("All".into(), 4096)]));
         assert_eq!(odd.left_out, ["Odd (an enum whose A has a value bolt can't work out)"]);
-        let (_, volt) = g.write("the crate");
+        let (_, volt, _) = g.write("the crate");
         assert!(volt.contains("namespace shapes {") && volt.contains("attach fn new(static this: geom::shapes::Shape, n: str) -> geom::shapes::Shape") && volt.contains("val LIMIT: i32 = -3;"), "{volt}");
     }
 }

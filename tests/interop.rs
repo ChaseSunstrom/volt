@@ -3746,3 +3746,43 @@ fn cpp_cache_emptied() {
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
     }
 }
+
+/// tests/interop/odd/LANG: a small library with members Volt can't take, or takes only part of, each
+/// of which once kept the whole library out (or did worse). Run on both backends, as inventory's
+fn odd(lang: &str, args: &[&str], set: &[(&str, &Path)]) {
+    let e = Env::new(&format!("odd-{lang}"));
+    let dir = e.dir.join("odd");
+    copy_dir(&Path::new(ROOT).join("tests/interop/odd").join(lang), &dir);
+    let src = std::fs::read_to_string(dir.join("main.volt")).unwrap();
+    let want: String = src.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| format!("{l}\n")).collect();
+    for backend in ["c", "llvm"] {
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").args(args).args(["--backend", backend, "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std"));
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        c.envs(set.iter().copied());
+        assert_eq!(ok(c.output().unwrap(), "voltc run"), want, "use {lang} ({backend})");
+    }
+}
+
+#[test]
+fn odd_rust() {
+    odd("rust", &["--leak-check"], &[("RUSTUP_TOOLCHAIN", Path::new(&rust_toolchain()))]);
+}
+
+#[test]
+fn odd_zig() {
+    let Some(zig) = zig() else {
+        eprintln!("zig isn't installed: skipping use zig");
+        return;
+    };
+    odd("zig", &["--leak-check"], &[("ZIG", &zig)]);
+}
+
+#[test]
+fn odd_go() {
+    let Some(go) = local_tool("go", "version").filter(|_| !cfg!(all(windows, target_arch = "aarch64"))) else {
+        eprintln!("go isn't installed (or is on Windows arm64, see go_direct): skipping use go");
+        return;
+    };
+    odd("go", &[], &[("GO", &go)]);
+}
