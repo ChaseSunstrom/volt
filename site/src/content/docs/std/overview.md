@@ -13,7 +13,8 @@ and `std::string`), so a std of your own can replace it as long as it keeps thos
 Each file is wrapped in `namespace std`, and most declare a namespace of their own inside it. The
 parts that need an OS (files, processes, time, random bytes, networking and threads) have code for
 Linux, macOS, FreeBSD and Windows, 64-bit, on x86-64 and ARM64, picked with
-[`@cfg`](/volt/guide/comptime/#the-target):
+[`@cfg`](/volt/guide/comptime/#the-target). The tests run on all of them but FreeBSD, whose code they
+only compile:
 
 | Module | What it has |
 | --- | --- |
