@@ -121,8 +121,9 @@ fn clang_sysroot() -> std::string? {
 var c_view: std::vec<std::string> = {};
 var cxx_view: std::vec<std::string> = {};
 
-// compiler_view of $CXX (cxx) or $CC, found once a process, on Windows and Linux; nothing elsewhere. What
-// libclang parses with, and so what clang++ precompiles a module it reads with (module_pcm)
+// compiler_view of $CXX (cxx) or $CC, found once a process, on Windows and Linux; elsewhere only what the
+// command itself defines and includes (CXX="c++ -DNDEBUG"). What libclang parses with, and so what
+// clang++ precompiles a module it reads with (module_pcm)
 fn libclang_view(cxx: bool) -> std::vec<std::string> {
     var view: std::vec<std::string> = {};
     comptime if (@cfg("os", "windows") || @cfg("os", "linux")) {
@@ -136,6 +137,16 @@ fn libclang_view(cxx: bool) -> std::vec<std::string> {
                 c_view = compiler_view(false);
             }
             view = copy c_view;
+        }
+    } else {
+        var given: std::vec<str> = {};
+        if (cxx) {
+            cxx_command(&given);
+        } else {
+            c_command(&given);
+        }
+        for (f&) in preprocessor_flags(&given).items() {
+            put(&view, S(*f));
         }
     }
     return view;

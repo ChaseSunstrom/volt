@@ -3456,14 +3456,14 @@ fn cpp_cxx_flags() {
     if !cfg!(any(target_os = "macos", windows)) {
         assert_eq!(ok(run(None), "voltc run cpp_cxx_flags.volt"), "libstdc++ 1\n123\n");
     }
-    assert!(ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2").ends_with("+ 2\n123\n"));
-    let clang = common::llvm_tool("clang++");
-    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
-    if !probe.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped libc++: {clang} -stdlib=libc++ has no headers");
+    let defined = ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2");
+    assert!(defined.ends_with("+ 2\n123\n"), "with CXX=c++ -DFROM_CXX=2: {defined}");
+    let Some(cxx) = clang_libcxx() else {
+        eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers");
         return;
-    }
-    assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    };
+    assert_eq!(ok(run(Some(&format!("{cxx} -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    let clang = common::llvm_tool("clang++");
     // a C++ library named in place of the compiler's own is the only one read, not one of two
     if cfg!(target_os = "linux") {
         let said = Command::new(&clang).args(["-stdlib=libc++", "-E", "-v", "-x", "c++", "/dev/null"]).output().unwrap();
