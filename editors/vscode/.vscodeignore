@@ -4,3 +4,9 @@ tsconfig.json
 **/*.map
 *.vsix
 .vscode-test/**
+.gitignore
+node_modules/**/*.d.ts
+node_modules/**/*.d.mts
+node_modules/**/*.d.cts
+node_modules/**/README.md
+node_modules/**/eslint.config.js
