@@ -2918,9 +2918,16 @@ fn cpp_freestanding() {
             assert_eq!(ok(e.voltc_cxx(&["run", "cpp_freestanding.volt", "--backend", backend], Some(cxx)), "voltc run cpp_freestanding.volt"), want, "C++ without std or exceptions ({cxx}, {backend})");
         }
     }
-    // and with no C++ library to link (-nostdlib++): the wrappers bring new and delete, and the
-    // program needs no libstdc++
     if cfg!(target_os = "linux") {
+        // the headers are read with <exception>, which may have a type with a function's name that the
+        // wrappers' build lacks (macOS's union wait): here clang sees one and c++, which is gcc, doesn't
+        let dir = e.dir.join("fake");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("exception"), "#ifdef __clang__\n#include_next <exception>\nextern \"C\" { union wait { int w; }; int wait(int *); }\n#endif\n").unwrap();
+        let cxx = format!("c++ -nostdinc++ -fno-exceptions -isystem {}", dir.display());
+        assert_eq!(ok(e.voltc_cxx(&["run", "cpp_freestanding.volt"], Some(&cxx)), "voltc run cpp_freestanding.volt"), want, "a type only <exception> has");
+        // and with no C++ library to link (-nostdlib++): the wrappers bring new and delete, and the
+        // program needs no libstdc++
         for backend in ["c", "llvm"] {
             let exe = e.path(&format!("nolib_{backend}"));
             ok(e.voltc_cxx(&["build", "cpp_freestanding.volt", "--backend", backend, "-o", &exe], Some("c++ -nostdinc++ -nostdlib++ -fno-exceptions -fno-rtti")), "voltc build cpp_freestanding.volt");

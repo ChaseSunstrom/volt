@@ -8214,7 +8214,9 @@ val C_LIBRARY: str[66] = {
 };
 
 // the lines declaring the aliases of the hidden tags among the headers' (root), one an earlier import
-// found hidden with them
+// found hidden with them. The C++ unit has the ones its wrappers name: the headers are read with
+// <exception>, which has more of the C library (macOS's union wait) than a build without the C++
+// library does
 attach fn hide_tags(this: cpp_gen&, root: clang::CXCursor) -> std::vec<std::string> {
     var tags: std::map<str, str> = {};
     this.read_tags(root, "", &tags);
@@ -8225,7 +8227,16 @@ attach fn hide_tags(this: cpp_gen&, root: clang::CXCursor) -> std::vec<std::stri
     var out: std::vec<std::string> = {};
     for (h&) in hidden_tags.items() {
         val word = tags.get(h.name.as_str()) ?? continue;
-        put(&out, fmt3("typedef {} ::{} {};", S(*word), copy h.name, copy h.alias));
+        val line = fmt3("typedef {} ::{} {};\n", S(*word), copy h.name, copy h.alias);
+        var have = false;
+        for (n&) in this.c.cpp_decl_names.items() {
+            have = have || n.as_str() == h.alias.as_str();
+        }
+        if (!have) {
+            put(&this.c.cpp_decl_names, copy h.alias);
+            put(&this.c.cpp_decls, copy line);
+        }
+        put(&out, move line);
     }
     return out;
 }
@@ -9001,7 +9012,7 @@ attach fn cpp_args(this: checker&, s: str) -> std::vec<str> {
     return args;
 }
 
-// a line at the top of C++ unit `unit` (an #include, a hidden tag's alias), once
+// a line at the top of C++ unit `unit` (an #include), once
 attach fn cpp_include(this: checker&, line: std::string, unit: u32) -> void {
     for (i) in 0..this.cpp_includes.len {
         if (*this.cpp_includes.at(i) == line.as_str() && *this.cpp_include_unit.at(i) == unit) {
@@ -9137,10 +9148,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     }
     for (line&) in g.hide_tags(tu.root()).items() {
         src.append(line.as_str());
-        src.push('\n');
         base.append(line.as_str());
-        base.push('\n');
-        this.cpp_include(copy *line, unit);
     }
     g.inst_src = copy src;
     g.inst_args = copy args;
