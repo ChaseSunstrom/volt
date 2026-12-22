@@ -1045,7 +1045,8 @@ attach fn loop_expr(this: checker&, label: str?, b: block&, want: u32?, span: sp
     return this.finish_loop(nodes(this.ir.node(ir_kind::LOOP(body), VOID)), true, span, false);
 }
 
-// `while (cond) { ... }`; the condition may narrow an optional or pointer inside the body
+// `while (cond) { ... }`; the condition may narrow an optional or pointer inside the body. `while
+// (true)` ends only by a break, as loop does, so with none the code after it is never reached
 attach fn while_expr(this: checker&, label: str?, c: expr&, b: block&, span: span) -> compile_error!tval {
     val li = this.push_loop(label, false, false, null);
     val cont = this.cx.loops.at(li).cont ?? 0;
@@ -1083,11 +1084,18 @@ attach fn while_expr(this: checker&, label: str?, c: expr&, b: block&, span: spa
         }
         test = w.c;
     }
-    put(&round, this.ir.if_(this.ir.unary(unop_ir::NOT, test, BOOL), this.ir.goto_(brk_l), null));
+    var endless = false;
+    match (c.kind) {
+        .BOOL(b) => { endless = b; },
+        default => {},
+    }
+    if (!endless) {
+        put(&round, this.ir.if_(this.ir.unary(unop_ir::NOT, test, BOOL), this.ir.goto_(brk_l), null));
+    }
     put(&round, bc.c);
     put(&round, this.ir.label_at(cont));
     val body = this.ir.block(move round);
-    return this.finish_loop(nodes(this.ir.node(ir_kind::LOOP(body), VOID)), false, span, false);
+    return this.finish_loop(nodes(this.ir.node(ir_kind::LOOP(body), VOID)), endless, span, false);
 }
 
 // deleting the temporaries kept since mark (a while condition's), each if live, and marking them dead
