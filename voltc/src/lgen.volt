@@ -3901,6 +3901,30 @@ attach fn llvm_jit_module(this: checker&, g: lg&, init: str) -> std::string {
     return S("");
 }
 
+// what a module for the JIT doesn't define, marked as imported where the JIT's code can't reach any
+// address: LLVM compiles it for the small code model on Windows arm64, where such a name is read with
+// adrp, which spans 4 GB, and a DLL is further than that from the JIT's memory. An import is reached
+// through a pointer beside the code
+attach fn import_outside(this: lg&) -> void {
+    if (this.cc != callconv::WINARM64) {
+        return;
+    }
+    var x = llvm::LLVMGetFirstGlobal(this.m);
+    while (x != null) {
+        if (llvm::LLVMIsDeclaration(x) != 0 && llvm::LLVMIsThreadLocal(x) == 0) {
+            llvm::LLVMSetDLLStorageClass(x, llvm::LLVMDLLImportStorageClass);
+        }
+        x = llvm::LLVMGetNextGlobal(x);
+    }
+    var f = llvm::LLVMGetFirstFunction(this.m);
+    while (f != null) {
+        if (llvm::LLVMIsDeclaration(f) != 0 && llvm::LLVMGetIntrinsicID(f) == 0) {
+            llvm::LLVMSetDLLStorageClass(f, llvm::LLVMDLLImportStorageClass);
+        }
+        f = llvm::LLVMGetNextFunction(f);
+    }
+}
+
 // the runtime as a C unit for an LLVM-built program (or, with `runtime` off, a library): the
 // prelude's helpers as weak definitions, so any mix of LLVM and C-backend units links. A program's
 // own runtime is strong on Windows: GNU ld for PE leaves the program object's references to another
