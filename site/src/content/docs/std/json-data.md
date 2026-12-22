@@ -89,8 +89,8 @@ fn main() -> void {
 ```
 
 A struct or enum that derives json (`@attributes([@derive(json)])`) builds its own value with
-`to_json()`: a struct is an object with a member for each field (see
-[Derive](/volt/guide/comptime/#derive)).
+`to_json()`: a struct is an object with a member for each field, and a tuple or a fixed array in it is
+an array (see [Derive](/volt/guide/comptime/#derive)).
 
 `T::from_json(v)` reads one back: a struct's fields from the members of the same names (others are
 ignored), where a member that isn't there leaves the field's default (null for an optional), and an

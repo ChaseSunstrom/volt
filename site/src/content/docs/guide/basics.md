@@ -66,9 +66,8 @@ Besides the standard sizes, an integer can have any width from 1 to 128 bits: `u
 - A literal out of its range is an error. `+`, `-` and `*` that overflow it stop a debug build
   (`integer overflow`) and wrap at it in a release build; `+%`, `-%` and `*%` always wrap at it.
 - A narrower one converts to a wider one by itself, and `@cast` truncates or extends to the width.
-- It prints and compares, and `@typeinfo(u24).short_name` is `"u24"`. (std has no
-  [`hash`](/volt/std/collections/#comparing-values-eq-cmp-and-hash) for these widths: cast a map's key to a standard
-  one.)
+- It prints, compares and [hashes](/volt/std/collections/#comparing-values-eq-cmp-and-hash), and
+  `@typeinfo(u24).short_name` is `"u24"`.
 
 Each is held in the next standard size up (`@sizeof(u24)` is 4, `@sizeof(i100)` is 16), and an
 operation costs an extra instruction or two to wrap the value to its width.

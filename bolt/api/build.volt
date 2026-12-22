@@ -57,7 +57,8 @@ public fn link_c(name: str) -> void {
 }
 
 // one more argument for the C compiler when linking every executable: -I/-L/-D flags, a library (a
-// relative path in it is the package's). Steps see them all (with link_c's and c_source's) in $BOLT_CC_ARGS, one per line
+// relative path in it is the package's). Steps see them all (with link_c's and c_source's) in
+// $BOLT_CC_ARGS, one per line
 public fn cc_arg(arg: str) -> void {
     check(arg);
     std::io::println("@bolt\tcc_arg\t{}", arg);

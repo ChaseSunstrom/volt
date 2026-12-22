@@ -395,13 +395,22 @@ namespace math {
 <T: type>
 public attach fn max_value(static this: T) -> T {
     val zero: T = 0;
-    val one: T = 1;
-    if (std::math::signed<T>()) {
-        // 2^(bits-2) twice, less one: 2^(bits-1) - 1 without shifting into the sign bit
-        val half = one << (@sizeof(T) * 8 - 2);
-        return half - one + half;
+    comptime match (@typeinfo(T).kind) {
+        .INT(k) => {
+            // (by the type's own width: an i7 is kept in 8 bits)
+            comptime if (k.0 && k.1 == 1) {
+                return zero; // an i1 is 0 or -1
+            } else if (k.0) {
+                // 2^(bits-2) twice, less one: 2^(bits-1) - 1 without shifting into the sign bit
+                val one: T = 1;
+                val half = one << (k.1 - 2);
+                return half - one + half;
+            } else {
+                return zero -% 1;
+            }
+        },
+        default => { @compile_error("max_value is for integer types"); },
     }
-    return zero -% one;
 }
 
 // the smallest value of integer type T: i32::min_value()
@@ -409,7 +418,7 @@ public attach fn max_value(static this: T) -> T {
 public attach fn min_value(static this: T) -> T {
     val zero: T = 0;
     if (std::math::signed<T>()) {
-        return zero - T::max_value() - 1;
+        return ~T::max_value(); // one below -max
     }
     return zero;
 }

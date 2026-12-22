@@ -158,7 +158,7 @@ namespace html {
                 // {{{path}}}
                 val close = find_from(src, "}}}", open + 3) ?? return failed(template_error::SYNTAX, where_of(src, open, open + 3).as_str(), "no }}} after it");
                 val w = where_of(src, open, close + 3);
-                out.push(node::RAW({ path: try path_in(src[open + 3..close], w.as_str()), at: copy w })) catch @panic("out of memory");
+                out.push(node::RAW({ path: try path_in(src[open + 3..close].trim(), w.as_str()), at: copy w })) catch @panic("out of memory");
                 *at = close + 3;
                 continue;
             }
@@ -398,7 +398,7 @@ namespace html {
             val end = c + close.len;
             val w = "line " + ct_num(line) + ": " + src[open..end];
             if (raw) {
-                ct_slot(T, blocks, src[open + 3..c], w);
+                ct_slot(T, blocks, ct_trim(src[open + 3..c]), w);
             } else {
                 val tag = ct_trim(src[open + 2..c]);
                 if (tag == "end") {

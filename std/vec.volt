@@ -231,7 +231,7 @@ public attach fn dedup(this: std::vec<T, A>&) -> void {
     }
     var w: usize = 1; // elements kept so far, at the front
     for (r) in 1..xs.len {
-        if (xs[r].eq(&xs[w - 1])) {
+        if ((&xs[r]).eq(&xs[w - 1])) {
             val dropped = @read(&xs[r]); // deleted here
         } else {
             if (r != w) {

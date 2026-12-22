@@ -31,14 +31,19 @@ What std has already:
 
 | Type | `eq` | `cmp` | `hash` |
 | --- | --- | --- | --- |
-| `i8` to `i64`, `u8` to `u64`, `isize`, `usize` | yes | yes | yes |
-| other integers (`i128`, `u128`, `u24`...), floats | yes | yes | no |
-| pointers, by address | yes | `sort` only | no |
+| integers of any width | yes | yes | yes |
+| floats | yes | yes | no |
+| pointers, by address | yes | yes | yes |
 | `str`, `std::string` | yes | yes | yes |
 | `bool` | yes | no | yes |
 | optionals and vecs | by what they hold | no | by what they hold |
 | slices | by what they hold | no | no |
-| your structs and enums | attached or derived (an enum without payloads has it) | attached | attached or derived |
+| tuples and fixed arrays | by what they hold | by the first element that differs | by what they hold |
+| enums whose variants hold nothing | yes | attached | yes |
+| your structs and other enums | attached or derived | attached | attached or derived |
+
+So `std::map<(i32, i32), str>` works. Floats have no `hash`: `0.0 == -0.0` though their bits differ, and
+a NaN isn't equal to itself, so it couldn't be found again.
 
 `@derive(eq, hash)` writes the two that make a struct or an enum a map's key (see
 [Derive](/volt/guide/comptime/#derive)). Attach your own where the meaning is yours, as an order is;
@@ -76,7 +81,7 @@ can define them differently.
 The algorithms work on any `T[..]`, so on arrays (`a[..]`) and vecs (`v.items()`) alike. `sort` is
 stable: equal elements keep their order. `sort_by` takes a comparison instead of `cmp`. Past 16
 elements both take scratch room for the elements from an optional allocator argument, and `sort`
-puts 256 integers or more in order by radix, with no compares at all.
+puts 256 or more integers of up to 64 bits in order by radix, with no compares at all.
 
 ```volt
 use std::io;
