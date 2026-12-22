@@ -405,6 +405,8 @@ attach fn shape_of(this: bind&, t: u32) -> shape? {
                     this.shape_of(this.c.t.intern(tyk::REF(x))) ?? return null;
                     return shape::OPT(x);
                 },
+                // (what E!T? is: an optional E!T. Neither it nor E!(T?) crosses)
+                .RESULT(e, y) => { return this.no_form(t); },
                 default => {},
             }
             if (this.c.niche(x)) {
@@ -7252,6 +7254,15 @@ attach fn cs_ty(this: bind&, t: u32) -> std::string {
                 // a slice of slices: an array of arrays
                 .SLICE(y) => { return this.cs_arr(t); },
                 .STRUCT(st) => { return fmt("Span<{}>", this.local(this.c.si(st).name)); },
+                // optional text, or structs with text (as a list of them is taken)
+                .OPT(y) => {
+                    if (this.in_ty(y) == STR) {
+                        return S("IEnumerable<string?>");
+                    }
+                    if (this.holds_str(y)) {
+                        return fmt("Span<{}>", this.cs_elem(x));
+                    }
+                },
                 default => {},
             }
             return fmt("Span<{}>", this.cs_raw(x));
@@ -7508,6 +7519,14 @@ attach fn cs_arg_of(this: bind&, t: u32, name0: str, a: cs_arg&) -> void {
                 return;
             }
             a.decl = fmt2("{}? {}", this.cs_elem(x), S(name));
+            if (this.holds_str(x)) {
+                // its text lent for the call
+                val k = fmt("{}_k", S(name0));
+                a.open = fmt("var {} = new VoltKeep();\ntry {{\n", copy k);
+                a.pass = this.cs_opt_text(x, name, k.as_str());
+                a.close = fmt("}}\nfinally {{\n    {}.Free();\n}}\n", copy k);
+                return;
+            }
             a.pass = fmt3("new {} {{ value = {}, has = (byte)({}.HasValue ? 1 : 0) }}", this.made_name("opt", x, true), this.cs_give(x, fmt("{}.GetValueOrDefault()", S(name)).as_str()), S(name));
         },
         .HANDLE(s) => {
@@ -7617,6 +7636,15 @@ attach fn cs_array(this: bind&, t: u32, done: std::vec<u32>&, out: std::string&)
     }
 }
 
+// optional v (text, or a struct x with text) as C's optional, its text in what keep holds
+attach fn cs_opt_text(this: bind&, x: u32, v: str, keep: str) -> std::string {
+    val on = this.made_name("opt", x, true);
+    if (x == STR) {
+        return fmt4("({} != null ? new {} {{ value = {}.Str({}), has = 1 }} : default)", S(v), copy on, S(keep), S(v));
+    }
+    return fmt4("({}.HasValue ? new {} {{ value = {}.Value.ToC({}), has = 1 }} : default)", S(v), copy on, S(v), S(keep));
+}
+
 // a slice of text or handles, or a list, as C# passes it (true when t is one): from any IEnumerable,
 // gathered for the call (text copied, handles lent; a list's handles are given up)
 attach fn cs_elems(this: bind&, t: u32, name0: str, name: str, a: cs_arg&) -> bool {
@@ -7632,32 +7660,49 @@ attach fn cs_elems(this: bind&, t: u32, name0: str, name: str, a: cs_arg&) -> bo
     }
     val v = this.view_of(elem);
     val h = this.handle_of(elem);
+    // structs with text (or optional ones, or optional text): C copies, their text lent for the call;
+    // what Volt wrote comes back (a slice's)
+    var one: std::string = {}; // element i's C form
+    var many = given;          // is what's passed any IEnumerable?
+    val k = fmt("{}_k", S(name0));
+    var src = S(name);
     match (this.shape_of(elem) ?? shape::VOID) {
         .STRUCT(st) => {
             if (this.holds_str(elem)) {
-                // C copies, their text lent for the call; what Volt wrote comes back (a slice's)
-                val own = this.local(this.c.si(st).name);
-                a.decl = fmt2("{} {}", this.cs_ty(t), S(name));
-                a.pass = fmt3("new {} {{ ptr = {}_p, len = (nuint){}_v.Length }}", this.made_name("slice", v, true), S(name0), S(name0));
-                // (a list's are any IEnumerable: an array of them first)
-                var src = S(name);
-                var arr: std::string = {};
-                if (given) {
+                if (many) {
                     src = fmt("{}_a", S(name0));
-                    arr = fmt2("var {}_a = {}.ToArray();\n", S(name0), S(name));
                 }
-                a.open = fmt5("var {}_k = new VoltKeep();\ntry {{\n{}var {}_v = new {}_c[{}.Length];\n", S(name0), move arr, S(name0), copy own, copy src);
-                a.open.append(fmt4("for (var i = 0; i < {}.Length; i++)\n{{\n    {}_v[i] = {}[i].ToC({}_k);\n}}\n", copy src, S(name0), copy src, S(name0)).as_str());
-                a.open.append(fmt3("fixed ({}_c* {}_p = {}_v) {{\n", copy own, S(name0), S(name0)).as_str());
-                a.close = S("}\n");
-                if (!given) {
-                    a.close.append(fmt4("for (var i = 0; i < {}.Length; i++)\n{{\n    {}[i] = {}.FromC({}_v[i]);\n}}\n", S(name), S(name), copy own, S(name0)).as_str());
+                one = fmt2("{}[i].ToC({})", copy src, copy k);
+            }
+        },
+        .OPT(y) => {
+            if (this.in_ty(y) == STR || this.holds_str(y)) {
+                many = many || this.in_ty(y) == STR;
+                if (many) {
+                    src = fmt("{}_a", S(name0));
                 }
-                a.close.append(fmt("}}\nfinally {{\n    {}_k.Free();\n}}\n", S(name0)).as_str());
-                return true;
+                one = this.cs_opt_text(this.in_ty(y), fmt("{}[i]", copy src).as_str(), k.as_str());
             }
         },
         default => {},
+    }
+    if (one.len() > 0) {
+        val raw = this.cs_raw(v);
+        a.decl = fmt2("{} {}", this.cs_ty(t), S(name));
+        a.pass = fmt3("new {} {{ ptr = {}_p, len = (nuint){}_v.Length }}", this.made_name("slice", v, true), S(name0), S(name0));
+        a.open = fmt("var {} = new VoltKeep();\ntry {{\n", copy k);
+        if (many) {
+            a.open.append(fmt2("var {} = {}.ToArray();\n", copy src, S(name)).as_str());
+        }
+        a.open.append(fmt3("var {}_v = new {}[{}.Length];\n", S(name0), copy raw, copy src).as_str());
+        a.open.append(fmt3("for (var i = 0; i < {}.Length; i++)\n{{\n    {}_v[i] = {};\n}}\n", copy src, S(name0), move one).as_str());
+        a.open.append(fmt3("fixed ({}* {}_p = {}_v) {{\n", move raw, S(name0), S(name0)).as_str());
+        a.close = S("}\n");
+        if (!many) {
+            a.close.append(fmt3("for (var i = 0; i < {}.Length; i++)\n{{\n    {}[i] = {};\n}}\n", S(name), S(name), this.cs_value(elem, fmt("{}_v[i]", S(name0)).as_str())).as_str());
+        }
+        a.close.append(fmt("}}\nfinally {{\n    {}.Free();\n}}\n", copy k).as_str());
+        return true;
     }
     if (!given && v != STR && h == null) {
         // a slice of what C holds as it is: a Span
@@ -10130,7 +10175,13 @@ attach fn go_field_from_c(this: bind&, t: u32, v: str) -> std::string {
 // the Go expression converting Go value v (of plain type t, or a str lent for the call) to C
 attach fn go_to_c(this: bind&, t: u32, v: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
-        .STRUCT(s) => { return fmt("{}.c()", S(v)); },
+        .STRUCT(s) => {
+            // (*p's method is p's)
+            if (starts_with(v, "*")) {
+                return fmt("{}.c()", S(v[1..v.len]));
+            }
+            return fmt("{}.c()", S(v));
+        },
         .ARRAY(e, n) => {
             if (has_u32(&this.arrays, t)) {
                 return fmt2("{}ToC({})", this.made_name("array", t, true), S(v));
@@ -10540,13 +10591,19 @@ attach fn go_back(this: bind&, e: u32, v: str, c: str, k: u32) -> std::string {
     return out;
 }
 
-// does an export fn take text in a slice of slices (pinned for the call, see pinnedStr)?
+// does an export fn take text in a slice of slices or of optionals (pinned for the call, see
+// pinnedStr)?
 attach fn go_nested_strs(this: bind&) -> bool {
     for (i&) in this.exports().items() {
         for (p&) in this.c.fi(*i).params.items() {
             match (this.shape_of(p.ty) ?? shape::VOID) {
                 .SLICE(x) => {
                     if (this.go_strs_in(this.slice_elem(p.ty))) {
+                        return true;
+                    }
+                },
+                .LIST(x) => {
+                    if (this.go_strs_in(this.list_elem(p.ty))) {
                         return true;
                     }
                 },
@@ -10557,13 +10614,14 @@ attach fn go_nested_strs(this: bind&) -> bool {
     return false;
 }
 
-// is t a slice with text at its bottom?
+// is t a slice with text at its bottom, or an optional of text?
 attach fn go_strs_in(this: bind&, t: u32) -> bool {
     match (this.shape_of(t) ?? shape::VOID) {
         .SLICE(x) => {
             val e = this.slice_elem(t);
             return this.in_ty(e) == STR || this.go_strs_in(e);
         },
+        .OPT(x) => { return this.in_ty(x) == STR; },
         default => { return false; },
     }
 }
@@ -10628,8 +10686,18 @@ attach fn go_slice_arg(this: bind&, x: u32, given: bool, name: str, a: go_arg&) 
         .OPT(v) => {
             // optionals: a C copy, and what Volt wrote comes back (a value, or nil for none)
             val on = this.made_name("opt", v, false);
-            a.before = fmt4("{}_c := make([]C.{}, len({})+1)\nfor i, v := range {} {{\n", copy n, copy on, copy n, copy n);
-            a.before.append(fmt3("    if v != nil {{\n        {}_c[i] = C.{}{{value: {}, has: true}}\n    }}\n}}\n", copy n, copy on, this.go_to_c(v, "*v")).as_str());
+            // (text pinned where it is for the call, as a struct's below)
+            var one = this.go_to_c(v, "*v");
+            if (this.holds_str(v)) {
+                a.before = fmt2("var {}_pin runtime.Pinner\ndefer {}_pin.Unpin()\n", copy n, copy n);
+                if (v == STR) {
+                    one = fmt("pinnedStr(&{}_pin)(*v)", copy n);
+                } else {
+                    one = fmt("v.cWith(pinnedStr(&{}_pin))", copy n);
+                }
+            }
+            a.before.append(fmt4("{}_c := make([]C.{}, len({})+1)\nfor i, v := range {} {{\n", copy n, copy on, copy n, copy n).as_str());
+            a.before.append(fmt3("    if v != nil {{\n        {}_c[i] = C.{}{{value: {}, has: true}}\n    }}\n}}\n", copy n, copy on, move one).as_str());
             a.after = fmt3("for i := range {} {{\n    if {}_c[i].has {{\n        v := {}\n", copy n, copy n, this.go_from_c(v, fmt("{}_c[i].value", copy n).as_str()));
             a.after.append(fmt2("        {}[i] = &v\n    }} else {{\n        {}[i] = nil\n    }}\n}}\n", copy n, copy n).as_str());
             return;
@@ -14795,7 +14863,7 @@ attach fn dart_arg_of(this: bind&, t: u32, name0: str, a: dart_arg&) -> compile_
                 a.pre = fmt3("final ${} = Struct.create<{}>()..has = {} != null;\n", S(n), this.made_name("opt", STR, true), S(n));
                 a.pre.append(fmt3("if ({} != null) {{\n  ${}.value = call$.str({});\n}}\n", S(n), S(n), S(n)).as_str());
             } else {
-                a.pre = fmt3("final ${} = {}.of({});\n", S(n), this.made_name("opt", x, true), S(n));
+                a.pre = fmt4("final ${} = {}.of({}{});\n", S(n), this.made_name("opt", x, true), S(n), this.dart_opt_str(x));
             }
         },
         .HANDLE(s) => {
@@ -14908,6 +14976,14 @@ attach fn dart_back(this: bind&, e: u32, src: str, c: str, k: u32) -> std::strin
     return out;
 }
 
+// what opt_T.of takes after an optional struct x of a call's: its text goes in the call's memory
+attach fn dart_opt_str(this: bind&, x: u32) -> std::string {
+    if (this.holds_str(x)) {
+        return S(", call$.str");
+    }
+    return S("");
+}
+
 // a slice's or a list's elements (e, each as C sees it, see view_of) from a Dart List, in memory the
 // call holds: text copied, handles lent (a list's given up), optionals as their structs; what Volt
 // writes into a slice of plain values comes back
@@ -14955,7 +15031,7 @@ attach fn dart_elems(this: bind&, e: u32, given: bool, n: str, a: dart_arg&) -> 
                     fill = fmt2("final x$ = {}[i$];\n(${}$p + i$).ref.has = x$ != null;\nif (x$ != null) {{\n", S(n), S(n));
                     fill.append(fmt("  (${}$p + i$).ref.value = call$.str(x$);\n}\n", S(n)).as_str());
                 } else {
-                    fill = fmt3("(${}$p + i$).ref = {}.of({}[i$]);\n", S(n), this.made_name("opt", x, true), S(n));
+                    fill = fmt4("(${}$p + i$).ref = {}.of({}[i$]{});\n", S(n), this.made_name("opt", x, true), S(n), this.dart_opt_str(x));
                     match (this.shape_of(x) ?? shape::VOID) {
                         .STRUCT(s) => {},
                         default => { back = !given; },
@@ -15537,8 +15613,15 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
         out.append(fmt2("\n/// a Volt optional: has says whether value is there\nfinal class {} extends Struct {{\n{}  @Bool()\n  external bool has;\n", copy on, this.dart_field(*x, "value")).as_str());
         if (this.simple_value(*x)) {
             // so a T? is one (a parameter, a list's element, a callback's result)
-            out.append(fmt3("\n  factory {}.of({}? v) {{\n    final o = Struct.create<{}>()..has = v != null;\n", copy on, this.dart_ty(*x), copy on).as_str());
-            out.append(fmt("    if (v != null) {{\n      o.value = {};\n    }}\n    return o;\n  }}\n", this.dart_in(*x, "v")).as_str());
+            // (str: what puts a struct's text in C's memory)
+            var str = S("");
+            var set = this.dart_in(*x, "v");
+            if (this.holds_str(*x)) {
+                str = S(", VoltStr Function(String) str$");
+                set = S("v._c(str$)");
+            }
+            out.append(fmt4("\n  factory {}.of({}? v{}) {{\n    final o = Struct.create<{}>()..has = v != null;\n", copy on, this.dart_ty(*x), move str, copy on).as_str());
+            out.append(fmt("    if (v != null) {{\n      o.value = {};\n    }}\n    return o;\n  }}\n", move set).as_str());
         }
         out.append("}\n");
     }
@@ -16009,6 +16092,13 @@ attach fn swift_opt_in(this: bind&, x: u32, v: str) -> std::string {
     return fmt3("{}(value: {}, has: {} != nil)", this.made_name("opt", x, false), move value, S(v));
 }
 
+// optional struct v (of struct x, which holds text) as C's optional, its text what voltWithStrs lent
+// as NAME_t, taken in order (NAME_i counts)
+attach fn swift_opt_text(this: bind&, x: u32, v: str, name: str) -> std::string {
+    var value = fmt4("{}?.voltC {{ _ in {}_i += 1; return {}_t[{}_i - 1] }} ?? .init()", S(v), S(name), S(name), S(name));
+    return fmt3("{}(value: {}, has: {} != nil)", this.made_name("opt", x, false), move value, S(v));
+}
+
 // C's optional v (of plain value x) as Swift's T?
 attach fn swift_opt_out(this: bind&, x: u32, v: str) -> std::string {
     return fmt2("{}.has ? {} : nil", S(v), this.swift_out(x, fmt("{}.value", S(v)).as_str()));
@@ -16145,6 +16235,10 @@ attach fn swift_arg_of(this: bind&, t: u32, name0: str, a: swift_arg&, cb: bool)
             if (this.in_ty(x) == STR) {
                 this.swift_scope(a, fmt3("voltWithStrs([{}]) {{ {}_v, {}_h in", S(n), S(name0), S(name0)), {});
                 a.pass = fmt3("{}(value: {}_v[0], has: {}_h[0])", this.c_prim(this.in_ty(t), false), S(name0), S(name0));
+            } else if (this.holds_str(x)) {
+                // (its text lent for the call)
+                this.swift_scope(a, fmt2("voltWithStrs({}?.voltStrs ?? []) {{ {}_t, _ in", S(n), S(name0)), fmt("var {}_i = 0\n", S(name0)));
+                a.pass = this.swift_opt_text(x, n, name0);
             } else if (this.simple_value(x)) {
                 a.pass = this.swift_opt_in(x, n);
             } else {
@@ -16344,6 +16438,17 @@ attach fn swift_elems(this: bind&, e: u32, list: bool, n: str, name0: str, ct: s
         .OPT(x) => {
             if (this.swift_is_str(x)) {
                 this.swift_scope(a, fmt3("voltWithStrs({}) {{ {}_s, {}_h in", S(n), S(name0), S(name0)), fmt4("var {}_v = zip({}_s, {}_h).map {{ {}(value: $0, has: $1) }}\n", S(name0), S(name0), S(name0), this.c_prim(e, false)));
+                this.swift_scope(a, move buf, {});
+                a.pass = copy sl;
+                return;
+            }
+            if (this.holds_str(x)) {
+                // the elements' text lent for the call; what Volt wrote comes back, its text copied
+                var inside = fmt4("var {}_i = 0\nvar {}_v = {}.map {{ x in {} }}\n", S(name0), S(name0), S(n), this.swift_opt_text(x, "x", name0));
+                if (!list) {
+                    inside.append(fmt3("defer {{\n    {} = {}_v.map {{ {} }}\n}}\n", S(n), S(name0), this.swift_opt_out(x, "$0")).as_str());
+                }
+                this.swift_scope(a, fmt2("voltWithStrs({}.flatMap {{ $0?.voltStrs ?? [] }}) {{ {}_t, _ in", S(n), S(name0)), move inside);
                 this.swift_scope(a, move buf, {});
                 a.pass = copy sl;
                 return;
@@ -19109,7 +19214,7 @@ attach fn rb_arg_of(this: bind&, t: u32, v: str, c: str, what: str, a: rb_arg&) 
                 inner = fmt4("{}.value.ptr = (const uint8_t *)vr_str({}, &{}.value.len, &{}_keep, ", S(c), S(v), S(c), S(c));
                 inner.append(fmt("{});", S(what)).as_str());
                 a.done = fmt("RB_GC_GUARD({}_keep);", S(c));
-            } else if (this.node_simple(x)) {
+            } else if (this.node_simple(x) || this.node_plain_struct(x)) {
                 inner = this.rb_get(x, v, fmt("{}.value", S(c)).as_str(), what);
             } else {
                 return fail(NO_SPAN, fmt("an optional {} can't come from Ruby", this.c.ty_name(x)));

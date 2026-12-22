@@ -92,6 +92,9 @@ def lists():
     print("close_if", s.close_if(c), s.close_if(None))
     print("close_all", s.close_all(both))
     print("some", s.count_some([1, None, 3]))
+    pier = s.stop("pier", 4)
+    after = s.stop_after(pier, 3)
+    print("stop", after.name, after.at, int(s.stop_after(None, 3) is None), "total", s.stops_total([pier, None, pier]))
     print("rows", s.total_rows([[1, 2], [3]]))
     print("arrays", *s.rotated([11, 12, 13]), *s.swapped([1.5, 2.5]), *s.bumped([1, 2, 3]))
     class Tg(s.tagged):

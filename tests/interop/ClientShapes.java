@@ -143,6 +143,10 @@ public class ClientShapes {
         System.out.println("close_if " + c1 + " " + shapelib.close_if(null));
         System.out.println("close_all " + shapelib.close_all(ab));
         System.out.println("some " + shapelib.count_some(new Long[] {1L, null, 3L}));
+        var pier = new shapelib.stop("pier", 4);
+        var next = shapelib.stop_after(pier, 3);
+        int none = shapelib.stop_after(null, 3) == null ? 1 : 0;
+        System.out.println("stop " + next.name + " " + next.at + " " + none + " total " + shapelib.stops_total(new shapelib.stop[] {pier, null, pier}));
         System.out.println("rows " + shapelib.total_rows(new long[][] {{1, 2}, {3}}));
         long[] rot = shapelib.rotated(new long[] {11, 12, 13});
         double[] sw = shapelib.swapped(new double[] {1.5, 2.5});

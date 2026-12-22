@@ -222,6 +222,9 @@ static void Lists()
     // given to Volt: a and b let their handles go
     Console.WriteLine($"close_all {Api.close_all(both)}");
     Console.WriteLine($"some {Api.count_some(new opt_i64[] { 1, null, 3 })}");
+    var pier = new stop { name = "pier", at = 4 };
+    stop next = Api.stop_after(pier, 3)!.Value;
+    Console.WriteLine($"stop {next.name} {next.at} {(Api.stop_after(null, 3) == null ? 1 : 0)} total {Api.stops_total(new stop?[] { pier, null, pier })}");
     Console.WriteLine($"rows {Api.total_rows(new long[][] { new long[] { 1, 2 }, new long[] { 3 } })}");
     long[] rot = Api.rotated(new long[] { 11, 12, 13 });
     double[] sw = Api.swapped(new double[] { 1.5, 2.5 });

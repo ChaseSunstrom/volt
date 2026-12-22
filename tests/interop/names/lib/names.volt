@@ -179,6 +179,14 @@ export fn names_list(xs: i32[..]) -> std::vec<i32> {
     return v;
 }
 export fn names_each(f: fn(event, str) -> lambda) -> lambda { return f({ at: 1, kind: lambda::on }, "é"); }
+// optionals: structs with text and without
+export fn names_maybe(r: record?, e: event?) -> record? {
+    if (e != null) {
+        return null;
+    }
+    return r;
+}
+export fn names_maybes(rs: record?[..], es: event?[..]) -> usize { return rs.len + es.len; }
 // parameters and types of one name, and functions named like what the wrappers call
 export fn names_params(range: range, event: event, size: size, lambda: lambda, record: record, session: session&) -> range {
     if (lambda == lambda::on && record.id == 1 && session.count == 0 && event.at == 0) {
