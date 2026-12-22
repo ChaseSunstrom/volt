@@ -1264,6 +1264,7 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
                 }
             }
             if (this.is("{")) {
+                val body = this.i;
                 if (!this.enumerators(tag)) {
                     return null;
                 }
@@ -1286,9 +1287,7 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
                         }
                     }
                 }
-                for (k) in at_enum..to {
-                    e.small = e.small || is_id(&this.t[k], "packed") || is_id(&this.t[k], "__packed__");
-                }
+                e.small = says_packed(this.t[at_enum..body]) || says_packed(this.t[this.i..to]);
             }
             base = ctype::ENUM(tag);
             continue;
@@ -1392,6 +1391,22 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
         return ctype::PRIM("u64");
     }
     return ctype::PRIM("i64");
+}
+
+// is packed among t's attributes: __attribute__((packed)), [[gnu::packed]]? (Any other packed is a
+// name of the header's)
+fn says_packed(t: ctok[..]) -> bool {
+    var depth: i32 = 0;
+    for (k&) in t {
+        if (is_p(k, "(") || is_p(k, "[")) {
+            depth += 1;
+        } else if (is_p(k, ")") || is_p(k, "]")) {
+            depth -= 1;
+        } else if (depth == 2 && (is_id(k, "packed") || is_id(k, "__packed__"))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // `{ int a; char b[4]; ... }` of struct or union `tag`. A bitfield or a member Volt can't read
