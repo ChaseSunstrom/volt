@@ -13,7 +13,8 @@ compiles the sources with `javac`, asks the JVM what the classes export, and wri
 them through JNI. The JVM starts the first time Java is called.
 
 It needs a JDK: `$JAVA_HOME`, else the one whose `javac` is on the PATH (for `javac` and its
-`jni.h`). The program links its `libjvm` with an rpath to it.
+`jni.h`). The program links its `libjvm` with an rpath to it; on Windows it loads
+`jvm.dll` from the JDK it was built with.
 
 ```volt ignore
 use std::io;
@@ -60,7 +61,8 @@ prints the generated declarations, with those in a comment.
 
 The `interop/java` package (in the repository) starts a Java VM inside a Volt program through JNI's
 invocation API, for calls made by hand. Its build file finds the JDK at `$JAVA_HOME` (or the one
-whose `java` is on the PATH) and links `libjvm` with an rpath to it.
+whose `java` is on the PATH) and links `libjvm` with an rpath to it; on Windows, which has none, put
+the JDK's `bin\server` on the PATH.
 
 ```toml
 # bolt.toml

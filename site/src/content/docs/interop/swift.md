@@ -53,7 +53,7 @@ toolchain.
 | an enum without associated values | a Volt enum; an `Int` enum keeps its raw values when they're literals |
 | `init(...)`, and the memberwise and empty inits Swift writes itself | `T::new(...)`; a second `T::new_<its first label>(...)` |
 | a method, `mutating` or not, a `static func` (an `extension`'s too) | a method; `T::f(...)` |
-| a computed property, or a class's stored one | a method without arguments: `p.length()`; a getter that `throws` gives `swift_error!T` |
+| a computed property, a class's stored one, or one of a struct that's a handle | a method without arguments: `p.length()`; a getter that `throws` gives `swift_error!T` |
 | a top-level `let` of a number, `Bool` or string | a `val` |
 | overloads (`describe(_: Int)`, `describe(_: Double)`) | Volt overloads; ones whose Volt types are the same (Swift's labels alone differ: `move(by:)`, `move(to:)`) are each named for their labels, `move_by` and `move_to` |
 | an `async` func, init or getter | what it gives: the shim runs it in a detached task and waits for it |

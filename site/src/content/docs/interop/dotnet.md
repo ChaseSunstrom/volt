@@ -32,7 +32,7 @@ fn main() -> void {
 
 | .NET | Volt |
 | --- | --- |
-| a class, interface or static class | a handle: .NET's collector keeps the object while Volt holds it, and a copy refers to the same object |
+| a class, interface or static class | a handle: .NET's collector keeps the object while Volt holds it, and a copy refers to the same object; `is_null()` for a `null` one |
 | a struct whose fields are all public, settable numbers, `bool`s, enums or such structs | a Volt struct with those fields, passed by value |
 | any other struct | a handle |
 | `new T(...)` | `T::new(...)`, one per public constructor |
