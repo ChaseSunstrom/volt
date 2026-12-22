@@ -17,7 +17,7 @@ per function saying where it was declared. `voltc emit-c app.volt -o out/` write
 | File | What's in it |
 | --- | --- |
 | `volt.h` | the prelude, and every type and function declaration |
-| `NAME.c` | one per Volt source file: its functions |
+| `NAME.c` | one per Volt source file: its functions (`std_fmt.c` for std's `fmt.volt`) |
 | `glue.c` | generated helpers (deleting and copying values, error names), when there are any |
 | `runtime.c` | the small runtime: the allocator wrapper and argv |
 | `program.c` | includes them all, so `cc out/program.c` builds the program |
@@ -62,9 +62,9 @@ operator or cast where the type is native. `--cc -DVOLT_SOFT_F128` takes the sof
 The LLVM backend generates native code through LLVM's C API, with no C compiler in between (`cc`
 still links the program and compiles the tiny C runtime). `voltc emit-llvm` prints the IR.
 
-It's the default on x86-64 and aarch64 (Linux, macOS, FreeBSD). It lowers Windows x64's calling
-convention too, but C stays the default there until voltc itself runs on Windows; `--backend c` or
-`--backend llvm` chooses either way. C's `static inline` functions from headers are reached through
+It's the default on x86-64 and aarch64 (Linux, macOS, FreeBSD). On Windows it works too, and the
+test suite runs through it there, but C is the default; `--backend c` or `--backend llvm` chooses
+either way. C's `static inline` functions from headers are reached through
 pointers that a small generated C unit exports.
 
 A header struct with members Volt can't read (a bitfield, a `_Complex`, a `long double`) gets its
