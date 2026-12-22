@@ -784,8 +784,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -848,8 +851,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -957,8 +963,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -1161,21 +1170,38 @@ fn cc(src: str, out: str, c: cli&, object: bool) -> void {
     cc_run(&inputs, out, c, object);
 }
 
-// the imports' own objects: a C++ unit per standard, and a C unit per standard Volt's C can't
-// include
-// whether the program links the C++ library for its C++ imports: not when $CXX says -nostdlib++ or
-// -nostdlib (no C++ library, or a bare-metal C++), where the wrapper units bring new and delete
-fn links_cxx_lib() -> bool {
+// the C++ library a program with C++ imports links, $CXX's (a clang $CC takes -lstdc++ for the
+// system's own, libc++ on macOS): none when $CXX says -nostdlib++ or -nostdlib (no C++ library, or
+// a bare-metal C++), where the wrapper units bring new and delete
+fn cxx_lib() -> std::string? {
     var argv: std::vec<str> = {};
     cxx_command(&argv);
+    var libcxx = false;
     for (a&) in argv.items() {
         if (*a == "-nostdlib++" || *a == "-nostdlib") {
-            return false;
+            return null;
+        }
+        libcxx = libcxx || *a == "-stdlib=libc++";
+    }
+    if (!libcxx) {
+        return S("-lstdc++");
+    }
+    // (Linux: the file $CXX links, a script that brings libc++abi too; $CC might find a bare .so)
+    comptime if (@cfg("os", "linux")) {
+        put(&argv, "-print-file-name=libc++.so");
+        val r = std::process::capture(argv.items(), "") catch |e| {
+            return S("-lc++");
+        };
+        val path = r.out.as_str().trim();
+        if (r.code == 0 && path.contains("/")) {
+            return S(path);
         }
     }
-    return true;
+    return S("-lc++");
 }
 
+// the imports' own objects: a C++ unit per standard, and a C unit per standard Volt's C can't
+// include
 fn cpp_objects(chk: checker&, c: cli&, dir: str) -> std::vec<std::string> {
     var objs: std::vec<std::string> = {};
     var live: std::map<u32, bool> = {};

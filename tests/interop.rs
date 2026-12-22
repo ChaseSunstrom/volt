@@ -3291,6 +3291,25 @@ fn cpp_std_alone() {
 }
 
 #[test]
+fn cpp_cxx_flags() {
+    // $CXX's own words reach the import too: the C++ library -stdlib= names is the one read, wrapped
+    // and linked, and a -D holds in the headers (the struct's size)
+    let e = Env::new("cpp-cxx-flags");
+    let run = |cxx: Option<&str>| e.voltc_cxx(&["run", "cpp_cxx_flags.volt"], cxx);
+    if !cfg!(any(target_os = "macos", windows)) {
+        assert_eq!(ok(run(None), "voltc run cpp_cxx_flags.volt"), "libstdc++ 1\n123\n");
+    }
+    assert!(ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2").ends_with("+ 2\n123\n"));
+    let clang = common::llvm_tool("clang++");
+    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped libc++: {clang} -stdlib=libc++ has no headers");
+        return;
+    }
+    assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+}
+
+#[test]
 fn cpp_header_changed() {
     // an import's probes read its headers precompiled once (kept in Volt's cache): a header that
     // changes is read again, by the same program
