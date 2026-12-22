@@ -3,7 +3,7 @@
 // in stderr, each `// reject-stderr: ` line must not; `// os: linux` runs it only on the systems named). tests/fail/*.volt: `voltc check` must fail with every `// error: ` substring in its stderr (and no `// reject-stderr: ` one).
 // voltc is stage 1: voltc/src built by the bootstrap compiler.
 mod common;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// the text after each `// key:` line of src (one leading space dropped)
@@ -15,7 +15,7 @@ fn directives(src: &str, key: &str) -> Vec<String> {
 }
 
 /// the .volt files directly in dir, sorted (none if it doesn't exist)
-fn files(dir: &str) -> Vec<std::path::PathBuf> {
+fn files(dir: &str) -> Vec<PathBuf> {
     let mut v: Vec<_> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir))
         .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "volt")).collect())
         .unwrap_or_default();
@@ -23,60 +23,83 @@ fn files(dir: &str) -> Vec<std::path::PathBuf> {
     v
 }
 
+/// what check says of each file (None: nothing to check on this system), a few files at a time; the
+/// answers are in the order of the files' names
+fn each(files: &[PathBuf], check: impl Fn(&Path) -> Option<Result<(), String>> + Sync) -> Vec<Result<(), String>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::new());
+    // (half the threads there are: this binary's other tests have the rest)
+    let threads = std::env::var("RUST_TEST_THREADS").ok().and_then(|n| n.parse().ok()).or_else(|| std::thread::available_parallelism().ok().map(|n| n.get())).unwrap_or(1);
+    std::thread::scope(|s| {
+        for _ in 0..threads.div_ceil(2) {
+            s.spawn(|| {
+                while let Some(f) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    if let Some(r) = check(f) {
+                        done.lock().unwrap().push((f, r));
+                    }
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(f, _)| *f);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// a program run: its stdout, exit code and what its stderr has to say are its directives'
+fn runs_as_said(bin: &Path, f: &Path) -> Option<Result<(), String>> {
+    let src = std::fs::read_to_string(f).unwrap();
+    if !common::os_ok(&src) {
+        return None;
+    }
+    let want = directives(&src, "expect").join("\n");
+    // `// exit: 132|133`: any of them (a trap is SIGILL on x86-64, SIGTRAP on arm64)
+    let want_codes: Vec<i32> = directives(&src, "exit").first().map(|s| s.split('|').map(|c| c.trim().parse().unwrap()).collect()).unwrap_or(vec![0]);
+    let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    // a program that hangs (a release build reading out of bounds can) fails instead of stopping the run
+    let out = common::run_for(Command::new(bin).arg("run").arg(f).args(&flags), 120);
+    let got = String::from_utf8_lossy(&out.stdout);
+    let code = if out.timed_out { 124 } else { out.code.unwrap_or(-1) };
+    // Windows ends a crashed program with an NTSTATUS: the code a signal gives elsewhere
+    let code = match code as u32 {
+        0xC000001D => 132, // an illegal instruction (a trap): SIGILL
+        0x80000003 => 133, // a breakpoint: SIGTRAP
+        0xC0000409 => 134, // __fastfail, which abort is: SIGABRT
+        0xC0000005 => 139, // an access violation: SIGSEGV
+        _ => code,
+    };
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err_missing = directives(&src, "expect-stderr").iter().any(|w| !err.contains(w.as_str()))
+        || directives(&src, "reject-stderr").iter().any(|w| err.contains(w.as_str()));
+    if got.trim_end() == want.trim_end() && want_codes.contains(&code) && !err_missing {
+        return Some(Ok(()));
+    }
+    Some(Err(format!("{}: exit {code} (want {want_codes:?})\n--- want\n{want}\n--- got\n{got}\n--- stderr\n{err}", f.display())))
+}
+
+/// a program that must not check: every `// error:` text is in stderr, and no `// reject-stderr:` one
+fn fails_as_said(bin: &Path, f: &Path) -> Result<(), String> {
+    let src = std::fs::read_to_string(f).unwrap();
+    let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    let out = Command::new(bin).arg("check").arg(f).args(&flags).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let wants = directives(&src, "error");
+    let rejected = directives(&src, "reject-stderr").iter().any(|w| stderr.contains(w.as_str()));
+    if out.status.success() || wants.is_empty() || wants.iter().any(|w| !stderr.contains(w.as_str())) || rejected {
+        return Err(format!("{}: want errors {wants:?}\n--- stderr\n{stderr}", f.display()));
+    }
+    Ok(())
+}
+
 #[test]
 fn golden() {
     let bin = common::voltc();
-    let mut failures = Vec::new();
-    let mut count = 0;
-    // programs: run, then compare stdout and the exit code
-    for f in files("tests/run").into_iter().chain(files("examples")) {
-        let src = std::fs::read_to_string(&f).unwrap();
-        if !common::os_ok(&src) {
-            continue;
-        }
-        count += 1;
-        let want = directives(&src, "expect").join("\n");
-        // `// exit: 132|133`: any of them (a trap is SIGILL on x86-64, SIGTRAP on arm64)
-        let want_codes: Vec<i32> = directives(&src, "exit").first().map(|s| s.split('|').map(|c| c.trim().parse().unwrap()).collect()).unwrap_or(vec![0]);
-        let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
-        // a program that hangs (a release build reading out of bounds can) fails instead of stopping the run
-        let out = common::run_for(Command::new(&bin).arg("run").arg(&f).args(&flags), 120);
-        let got = String::from_utf8_lossy(&out.stdout);
-        let code = if out.timed_out { 124 } else { out.code.unwrap_or(-1) };
-        // Windows ends a crashed program with an NTSTATUS: the code a signal gives elsewhere
-        let code = match code as u32 {
-            0xC000001D => 132, // an illegal instruction (a trap): SIGILL
-            0x80000003 => 133, // a breakpoint: SIGTRAP
-            0xC0000409 => 134, // __fastfail, which abort is: SIGABRT
-            0xC0000005 => 139, // an access violation: SIGSEGV
-            _ => code,
-        };
-        let err = String::from_utf8_lossy(&out.stderr);
-        let err_missing = directives(&src, "expect-stderr").iter().any(|w| !err.contains(w.as_str()))
-            || directives(&src, "reject-stderr").iter().any(|w| err.contains(w.as_str()));
-        if got.trim_end() != want.trim_end() || !want_codes.contains(&code) || err_missing {
-            failures.push(format!(
-                "{}: exit {code} (want {want_codes:?})\n--- want\n{want}\n--- got\n{got}\n--- stderr\n{}",
-                f.display(),
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-    }
-    // programs that must not check: every `// error:` text must be in stderr
-    for f in files("tests/fail") {
-        count += 1;
-        let src = std::fs::read_to_string(&f).unwrap();
-        let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
-        let out = Command::new(&bin).arg("check").arg(&f).args(&flags).output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let wants = directives(&src, "error");
-        // (and no `// reject-stderr: ` text)
-        let rejected = directives(&src, "reject-stderr").iter().any(|w| stderr.contains(w.as_str()));
-        if out.status.success() || wants.is_empty() || wants.iter().any(|w| !stderr.contains(w.as_str())) || rejected {
-            failures.push(format!("{}: want errors {wants:?}\n--- stderr\n{stderr}", f.display()));
-        }
-    }
-    assert!(failures.is_empty(), "{} of {count} golden tests failed:\n\n{}", failures.len(), failures.join("\n\n"));
+    let programs: Vec<PathBuf> = files("tests/run").into_iter().chain(files("examples")).collect();
+    let mut results = each(&programs, |f| runs_as_said(&bin, f));
+    results.extend(each(&files("tests/fail"), |f| Some(fails_as_said(&bin, f))));
+    let count = results.len();
+    let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    assert!(count > 0 && failures.is_empty(), "{} of {count} golden tests failed:\n\n{}", failures.len(), failures.join("\n\n"));
 }
 
 /// test.volt, the language sketch, parses
