@@ -578,7 +578,9 @@ impl<'a> Gen<'a> {
         let mut left_out = Vec::new();
         let mut dup = BTreeSet::new();
         // the types' Volt names, each one type's or trait's (match and match_ are one there)
-        let mut names: BTreeMap<(Vec<String>, String), String> = BTreeMap::new();
+        // (the import's own come first)
+        let own = |what: &str| ((vec![], format!("{}_{what}", lang.short())), String::new());
+        let mut names: BTreeMap<(Vec<String>, String), String> = BTreeMap::from([own("error"), own("shim")]);
         let mut clash = |module: &[String], name: &str| {
             let key = (module.iter().map(|m| volt_name(m)).collect(), volt_name(base(name)));
             *names.entry(key).or_insert_with(|| name.to_string()) != name
@@ -588,7 +590,7 @@ impl<'a> Gen<'a> {
                 continue;
             }
             if clash(&d.module, &d.name) {
-                left_out.push(format!("{} (another type has its Volt name)", d.name));
+                left_out.push(format!("{} (another declaration has its Volt name)", d.name));
                 continue;
             }
             if types.contains_key(&d.name) {
@@ -647,7 +649,7 @@ impl<'a> Gen<'a> {
         let mut dup = BTreeSet::new();
         for t in &m.traits {
             if clash(&t.module, &t.name) {
-                left_out.push(format!("trait {} (another type has its Volt name)", t.name));
+                left_out.push(format!("trait {} (another declaration has its Volt name)", t.name));
                 continue;
             }
             let mut t = t.clone();
@@ -750,6 +752,24 @@ impl<'a> Gen<'a> {
                 n
             })
             .collect()
+    }
+
+    /// is there a try_NAME already where s is (a crate has get and try_get)? It keeps its name, and
+    /// s has no try_ form
+    fn has_try(&mut self, module: &[String], s: &Sig, self_ty: Option<&str>) -> bool {
+        let name = volt_name(&format!("try_{}", s.name));
+        let same = |o: &Sig| volt_name(&o.name) == name && o.params.len() == s.params.len() && (o.recv == Recv::None) == (s.recv == Recv::None);
+        let has = match self_ty {
+            None => self.m.fns.iter().any(|(m, o)| m == module && same(o)),
+            Some(t) => {
+                let of = self.m.impls.iter().filter(|(ty, _)| ty == t).map(|(_, tr)| tr);
+                self.m.methods.get(t).is_some_and(|ms| ms.iter().any(same)) || of.filter_map(|tr| self.traits.get(tr)).any(|tr| tr.methods.iter().any(|(o, _)| same(o)))
+            }
+        };
+        if has {
+            self.left_out.push(format!("{}{}'s try_ form ({name} is another's name)", self_ty.map_or(String::new(), |t| format!("{t}::")), s.name));
+        }
+        has
     }
 
     /// Volt code that stops the program when handle `h` (an expression) is empty
@@ -1632,6 +1652,7 @@ impl<'a> Gen<'a> {
             (Some(_), _) => format!("attach fn {}({}) -> {ret_ty}", volt_name(&s.name), vps.join(", ")),
             (None, _) => format!("{}fn {}({}) -> {ret_ty}", if ext { "attach " } else { "" }, volt_name(&s.name), vps.join(", ")),
         };
+        let with_try = catches && block.is_none() && !s.field && !self.has_try(module, s, self_ty);
         let mut f = String::new();
         let tps: Vec<String> = volts.iter().filter_map(|p| p.generic.clone()).collect();
         let mut write_fn = |head: &str, lines: &[String], note: &str| {
@@ -1653,7 +1674,7 @@ impl<'a> Gen<'a> {
         let head = if asynk { format!("async {head}") } else { head };
         write_fn(&head, &lines, "");
         // try_NAME: a panic as an error (not in an attach block: a trait says its fns)
-        if catches && block.is_none() && !s.field {
+        if with_try {
             let vt_err = if vt.ends_with('?') { format!("({vt})") } else { vt.clone() };
             let named = head.replacen(&format!("fn {}(", volt_name(&s.name)), &format!("fn {}(", volt_name(&format!("try_{}", s.name))), 1);
             // an enum error's try_ form gives its variants or PANIC: whichever comes (!T)
@@ -1797,12 +1818,30 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// an enum error's variants' Volt names, each its own (match and match_ are one there), then the
+    /// name of one this build of the crate doesn't show: Other, unless it has an Other itself
+    fn err_names(vs: &[Variant]) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        vs.iter()
+            .map(|v| v.name.as_str())
+            .chain(["Other"])
+            .map(|n| {
+                let mut n = volt_name(n);
+                while !seen.insert(n.clone()) {
+                    n.push('_');
+                }
+                n
+            })
+            .collect()
+    }
+
     /// an enum error's Volt side: the outs (k, then each variant's fields: x{v}_{f}, or x{v} and
     /// x{v}_n for a variant carried as text), and in `value`, the lines returning its variant
     fn err_volt(&self, e: &str) -> Option<VoltOut> {
         let (vs, open) = self.m.enums.get(e)?;
         let ns = self.shim_ns();
         let set = self.err_set_path(e);
+        let names = Self::err_names(vs);
         let mut o = VoltOut { ext: vec!["k: u32*".into()], locals: vec!["var k: u32 = 0;".into()], args: vec!["&k".into()], value: String::new(), ty: set.clone() };
         for (vi, v) in vs.iter().enumerate() {
             let mut payload = Vec::new();
@@ -1834,15 +1873,15 @@ impl<'a> Gen<'a> {
                 payload.push(format!("{ns}::take({x}, {x}_n)"));
             }
             let val = match payload.len() {
-                0 => format!("{set}::{}", volt_name(&v.name)),
-                1 => format!("{set}::{}({})", volt_name(&v.name), payload[0]),
-                _ => format!("{set}::{}(({}))", volt_name(&v.name), payload.join(", ")),
+                0 => format!("{set}::{}", names[vi]),
+                1 => format!("{set}::{}({})", names[vi], payload[0]),
+                _ => format!("{set}::{}(({}))", names[vi], payload.join(", ")),
             };
             let _ = writeln!(o.value, "        if (k == {vi}) {{\n            return {val};\n        }}");
         }
         // a variant this build of the crate doesn't show: its text
         if *open {
-            let _ = writeln!(o.value, "        return {set}::Other({ns}::take(e, e_n));");
+            let _ = writeln!(o.value, "        return {set}::{}({ns}::take(e, e_n));", names[vs.len()]);
         } else {
             let _ = writeln!(o.value, "        @panic(\"{e}: a variant Volt doesn't know\");");
         }
@@ -1853,7 +1892,8 @@ impl<'a> Gen<'a> {
     fn err_decl(&self, e: &str) -> Option<String> {
         let (vs, open) = self.m.enums.get(e)?;
         let mut d = format!("// {}'s {e}, as an error\nerror {} {{\n", self.lang.name(), self.err_sets[e]);
-        for v in vs {
+        let names = Self::err_names(vs);
+        for (v, n) in vs.iter().zip(&names) {
             let fs: Option<Vec<String>> = v.fields.iter().map(|(_, t)| Self::err_field(t)).collect();
             let payload = match fs {
                 Some(fs) if fs.is_empty() => String::new(),
@@ -1861,10 +1901,10 @@ impl<'a> Gen<'a> {
                 Some(fs) => format!(": ({})", fs.join(", ")),
                 None => ": std::string".into(),
             };
-            let _ = writeln!(d, "    {}{payload},", volt_name(&v.name));
+            let _ = writeln!(d, "    {n}{payload},");
         }
         if *open {
-            d.push_str("    // a variant this build of the crate doesn't show, as its text\n    Other: std::string,\n");
+            let _ = write!(d, "    // a variant this build of the crate doesn't show, as its text\n    {}: std::string,\n", names[vs.len()]);
         }
         d.push_str("}\n");
         Some(d)
@@ -2526,7 +2566,7 @@ impl<'a> Gen<'a> {
         }
         f.push_str(&format!("<{}>\n@attributes([@rust_generic(\"{path}\")])\n{kw} {}({}) -> {rt} {{\n", tps.join(", "), volt_name(&s.name), ps.join(", ")));
         f.push_str(&format!("    @panic(\"{}'s instance for these types isn't built\");\n}}\n", path));
-        if self.lang.catches() {
+        if self.lang.catches() && !self.has_try(module, s, self_ty) {
             // its try_ form (each instance has one)
             self.errors = true;
             let err = format!("{}::{}_error", self.alias, self.lang.short());
@@ -2670,10 +2710,11 @@ impl<'a> Gen<'a> {
         taken.extend(self.m.types.iter().filter(|t| t.generic).map(|t| place(&t.module, &t.name)));
         taken.extend(self.made_traits.iter().chain(&self.made_foreign).filter_map(|n| self.traits.get(n)).map(|t| place(&t.module, &t.name)));
         taken.extend(self.err_sets.iter().filter_map(|(e, set)| self.m.types.iter().find(|t| t.name == *e).map(|t| place(&t.module, set))));
+        taken.extend(["error", "shim"].map(|what| (vec![], format!("{}_{what}", self.lang.short()))));
         let mut fns = BTreeSet::new();
         for (module, s) in self.m.fns.clone() {
             if taken.contains(&place(&module, &s.name)) {
-                self.left_out.push(format!("{} (a type has its Volt name)", s.name));
+                self.left_out.push(format!("{} (another declaration has its Volt name)", s.name));
                 continue;
             }
             fns.insert(place(&module, &s.name));
