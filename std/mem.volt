@@ -239,10 +239,11 @@ namespace mem {
         }
     }
 
-    // count T's in bytes, or OUT_OF_MEMORY when that doesn't fit in a usize
+    // count T's in bytes, or OUT_OF_MEMORY past half the address space (no block is that big, and what
+    // is added to a size below that, a header or an alignment, can't wrap around)
     <T: type>
     fn bytes(count: usize) -> mem_error!usize {
-        if (@sizeof(T) != 0 && count > (@cast<usize>(0) -% 1) / @sizeof(T)) {
+        if (@sizeof(T) != 0 && count > (@cast<usize>(0) -% 1) / 2 / @sizeof(T)) {
             return mem_error::OUT_OF_MEMORY;
         }
         return count * @sizeof(T);

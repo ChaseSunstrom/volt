@@ -86,6 +86,9 @@ attach fn slot(this: std::map<K, V, A>&, key: K&, h: u64) -> usize {
 <K: type, V: type, A: std::mem::allocator>
 @attributes([@invalidates])
 public attach fn reserve(this: std::map<K, V, A>&, n: usize) -> std::mem::mem_error!void {
+    if (n > (@cast<usize>(0) -% 1) / 8) {
+        return std::mem::mem_error::OUT_OF_MEMORY; // the counting below would wrap around
+    }
     if (n * 4 <= this.cap * 3) {
         return;
     }
