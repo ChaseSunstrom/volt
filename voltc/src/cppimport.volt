@@ -350,6 +350,8 @@ struct hidden_tag {
 }
 
 // those of the program's imports so far (they share a C++ unit)
+// ponytail: one list for the process, so of two embedded VMs loading C++ imports by turns, one can lose
+// the other's; a list in each checker if that's ever met
 var hidden_tags: std::vec<hidden_tag> = {};
 
 fn hidden_as(name: str) -> str? {
@@ -7900,16 +7902,26 @@ fn export_spans(c: clang::CXCursor, text: str, from: std::vec<u32>&, to: std::ve
 }
 
 // a module interface as a header: its module declarations (module;, export module m;, and
-// module :private; with what follows) and its export keywords blanked, the rest where it was, so a
-// declaration's offset is the same in both
-fn module_as_header(text: str, from: std::vec<u32>&) -> std::string {
+// module :private; with what follows), its export keywords and an export { ... }'s braces blanked, the
+// rest where it was, so a declaration's offset is the same in both
+fn module_as_header(text: str, from: std::vec<u32>&, to: std::vec<u32>&) -> std::string {
     var blank: std::vec<bool> = {};
     for (i) in 0..text.len {
         put(&blank, false);
     }
-    for (f) in from.items() {
-        for (i) in 0..6 {
-            *blank.at(@cast<usize>(f) + @cast<usize>(i)) = true;
+    for (n) in 0..from.len {
+        val at = @cast<usize>(*from.at(n));
+        for (k) in at..at + 6 {
+            *blank.at(k) = true;
+        }
+        var open = at + 6;
+        while (open < text.len && (text[open] == ' ' || text[open] == '\t' || text[open] == '\r' || text[open] == '\n')) {
+            open += 1;
+        }
+        val close = @cast<usize>(*to.at(n)) - 1;
+        if (open < close && text[open] == '{' && text[close] == '}') {
+            *blank.at(open) = true;
+            *blank.at(close) = true;
         }
     }
     var i: usize = 0;
@@ -8967,7 +8979,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
             return fail(span, fmt("libclang couldn't read this C++ module: {}", copy mbad));
         }
         export_spans(mtu.root(), mod_text.as_str(), &exp_from, &exp_to, 0);
-        base = module_as_header(mod_text.as_str(), &exp_from);
+        base = module_as_header(mod_text.as_str(), &exp_from, &exp_to);
         base.append("\n#include <exception>\n");
         main = copy mod_path;
     }

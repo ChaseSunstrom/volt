@@ -2244,7 +2244,7 @@ fn cpp_module() {
     // libclang from clang-precompiled modules, built by $CXX its own way (g++'s module mapper,
     // clang's -fmodule-file); what the module doesn't export isn't there
     let e = Env::new("cpp-module");
-    let want = "42 n=7 12 6\n6 hi volt 8\n";
+    let want = "42 n=7 12 6\n4 12 5 1\n6 hi volt 8\n";
     // Apple's clang++ has no std module (no libc++ modules manifest): on macOS, the clang++ of the
     // LLVM voltc is built with (Homebrew's, whose libc++ has one) builds the program's C++
     let llvm_cxx = cfg!(target_os = "macos").then(|| common::llvm_tool("clang++"));
@@ -2259,11 +2259,13 @@ fn cpp_module() {
         assert_eq!(ok(e.voltc_cxx(&["run", "cpp_module.volt", "--backend", backend], llvm_cxx.as_deref()), "voltc run cpp_module.volt"), want, "C++ modules ({backend})");
     }
     assert_eq!(ok(e.voltc_cxx(&["run", "cpp_module.volt"], Some(llvm_cxx.as_deref().unwrap_or("clang++"))), "voltc run cpp_module.volt (clang++)"), want, "C++ modules built by clang++");
-    let src = format!("use {{ \"{}\" }} as gm;\nfn main() -> void {{\n    val x = gm::hidden_helper(1);\n}}\n", Path::new(ROOT).join("tests/interop/geomod.cppm").display().to_string().replace('\\', "/"));
-    std::fs::write(e.dir.join("cpp_module_hidden.volt"), src).unwrap();
-    let o = e.voltc(&["check", &e.path("cpp_module_hidden.volt")]);
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(!o.status.success() && err.contains("unknown name 'hidden_helper'"), "an unexported name: {err}");
+    for (call, name) in [("hidden_helper(1)", "hidden_helper"), ("part::two()", "two")] {
+        let src = format!("use {{ \"{}\" }} as gm;\nfn main() -> void {{\n    val x = gm::{call};\n}}\n", Path::new(ROOT).join("tests/interop/geomod.cppm").display().to_string().replace('\\', "/"));
+        std::fs::write(e.dir.join("cpp_module_hidden.volt"), src).unwrap();
+        let o = e.voltc(&["check", &e.path("cpp_module_hidden.volt")]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains(&format!("unknown name '{name}'")), "an unexported name: {err}");
+    }
     // Ubuntu's libc++.modules.json sits where its relative source path names nothing (GitHub's
     // runner): with a clang++ that finds only a manifest like that, import std; is an error, not a crash
     // (macOS: voltc takes libclang's own clang++, not PATH's)

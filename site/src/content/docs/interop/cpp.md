@@ -873,7 +873,7 @@ C++ class (`derive`, below) needs its import under C++11 or newer.
 
 A named module's interface (`.cppm`, `.ixx`, `.mpp`, `.cxxm`, `.ccm`) imports as a header does, on
 its own in its `use`, with what it exports: an `export namespace geo { ... }`, an `export` function
-or class. What it doesn't export isn't there, as for C++ code that imports it. A header (or the
+or class, what's in an `export { ... }`. What it doesn't export isn't there, as for C++ code that imports it. A header (or the
 module) may `import std;` (or `import std.compat;`):
 
 ```cpp
