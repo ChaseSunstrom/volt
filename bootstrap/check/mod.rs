@@ -2044,8 +2044,6 @@ pub fn compile(sm: SourceMap, files: Vec<Vec<Item>>, opts: Opts) -> (SourceMap, 
     (std::mem::take(&mut c.sm), diags, out)
 }
 
-/// how many errors a run reports before it stops checking
-
 /// FNV-1a: small, stable across builds and platforms (symbol names, error codes, guards use it)
 pub fn fnv32(s: &str) -> u32 {
     let mut h: u32 = 0x811c9dc5;
