@@ -13,6 +13,8 @@
 #define NUL_CHAR '\0'
 #define HIGH_CHAR '\xff'
 #define TWO_CHARS 'ab'
+/* (-1, or 255 where char is unsigned: arm64 Linux) */
+static inline int high_char(void) { return HIGH_CHAR; }
 /* casts, to types and to typedefs */
 typedef uint8_t byte_t;
 #define CUT ((unsigned char)300)
