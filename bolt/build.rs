@@ -237,10 +237,7 @@ impl Build {
         let default = ws.default.clone();
         let n_members = ws.members.len();
         let mut lock = Lock::read(&ws_root, o.offline).unwrap_or_else(|e| fail(e));
-        let g = {
-            let _cache = lock_file(&resolve::cache_dir().join("lock"));
-            resolve::resolve(ws, &mut lock).unwrap_or_else(|e| fail(e))
-        };
+        let g = resolve::resolve(ws, &mut lock).unwrap_or_else(|e| fail(e));
         lock.write(&ws_root, o.locked).unwrap_or_else(|e| fail(e));
         let roots: Vec<usize> = if o.workspace {
             (0..n_members).collect()

@@ -237,7 +237,6 @@ pub fn remove(o: &Opts) {
 /// resolve the workspace with `lock` (pins written back, unless --locked)
 fn resolve_all(o: &Opts, lock: &mut Lock) -> resolve::Graph {
     let ws = manifest::workspace(o.manifest_path.as_deref()).or_fail();
-    let _cache = crate::build::lock_file(&resolve::cache_dir().join("lock"));
     resolve::resolve(ws, lock).or_fail()
 }
 
