@@ -101,6 +101,10 @@ An `f128` constant has all of binary128's precision. A literal like `0.1` is rea
 nearest binary128, not through an `f64`, and `val THIRD: f128 = 1.0 / 3.0;` is folded at compile
 time in binary128, rounding each step as the same operation at run time would.
 
+The other floats' constants are folded in their own type too: with `val X: f32 = 0.1;`, `X as f64` is
+`0.10000000149011612` at compile time as at run time. A literal, whole or not, is rounded once,
+straight to the type it's used as.
+
 ### Type aliases
 
 `type name = T;` gives a type another name. It's the same type, not a new one: a `meters` is an
@@ -223,7 +227,8 @@ Anything else is a compile error. `as` binds tighter than arithmetic: `n as i64 
 then multiplies.
 
 **`@cast<T>(x)`** converts anything to anything, unchecked. Narrowing (`u64` to `u32`), changing sign
-and turning a float into an integer take it.
+and turning a float into an integer take it, and so does making a plain enum of its number (an enum or
+a `bool` converts to any number type as its number).
 
 ```volt
 use std::io;

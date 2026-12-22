@@ -176,7 +176,12 @@ attach fn int_lit(this: checker&, v: i128, want: u32?) -> tval {
             t = int_id(int_ty::I128);
         }
     }
-    var r = vpure(t, this.ir.int(v, t));
+    var n = this.ir.int(v, t);
+    if ((t == F32 || t == F16) && (v > 2048 || v < -2048)) {
+        val (f, q) = int_float(v, false, t); // (the backends make a float's INT by way of an f64)
+        n = this.ir.node(ir_kind::FLOAT(f), t);
+    }
+    var r = vpure(t, n);
     r.lit = lit::INT(v);
     return r;
 }
@@ -274,12 +279,18 @@ fn past_i128(v: u128) -> std::string {
     return s;
 }
 
-// a float literal of the wanted float type, else f64, given its nearest f64 v and binary128 q: an
-// f128 is a QUAD of q's bits, so it keeps all of its precision
-attach fn float_lit(this: checker&, v: f64, q: u128, want: u32?) -> tval {
+// a float literal of the wanted float type, else f64, given its nearest f64 f0 and binary128 q0: an
+// f128 is a QUAD of q0's bits, so it keeps all of its precision, and an f32 or f16 is q0 rounded to
+// it, its value from here on
+attach fn float_lit(this: checker&, f0: f64, q0: u128, want: u32?) -> tval {
     var t = F64;
     if (want != null && this.t.is_float(want ?? 0)) {
         t = want ?? F64;
+    }
+    val q = round_quad(q0, t);
+    var v = f0;
+    if (t == F32 || t == F16) {
+        v = quad_f64(q);
     }
     var n = ir_kind::FLOAT(v);
     if (t == F128) {
@@ -522,7 +533,10 @@ attach fn coerce(this: checker&, v: tval, to: u32, span: span) -> compile_error!
                         }
                         return this.int_lit(n, to);
                     },
-                    .FLOAT(b) => { return this.float_lit(@cast<f64>(n), std::softfloat::i128_to_f128(n), to); },
+                    .FLOAT(b) => {
+                        val (f, q) = int_float(n, false, to);
+                        return this.float_lit(f, q, to);
+                    },
                     default => {},
                 }
                 // a C enum takes a number its integer type holds
