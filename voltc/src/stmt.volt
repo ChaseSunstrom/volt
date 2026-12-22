@@ -846,6 +846,8 @@ attach fn back_edge(this: checker&, li: usize) -> compile_error!void {
     if (this.cx.dead > 0) {
         return;
     }
+    val moved = copy this.cx.moved;
+    this.cx.loops.at(li).moved_at_test.add_all(&moved);
     this.stale_at_back_edge(li);
     // a reference a local from outside the loop took after a suspend in it is held at that
     // suspend on the next pass (p = &n after the suspend)
@@ -897,10 +899,14 @@ attach fn push_loop(this: checker&, label: str?, is_block: bool, value: bool, wa
 attach fn finish_loop(this: checker&, body: std::vec<u32>, body_div: bool, span: span, value_needs_break: bool) -> compile_error!tval {
     val lc = this.cx.loops.pop() ?? return fails(span, "");
     // what was moved on the way to a break is moved after the loop too; when the body always leaves
-    // (a return, an endless loop), its end is never reached, and only the breaks count
+    // (a return, an endless loop), its end is never reached, and only the breaks count. A loop also
+    // ends at its test, which a round that returns never gets back to
     if (body_div) {
         this.cx.moved = copy lc.moved_at_break;
     } else {
+        if (!lc.is_block) {
+            this.cx.moved = copy lc.moved_at_test;
+        }
         this.cx.moved.add_all(&lc.moved_at_break);
     }
     var stmts = move body;
@@ -1061,6 +1067,7 @@ attach fn while_expr(this: checker&, label: str?, c: expr&, b: block&, span: spa
         this.cx.loops.pop();
         return copy e;
     };
+    this.cx.loops.at(li).moved_at_test = copy this.cx.moved;
     this.push_narrow(&cd.narrow);
     val r = this.block_code(b);
     this.pop_narrow(&cd.narrow);
@@ -1442,6 +1449,7 @@ attach fn for_inner(this: checker&, f: for_loop&, want: u32?, span: span) -> com
         }
     }
     val li = this.push_loop(f.label, false, false, null);
+    this.cx.loops.at(li).moved_at_test = copy this.cx.moved;
     val cont = this.cx.loops.at(li).cont ?? 0;
     val brk_l = this.cx.loops.at(li).brk;
     // the range's "last round" check leaves the loop

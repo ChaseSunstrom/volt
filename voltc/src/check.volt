@@ -209,6 +209,7 @@ struct loop_cx {
     depth: usize;         // scope depth outside the loop
     moved_at_break: idset = {}; // moved when some break left the loop
     moved_at_entry: idset = {}; // moved before the loop began
+    moved_at_test: idset = {};  // moved on some way to its test: before it began, at a round's end, at a continue
     view_reads: std::vec<view_read> = {}; // views read in it that were made before it (borrows.volt)
     fresh_views: idset = {};    // views given a new value in it so far
     can_value: bool = false;    // a break may give a value (loop, labeled block)

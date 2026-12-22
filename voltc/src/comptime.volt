@@ -4747,6 +4747,7 @@ attach fn ct_for_unroll(this: checker&, f: for_loop&, span: span) -> compile_err
     val r = this.ct_unroll_body(f, li);
     val lc = this.cx.loops.pop() ?? return fails(span, "");
     var stmts = try r;
+    this.cx.moved.add_all(&lc.moved_at_break);
     put(&stmts, this.ir.label_at(lc.brk));
     return vnew(VOID, this.ir.block(move stmts));
 }
@@ -4841,9 +4842,16 @@ attach fn ct_unroll_body(this: checker&, f: for_loop&, li: usize) -> compile_err
             s.consts.put(f.bindings.at(1).name, { value: cval::INT(@cast<i128>(i), USIZE), mutable: false });
         }
         put(&this.cx.scopes, move s);
+        this.cx.loops.at(li).moved_at_test = {};
         val r = this.block_code(&f.body);
         this.cx.scopes.pop();
-        put(&body, (try r).c);
+        val bc = try r;
+        // the next copy runs after this one's end, or after a continue in it
+        if (bc.div) {
+            this.cx.moved = {};
+        }
+        this.cx.moved.add_all(&this.cx.loops.at(li).moved_at_test);
+        put(&body, bc.c);
         put(&body, this.ir.label_at(cont));
         put(&code, this.ir.block(move body));
     }
