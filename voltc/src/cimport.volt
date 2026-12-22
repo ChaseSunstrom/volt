@@ -764,6 +764,7 @@ struct cenum {
 
 // everything read from the preprocessed headers
 struct cdecls {
+    text: str = ""; // the headers, preprocessed
     typedefs: std::map<str, ctype> = {};
     structs: std::vec<cstruct> = {};
     struct_at: std::map<str, usize> = {}; // struct tag -> its place in structs
@@ -808,6 +809,7 @@ struct cread {
     ty: ctype;
     how: str; // r: read; a: the pointer C makes of an array or a function; l: a place; d: as a double;
               // k: a pointer to constant compound literals, which a static object keeps
+    inner: bool = false; // only a function can have it: its reader's type can't be __typeof__ of it
 }
 
 // a made-up tag for an anonymous struct or enum: prefix and a number
@@ -2499,7 +2501,7 @@ attach fn wrapper(this: cmapper&, f: cfn&, c_names: std::map<str, str>&) -> std:
             .COMPLEX(e) => {
                 params.append("volt_");
                 params.append(complex_name(e));
-                args.append(fmt4("__builtin_complex(({}){}.re, ({}){}.im)", S(e), copy a, S(e), copy a).as_str());
+                args.append(fmt4("__builtin_complex(({}){}.volt_re, ({}){}.volt_im)", S(e), copy a, S(e), copy a).as_str());
                 orig.append(fmt("{} _Complex", S(e)).as_str());
             },
             default => {
@@ -2541,7 +2543,7 @@ attach fn wrapper(this: cmapper&, f: cfn&, c_names: std::map<str, str>&) -> std:
         .COMPLEX(e) => {
             ret = fmt("volt_{}", S(complex_name(e)));
             orig_ret = fmt("{} _Complex", S(e));
-            body = fmt3("{} _Complex volt_r = {}; {} volt_o; volt_o.re = __real__ volt_r; volt_o.im = __imag__ volt_r; return volt_o;", S(e), copy call, copy ret);
+            body = fmt3("{} _Complex volt_r = {}; {} volt_o; volt_o.volt_re = __real__ volt_r; volt_o.volt_im = __imag__ volt_r; return volt_o;", S(e), copy call, copy ret);
         },
         default => {
             ret = this.c_text(&f.ret, c_names) ?? return null;
@@ -2705,7 +2707,7 @@ fn complex_c(n: str) -> std::string {
     if (n == "cf32") {
         e = "float";
     }
-    return fmt2("typedef struct {{ {} re, im; }} volt_{};", S(e), S(n));
+    return fmt2("typedef struct {{ {} volt_re, volt_im; }} volt_{};", S(e), S(n));
 }
 
 attach fn complex_item(this: cmapper&, n: str, c_name: str) -> item {
@@ -2714,8 +2716,8 @@ attach fn complex_item(this: cmapper&, n: str, c_name: str) -> item {
         re = "f32";
     }
     var fields: std::vec<field> = {};
-    put(&fields, { name: "re", ty: this.path_ty(re), fallback: null, vis: vis::PUBLIC, span: this.span });
-    put(&fields, { name: "im", ty: this.path_ty(re), fallback: null, vis: vis::PUBLIC, span: this.span });
+    put(&fields, { name: "re", ty: this.path_ty(re), fallback: null, vis: vis::PUBLIC, span: this.span, c_name: "volt_re" });
+    put(&fields, { name: "im", ty: this.path_ty(re), fallback: null, vis: vis::PUBLIC, span: this.span, c_name: "volt_im" });
     return this.citem(item_kind::STRUCT({ name: this.complex_volt(n), spec: null, fields: move fields, is_extern: true, is_comptime: false, c_name: c_name }));
 }
 
@@ -3246,7 +3248,7 @@ attach fn import_headers(this: checker&, headers: std::vec<std::string>&, dir: s
         this.c_first = "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n";
     }
     res.part = this.c_part_for(unit, built.as_str());
-    var d: cdecls = {};
+    var d: cdecls = { text: dtext };
     d.long32 = contains(mtext, "#define __SIZEOF_LONG__ 4\n");
     parse_decls(dtext, &d);
     try this.c_macros(&d, mtext);
@@ -3466,7 +3468,7 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
         }
         if (df.body.len == 0) {
             d.whys.put(df.name, "the header defines it as nothing");
-        } else if (whole_c(&defs, &bodies, df.body.items(), 0, false)) {
+        } else if (whole_c(&defs, &bodies, df.body.items(), 0, false, false)) {
             put(&d.probes, df.name);
         } else {
             d.whys.put(df.name, "it's a macro whose text is no expression or type by itself");
@@ -3476,30 +3478,43 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
 
 // could a macro's body be an expression or a type by itself: its brackets close, it has no ; or
 // assembler, no comma between two of them (640, 480), and it doesn't start as a declaration does
-// (extern "C" {)? The macros it names the same (inside: in brackets of the macro naming it, where a
-// comma is fine)
-fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32, inside: bool) -> bool {
+// (extern "C" {)? A statement expression, ({ ... }), may have any of those. The macros it names the
+// same (inside: in brackets of the macro naming it, where a comma is fine; stated: in its statement
+// expression)
+fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32, inside: bool, stated: bool) -> bool {
     var open: i32 = 0;
+    var at_paren = false;   // the last token is a (
+    var stated_at: i32 = 0; // open in the statement expression being read
     for (i) in 0..t.len {
+        val after_paren = at_paren;
+        at_paren = false;
+        val free = stated || stated_at > 0;
         match (t[i]) {
             .P(p) => {
                 if (p == "(" || p == "[" || p == "{") {
                     open += 1;
+                    at_paren = p == "(";
+                    if (p == "{" && after_paren && !free) {
+                        stated_at = open;
+                    }
                 } else if (p == ")" || p == "]" || p == "}") {
                     open -= 1;
                     if (open < 0) {
                         return false;
                     }
-                } else if (p == ";" || (p == "," && open == 0 && !inside)) {
+                    if (open < stated_at) {
+                        stated_at = 0;
+                    }
+                } else if (!free && (p == ";" || (p == "," && open == 0 && !inside))) {
                     return false;
                 }
             },
             .ID(n) => {
-                if (n == "extern" || n == "static" || n == "typedef" || n == "return" || n == "do" || n == "if" || n == "else" || n == "for" || n == "while" || n == "goto" || n == "asm" || n == "__asm__") {
+                if (!free && (n == "extern" || n == "static" || n == "typedef" || n == "return" || n == "do" || n == "if" || n == "else" || n == "for" || n == "while" || n == "goto" || n == "asm" || n == "__asm__")) {
                     return false;
                 }
                 val at = bodies.get(n);
-                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1, inside || open > 0)) {
+                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1, inside || open > 0, free)) {
                     return false;
                 }
             },
@@ -3712,18 +3727,10 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                             var fg = fmt2("{}_get_{}", S(*name), S(f.name));
                             var fs = fmt2("{}_set_{}", S(*name), S(f.name));
                             if (declared.get(fg.as_str()) == null && d.env.get(fg.as_str()) == null) {
-                                var get = fmt3("static inline {} volt_bf_{}(const {} *s, size_t i)", copy et, copy fg, S(*c));
-                                protos.append(get.as_str());
-                                protos.append(";\n");
-                                get.append(fmt(" {{ return s->{}[i]; }}", S(f.name)).as_str());
-                                put(&res.includes, move get);
+                                put_accessor(&protos, &res.includes, fmt3("static inline {} volt_bf_{}(const {} *@s, size_t @i)", copy et, copy fg, S(*c)), fmt("return @s->{}[@i];", S(f.name)));
                             }
                             if (declared.get(fs.as_str()) == null && d.env.get(fs.as_str()) == null) {
-                                var set = fmt3("static inline void volt_bf_{}({} *s, size_t i, {} v)", copy fs, S(*c), copy et);
-                                protos.append(set.as_str());
-                                protos.append(";\n");
-                                set.append(fmt(" {{ s->{}[i] = v; }}", S(f.name)).as_str());
-                                put(&res.includes, move set);
+                                put_accessor(&protos, &res.includes, fmt3("static inline void volt_bf_{}({} *@s, size_t @i, {} @v)", copy fs, S(*c), copy et), fmt("@s->{}[@i] = @v;", S(f.name)));
                             }
                         }
                     },
@@ -3737,18 +3744,10 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 sname.append("_set_");
                 sname.append(f.bit_name);
                 if (declared.get(gname.as_str()) == null && d.env.get(gname.as_str()) == null) {
-                    var get = fmt3("static inline {} volt_bf_{}(const {} *s)", S(ty), copy gname, S(*c));
-                    protos.append(get.as_str());
-                    protos.append(";\n");
-                    get.append(fmt(" {{ return s->{}; }}", S(f.bit_name)).as_str());
-                    put(&res.includes, move get);
+                    put_accessor(&protos, &res.includes, fmt3("static inline {} volt_bf_{}(const {} *@s)", S(ty), copy gname, S(*c)), fmt("return @s->{};", S(f.bit_name)));
                 }
                 if (declared.get(sname.as_str()) == null && d.env.get(sname.as_str()) == null) {
-                    var set = fmt3("static inline void volt_bf_{}({} *s, {} v)", copy sname, S(*c), S(ty));
-                    protos.append(set.as_str());
-                    protos.append(";\n");
-                    set.append(fmt(" {{ s->{} = v; }}", S(f.bit_name)).as_str());
-                    put(&res.includes, move set);
+                    put_accessor(&protos, &res.includes, fmt3("static inline void volt_bf_{}({} *@s, {} @v)", copy sname, S(*c), S(ty)), fmt("@s->{} = @v;", S(f.bit_name)));
                 }
             }
         }
@@ -4037,8 +4036,17 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 }
             },
         }
+        var get = fmt2("{}:{}", S(how), S(r.name));
+        if (r.inner && how != "d") {
+            val c = m.c_text(&r.ty, &c_names);
+            if (c == null) {
+                d.whys.put(r.name, "its type is one Volt has none for");
+                continue;
+            }
+            get = fmt2("{}:{}", move get, copy (c ?? continue));
+        }
         val pt: pat = { kind: pat_kind::BIND(this.c_vname(r.name)), span: span };
-        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: t ?? continue, init: null, span: span, c_name: null, c_get: this.intern(fmt2("{}:{}", S(how), S(r.name))) })));
+        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: t ?? continue, init: null, span: span, c_name: null, c_get: this.intern(move get) })));
     }
     // constants, of their C types (an int's: i32, u32, i64 or u64; a double's f64); a negative value is
     // `-literal`
@@ -4107,6 +4115,26 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
     res.complex = copy m.complex;
     res.cf32 = m.cf32;
     res.cf64 = m.cf64;
+}
+
+// an accessor's prototype, for Volt, into protos, and its definition, for C, into out. A parameter is
+// @NAME here: volt_NAME in C, where the header may have a macro of its name
+fn put_accessor(protos: std::string&, out: std::vec<std::string>&, head: std::string, body: std::string) -> void {
+    for (c) in head.as_str() {
+        if (c != '@') {
+            protos.push(c);
+        }
+    }
+    protos.append(";\n");
+    var def = S("");
+    for (c) in fmt2("{} {{ {} }}", move head, move body).as_str() {
+        if (c == '@') {
+            def.append("volt_");
+        } else {
+            def.push(c);
+        }
+    }
+    put(out, move def);
 }
 
 // function f's wrapper for part at, unless its unit has one: another header declaring f as well, its
@@ -4423,8 +4451,8 @@ attach fn c_unit_c(this: checker&, unit: u32?, hdr: std::vec<str>&) -> std::stri
         if (!same_unit(p.unit, unit)) {
             continue;
         }
-        // (the headers before it have these as macros, which its own declarations aren't about)
-        val clashes = this.c_clashes(i, true);
+        // (the headers before it have these as macros, which its own C isn't about)
+        val clashes = this.c_clashes(i);
         for (n) in clashes.items() {
             out.append(fmt2("#pragma push_macro(\"{}\")\n#undef {}\n", S(n), S(n)).as_str());
         }
@@ -4450,44 +4478,8 @@ attach fn c_unit_c(this: checker&, unit: u32?, hdr: std::vec<str>&) -> std::stri
     return out;
 }
 
-// what C headers declare: functions and their parameters, variables, types, members, enumerators
-fn c_declares(d: cdecls&) -> std::vec<str> {
-    var names: std::vec<str> = {};
-    for (f&) in d.fns.items() {
-        put(&names, f.name);
-        for (p&) in f.params.items() {
-            put(&names, p.name ?? continue);
-        }
-    }
-    for (v&) in d.vars.items() {
-        put(&names, v.name);
-    }
-    for (v&) in d.hidden_vars.items() {
-        put(&names, v.name);
-    }
-    for (n) in d.typedef_order.items() {
-        put(&names, n);
-    }
-    for (s&) in d.structs.items() {
-        put(&names, s.tag);
-        if (s.fields) {
-            for (f&) in s.fields.items() {
-                put(&names, f.name);
-            }
-        }
-    }
-    for (e&) in d.enums.items() {
-        put(&names, e.tag);
-        for (n) in e.names.items() {
-            put(&names, n);
-        }
-    }
-    return names;
-}
-
-// the names part `at` declares that other headers of its unit have as macros, and its own don't.
-// earlier: only those before it
-attach fn c_clashes(this: checker&, at: usize, earlier: bool) -> std::vec<str> {
+// the names in part `at`'s C that headers before it in its unit have as macros, and its own don't
+attach fn c_clashes(this: checker&, at: usize) -> std::vec<str> {
     var out: std::vec<str> = {};
     var done: std::map<str, bool> = {};
     for (k) in 0..this.c_ctxs.len {
@@ -4495,10 +4487,15 @@ attach fn c_clashes(this: checker&, at: usize, earlier: bool) -> std::vec<str> {
         if (@cast<usize>(x.part) != at || !this.c_other_macros(k)) {
             continue;
         }
-        val names = c_declares(&x.d);
+        var seen: std::map<str, bool> = {};
+        var names: std::vec<str> = {};
+        c_words(x.d.text, &seen, &names);
+        for (m) in x.d.macros.iter() {
+            c_words(*m.value, &seen, &names);
+        }
         for (j) in 0..this.c_ctxs.len {
             val y = this.c_ctxs.at(j);
-            if (!this.c_beside(k, j) || (earlier && y.part > x.part)) {
+            if (!this.c_beside(k, j) || y.part > x.part) {
                 continue;
             }
             for (n) in names.items() {
@@ -4512,52 +4509,70 @@ attach fn c_clashes(this: checker&, at: usize, earlier: bool) -> std::vec<str> {
     return out;
 }
 
-// #undefs for the end of the parts in Volt's own C (macros: c_own_macros): what the C backend names
-// after them, which a header has as a macro, but another's has as a declaration
-attach fn c_undefs(this: checker&, macros: std::map<str, bool>&) -> std::string {
-    var out = S("");
-    // the members of the C backend's own types
-    val own: str[26] = { "a", "v", "u", "c", "f0", "f1", "f2", "f3", "m0", "m1", "v0", "v1", "v2", "v3", "has", "ptr", "len", "lo", "hi", "tag", "err", "fn", "env", "ret", "state", "cancel" };
-    for (n) in own {
-        if (macros.get(n) != null) {
-            out.append(fmt("#undef {}\n", S(n)).as_str());
-        }
+// the macros of the C imports in Volt's own C that the C after them, texts, or the prelude names
+attach fn c_macros_in(this: checker&, texts: std::vec<str>&) -> std::vec<str> {
+    var out: std::vec<str> = {};
+    if (!this.c_in_own()) {
+        return out;
     }
-    for (i) in 0..this.c_parts.len {
-        if (this.c_parts.at(i).unit != null) {
-            continue;
-        }
-        for (n) in this.c_clashes(i, false).items() {
-            if (!c_runtime_macro(n)) {
-                out.append(fmt("#undef {}\n", S(n)).as_str());
-            }
-        }
-    }
-    return out;
-}
-
-// a macro of the C library's that the runtime's C, which comes after the parts, uses
-fn c_runtime_macro(n: str) -> bool {
-    val used: str[10] = { "errno", "bool", "true", "false", "sa_sigaction", "sigemptyset", "va_start", "va_arg", "va_copy", "va_end" };
-    for (u) in used {
-        if (u == n) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// every macro the C imports in Volt's own C have
-attach fn c_own_macros(this: checker&) -> std::map<str, bool> {
-    var out: std::map<str, bool> = {};
+    var macros: std::map<str, bool> = {};
     for (x&) in this.c_ctxs.items() {
         if (this.c_parts.at(@cast<usize>(x.part)).unit == null) {
             for (m) in x.d.macros.iter() {
-                out.put(*m.key, true);
+                macros.put(*m.key, true);
             }
         }
     }
+    var seen: std::map<str, bool> = {};
+    var words: std::vec<str> = {};
+    c_words(PRELUDE_H, &seen, &words);
+    for (t) in texts.items() {
+        c_words(t, &seen, &words);
+    }
+    for (w) in words.items() {
+        if (macros.get(w) != null && !starts_with(w, "__")) { // (__GNUC__: the compiler's)
+            put(&out, this.intern(S(w)));
+        }
+    }
     return out;
+}
+
+// the identifiers in a C text that seen hasn't yet, into out: not in its comments, strings, numbers
+fn c_words(t: str, seen: std::map<str, bool>&, out: std::vec<str>&) -> void {
+    var i: usize = 0;
+    while (i < t.len) {
+        val c = t[i];
+        if (c == '"' || c == '\'') {
+            i += 1;
+            while (i < t.len && t[i] != c) {
+                i += if (t[i] == '\\') 2 else 1;
+            }
+            i += 1;
+        } else if (c == '/' && i + 1 < t.len && t[i + 1] == '/') {
+            while (i < t.len && t[i] != '\n') {
+                i += 1;
+            }
+        } else if (c == '/' && i + 1 < t.len && t[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < t.len && !(t[i] == '*' && t[i + 1] == '/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if (c_is_alnum(c) || c == '_') {
+            val from = i;
+            val digits = c >= '0' && c <= '9';
+            while (i < t.len && (c_is_alnum(t[i]) || t[i] == '_' || (digits && t[i] == '\''))) { // (1'000)
+                i += 1;
+            }
+            val w = t[from..i];
+            if (!digits && seen.get(w) == null) {
+                seen.put(w, true);
+                put(out, w);
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 // are imports k and j in one unit, of different headers?
@@ -4581,30 +4596,15 @@ attach fn c_other_macros(this: checker&, k: usize) -> bool {
 fn c_reached(d: cdecls&, text: str) -> std::vec<str> {
     var out: std::vec<str> = {};
     var seen: std::map<str, bool> = {};
-    var left: std::vec<str> = {};
-    put(&left, text);
-    while (left.len > 0) {
-        val t = *left.at(left.len - 1);
-        left.pop();
-        var i: usize = 0;
-        while (i < t.len) {
-            if (!c_is_alnum(t[i]) && t[i] != '_') {
-                i += 1;
-                continue;
-            }
-            val from = i;
-            while (i < t.len && (c_is_alnum(t[i]) || t[i] == '_')) {
-                i += 1;
-            }
-            val n = t[from..i];
-            val def = d.macros.get(n);
-            if (def == null || seen.get(n) != null) {
-                continue;
-            }
-            seen.put(n, true);
-            put(&out, n);
-            put(&left, *(def ?? continue));
-        }
+    var words: std::vec<str> = {};
+    c_words(text, &seen, &words);
+    var i: usize = 0;
+    while (i < words.len) {
+        val n = *words.at(i);
+        i += 1;
+        val def = *(d.macros.get(n) ?? continue);
+        put(&out, n);
+        c_words(def, &seen, &words);
     }
     return out;
 }

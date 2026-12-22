@@ -211,7 +211,8 @@ what the bindings have there already (a method `close`). In C and C++ so does a 
 headers, on whichever system has it: an enum's `HUGE` is `HUGE_` in C++, since macOS's `<math.h>`
 defines `HUGE`, and a field `errno` is `errno_`. A function named like a macro that takes arguments
 (`major`, `assert`) is `major_` in C++; C keeps the name, called as `(major)(x)` where the macro is
-defined.
+defined. So does the second of two types that are one there: `result` beside `Result` in Go and Ruby,
+which write both with a capital, and in Java, whose compiler makes a file named after each.
 
 ### Generic functions
 

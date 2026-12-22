@@ -1203,18 +1203,6 @@ attach fn lookup_in(this: checker&, ns: u32, name: str, prefix: bool) -> found? 
     return null;
 }
 
-// methods are called as x.name(), never reached by path, so a path through `name::` means a
-// namespace even when methods share its name
-attach fn only_methods(this: checker&, ds: u32) -> bool {
-    for (d&) in this.list(ds).items() {
-        match (this.recv_of(*d)) {
-            .VAL(pat) => {},
-            default => { return false; },
-        }
-    }
-    return true;
-}
-
 // a path leads nowhere from a function: one through its name is a namespace's of that name
 attach fn only_fns(this: checker&, ds: u32) -> bool {
     for (d&) in this.list(ds).items() {
@@ -1226,9 +1214,21 @@ attach fn only_fns(this: checker&, ds: u32) -> bool {
     return true;
 }
 
+// is this the code written for a library's export fns (bindings.volt's shims)? Its paths are whole: a
+// package's own name there isn't a type or fn of that name in it
+attach fn in_shims(this: checker&, s: span) -> bool {
+    return ends_with(this.files.at(@cast<usize>(s.file)).name, "/(export shims).volt");
+}
+
 // Resolve a whole path from namespace ns. The second segment may also come from a `use` of the
 // first (via_uses).
 attach fn lookup_path_ns(this: checker&, ns: u32, p: path&) -> found? {
+    if (ns != 0 && p.segs.len > 1 && this.in_shims(p.span)) {
+        val f = this.lookup_path_ns(0, p);
+        if (f) {
+            return f;
+        }
+    }
     var f = this.lookup_in(ns, p.segs.at(0).name, p.segs.len > 1) ?? return null;
     match (f) {
         .DECLS(ds) => {

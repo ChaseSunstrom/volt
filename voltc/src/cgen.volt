@@ -15,7 +15,6 @@ struct cgen {
     defs: std::string = {};
     locals: std::vec<str> = {};       // C names of the current fn's locals
     globals: std::map<str, bool> = {}; // file-scope C names, which locals avoid (global_names)
-    macros: std::map<str, bool> = {};  // the C imports' macros, which locals and members avoid
     // fn_idx: the fn whose body is being written; tmp: its fresh() counter
     fn_idx: u32 = 0;
     tmp: u32 = 0;
@@ -103,7 +102,7 @@ attach fn complex_member(this: cgen&, t: u32, mt: u32) -> bool {
     }
 }
 
-// n as a C member name, renamed volt_kw_n when it is a C keyword or a macro of an import's headers
+// n as a C member name, renamed volt_kw_n when it is a C keyword
 attach fn put_member(this: cgen&, out: std::string&, n: str) -> void {
     if (n.len > 0 && n[0] == '@') {
         // padding in Volt's copy of a C struct (clang.volt's pad_fields): @pad0 is volt_pad0
@@ -111,7 +110,7 @@ attach fn put_member(this: cgen&, out: std::string&, n: str) -> void {
         out.append(n[1..]);
         return;
     }
-    if (c_member(n).len == 0 || this.macros.get(n) != null) {
+    if (c_member(n).len == 0) {
         out.append("volt_kw_");
     }
     out.append(n);
@@ -2613,7 +2612,7 @@ attach fn name_locals(this: cgen&, i: u32) -> void {
         var name = base;
         // renamed, it only has to be free (a user's own x_3 may hold the name x gets: add _k again)
         var bad = base.len == 0 || c_reserved(base);
-        while (bad || seen.get(name) != null || this.globals.get(name) != null || this.macros.get(name) != null) {
+        while (bad || seen.get(name) != null || this.globals.get(name) != null) {
             bad = false;
             var n = S(name);
             n.push('_');
@@ -2813,12 +2812,13 @@ struct c_file {
     text: std::string;
 }
 
-// the C for the whole program as files: volt.h (prelude, types, prototypes, global declarations),
-// runtime.c, one .c per Volt source file holding its functions and globals, glue.c (generated
-// helpers: drop and copy glue, error names), and program.c, which includes them all: the program
-// builds as that one unit, so nothing about linkage changes
+// the C for the whole program as files: prelude.h, runtime.c (before the C imports' headers, so none
+// of their macros reaches it), volt.h (those headers, types, prototypes, global declarations), one .c
+// per Volt source file holding its functions and globals, glue.c (generated helpers: drop and copy
+// glue, error names), and program.c, which includes them all: the program builds as that one unit, so
+// nothing about linkage changes
 attach fn c_files(this: checker&) -> std::vec<c_file> {
-    var g: cgen = { c: this, macros: this.c_own_macros() };
+    var g: cgen = { c: this };
     val live = reachable(this);
     // which output file each source file goes to (glue for no source)
     val glue_file = this.files.len;
@@ -2917,28 +2917,51 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     // every type is named by now, so its definitions can go out
     g.type_defs();
     var files: std::vec<c_file> = {};
-    var h = S("// volt.h: what every part of the program needs: the runtime prelude, C headers, the types,\n// and the declarations of every function and global\n");
+    var p = S("// prelude.h: what every part of the program needs, the runtime too\n");
     // the layouts folded at compile time are only right for a C compiler with the same pointers
     if (usize_bits == 32) {
-        h.append("#if __SIZEOF_POINTER__ != 4\n#error \"this C is for 32-bit pointers (--cfg pointer_bits=32)\"\n#endif\n");
+        p.append("#if __SIZEOF_POINTER__ != 4\n#error \"this C is for 32-bit pointers (--cfg pointer_bits=32)\"\n#endif\n");
     } else {
-        h.append("#if __SIZEOF_POINTER__ != 8\n#error \"this C is for 64-bit pointers (voltc's --cfg pointer_bits=32 makes C for 32-bit ones)\"\n#endif\n");
+        p.append("#if __SIZEOF_POINTER__ != 8\n#error \"this C is for 64-bit pointers (voltc's --cfg pointer_bits=32 makes C for 32-bit ones)\"\n#endif\n");
     }
-    h.append(this.c_first);
+    p.append(this.c_first);
     if (!this.opts.release) {
-        h.append("#define VOLT_DEBUG_ALLOC 1\n");
+        p.append("#define VOLT_DEBUG_ALLOC 1\n");
     }
     // --backtrace: the call stack a panic lists; without it, a debug panic says how to get one
     if (this.opts.backtrace) {
-        h.append("#define VOLT_BACKTRACE 1\n");
+        p.append("#define VOLT_BACKTRACE 1\n");
     } else if (!this.opts.release) {
-        h.append("#define VOLT_PANIC_NOTE 1\n");
+        p.append("#define VOLT_PANIC_NOTE 1\n");
     }
-    h.append(PRELUDE_H);
-    h.push('\n');
+    p.append(PRELUDE_H);
+    put(&files, { name: S("prelude.h"), text: move p });
+    if (this.opts.runtime) {
+        var rt = S("// runtime.c: the runtime (allocator, arguments), defined once in each program\n");
+        rt.append(RUNTIME_H);
+        put(&files, { name: S("runtime.c"), text: move rt });
+    }
+    var h = S("// volt.h: C headers, the types, and the declarations of every function and global\n");
+    // the C headers, whose macros are theirs: past them each name the program's C has is back to what
+    // it was
+    var rest: std::vec<str> = {};
+    put(&rest, g.fwd.as_str());
+    put(&rest, g.defs.as_str());
+    put(&rest, kept_defs.as_str());
+    put(&rest, protos.as_str());
+    put(&rest, global_decls.as_str());
+    for (t&) in parts.items() {
+        put(&rest, t.as_str());
+    }
+    val names = this.c_macros_in(&rest);
+    for (n) in names.items() {
+        h.append(fmt("#pragma push_macro(\"{}\")\n", S(n)).as_str());
+    }
     val none: std::vec<str> = {};
     h.append(this.c_unit_c(null, &none).as_str());
-    h.append(this.c_undefs(&g.macros).as_str());
+    for (n) in names.items() {
+        h.append(fmt("#pragma pop_macro(\"{}\")\n", S(n)).as_str());
+    }
     h.append("\n// ---------- types ----------\n\n");
     h.append(g.fwd.as_str());
     h.append(g.defs.as_str());
@@ -2950,11 +2973,6 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
         h.append(global_decls.as_str());
     }
     put(&files, { name: S("volt.h"), text: move h });
-    if (this.opts.runtime) {
-        var rt = S("// runtime.c: the runtime (allocator, arguments), defined once in each program\n");
-        rt.append(RUNTIME_H);
-        put(&files, { name: S("runtime.c"), text: move rt });
-    }
     // a file per Volt source with code in it, named after it (a package's prefixed with the package)
     var taken: std::map<str, bool> = {};
     for (i) in 0..parts.len {
@@ -2997,8 +3015,8 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
         put(&files, { name: move name, text: move head });
     }
     // the unit that includes them all
-    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it. voltc passes\n// -fwrapv -fno-strict-aliasing -ffp-contract=off, which this C counts on when it's optimized\n#include \"volt.h\"\n");
-    for (k) in 1..files.len {
+    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it. voltc passes\n// -fwrapv -fno-strict-aliasing -ffp-contract=off, which this C counts on when it's optimized\n");
+    for (k) in 0..files.len {
         prog.append("#include \"");
         prog.append(files.at(k).name.as_str());
         prog.append("\"\n");

@@ -16,11 +16,12 @@ per function saying where it was declared. `voltc emit-c app.volt -o out/` write
 
 | File | What's in it |
 | --- | --- |
-| `volt.h` | the prelude, and every type and function declaration |
+| `prelude.h` | what the rest use: checked arithmetic, printing, libc's functions |
+| `runtime.c` | the small runtime: the allocator wrapper and argv |
+| `volt.h` | the C headers the program imports, and every type and function declaration |
 | `NAME.c` | one per Volt source file: its functions (`std_fmt.c` for std's `fmt.volt`) |
 | `glue.c` | generated helpers (deleting and copying values, error names), when there are any |
-| `runtime.c` | the small runtime: the allocator wrapper and argv |
-| `program.c` | includes them all, so `cc out/program.c` builds the program |
+| `program.c` | includes them all in this order, so `cc out/program.c` builds the program |
 
 Only functions the program can reach, and `export fn`s, are emitted. Here is a function and what it
 becomes:

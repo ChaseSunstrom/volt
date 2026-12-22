@@ -88,7 +88,8 @@ struct bind {
     // declares them in)
     layout: std::vec<u32> = {};
     uses_str: bool = false;
-    // the types (see plain) whose names in Go or Ruby another of the package's has: Result, beside result
+    // the types (see plain) whose names in Go, Ruby or Java another of the package's has: Result, beside
+    // result (Java's compiler writes a file for each, one file where names in two cases are)
     twins: std::vec<std::string> = {};
     // the export fns' C names, once c_named has asked
     exported: std::vec<str> = {};
@@ -2089,14 +2090,20 @@ attach fn tname(this: bind&, t: u32) -> std::string {
 
 // fills in twins (see type_names)
 attach fn find_twins(this: bind&) -> void {
-    if (this.lang != "go" && this.lang != "ruby") {
+    if (this.lang != "go" && this.lang != "ruby" && this.lang != "java") {
         return;
     }
+    var names = this.type_names();
+    for (t&) in this.traits.items() {
+        put(&names, this.tname(this.trait_of(*t)));
+    }
     var seen: std::vec<std::string> = {};
-    for (n&) in this.type_names().items() {
+    for (n&) in names.items() {
         var made = rb_const(n.as_str());
         if (this.lang == "go") {
             made = go_name(n.as_str());
+        } else if (this.lang == "java") {
+            made = n.as_str().to_lower();
         }
         if (is_named(&seen, made.as_str())) {
             put(&this.twins, copy *n);

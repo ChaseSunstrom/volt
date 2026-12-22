@@ -151,6 +151,20 @@ fn code_blocks() {
     assert!(bad.is_empty(), "{} of {checked} code blocks are wrong:\n\n{}", bad.len(), bad.join("\n\n"));
 }
 
+/// What voltc doc says of a comment: its text, whether it's written // or ///
+#[test]
+fn doc_comments() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("doc-comments/slashes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("slashes.volt"), "/// a file\n\n/// adds one\n///\n/// to x\npublic fn inc(x: i32) -> i32 { return x + 1; }\n\n// takes one\npublic fn dec(x: i32) -> i32 { return x - 1; }\n").unwrap();
+    let o = Command::new(common::voltc()).args(["doc", "slashes", "--pkg"]).arg(format!("slashes={}", dir.display())).output().unwrap();
+    assert!(o.status.success(), "voltc doc slashes: {}", String::from_utf8_lossy(&o.stderr));
+    let json = String::from_utf8(o.stdout).unwrap();
+    for want in ["\"doc\":\"a file\"", "\"doc\":\"adds one\\n\\nto x\"", "\"doc\":\"takes one\""] {
+        assert!(json.contains(want), "voltc doc slashes lacks {want}:\n{json}");
+    }
+}
+
 #[test]
 fn std_reference() {
     let o = Command::new(common::voltc()).args(["doc", "std", "--std"]).arg(Path::new(ROOT).join("std")).output().unwrap();

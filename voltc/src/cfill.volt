@@ -19,7 +19,8 @@ val C_UNIT: str = "volt_c_import.c";
 
 // headers (their #include lines, as text) parsed as C of standard, with the probes' text after them;
 // none when libclang can't at all. After an error in the headers it reads on, as clang does
-attach fn c_read(this: checker&, src: str, probes: str, standard: str) -> c_unit? {
+// (inside: the probes are in functions, c_inner_probe_text's)
+attach fn c_read(this: checker&, src: str, probes: str, standard: str, inside: bool = false) -> c_unit? {
     var args: std::vec<str> = {};
     put(&args, "-x");
     put(&args, "c");
@@ -31,7 +32,8 @@ attach fn c_read(this: checker&, src: str, probes: str, standard: str) -> c_unit
     }
     var text = S(src);
     text.append(probes);
-    var u: c_unit = { tu: clang_parse(C_UNIT, text.as_str(), &args) };
+    // (64: CXTranslationUnit_SkipFunctionBodies)
+    var u: c_unit = { tu: clang_parse_opts(C_UNIT, text.as_str(), &args, if (inside) 0 else 64) };
     if (u.tu.tu == null) {
         return null;
     }
@@ -66,6 +68,12 @@ attach fn c_read(this: checker&, src: str, probes: str, standard: str) -> c_unit
             continue; // (one with an error in it: its types are what clang guessed, an int for an unknown name)
         }
         val name = this.intern(cursor_name(*c));
+        if (inside && starts_with(name, "volt_in")) {
+            for (v&) in vars_in(*c).items() {
+                u.vars.put(this.intern(cursor_name(*v)), *v);
+            }
+            continue;
+        }
         var of = &u.records;
         if (k == clang::CXCursor_FunctionDecl) {
             of = &u.fns;
@@ -345,6 +353,46 @@ attach fn c_readings(this: checker&, d: cdecls&, u: c_unit&, names: std::vec<str
     return out;
 }
 
+// names' probes on the same lines as c_probe_text's, each name's in a function: what only one can have
+// (needs_function) isn't a type, nor a constant
+fn c_inner_probe_text(names: std::vec<str>&) -> std::string {
+    var out = S("");
+    for (i) in 0..names.len {
+        val n = *names.at(i);
+        val k = unum(@cast<u64>(i));
+        out.append(fmt3("static void volt_in{}(void) {{ __typeof__({}) *volt_mt{};\n", copy k, S(n), copy k).as_str());
+        out.append(fmt2("static const __auto_type volt_mv{} = {};\n\n", copy k, S(n)).as_str());
+        out.append(fmt2("__typeof__(&({})) volt_ma{}; }}\n", S(n), copy k).as_str());
+    }
+    return out;
+}
+
+// the readings in got of the macros only a function can have, worked out in one; gives those macros
+attach fn c_inner_readings(this: checker&, d: cdecls&, u: c_unit&, src: str, names: std::vec<str>&, p: c_probes&, got: std::vec<c_reading>&) -> std::map<str, bool> {
+    var out: std::map<str, bool> = {};
+    var at: std::vec<usize> = {};
+    var some: std::vec<str> = {};
+    for (i) in 0..names.len {
+        val said = u.errors.get((p.second ?? p.first) + @cast<u32>(i) * PROBE_LINES) ?? continue;
+        if (needs_function(said.as_str())) {
+            put(&at, i);
+            put(&some, *names.at(i));
+        }
+    }
+    if (at.len == 0) {
+        return out;
+    }
+    var text = c_redefined(d, &some);
+    val first = line_count(src) + line_count(text.as_str()) + 1;
+    text.append(c_inner_probe_text(&some).as_str());
+    var inner = this.c_read(src, text.as_str(), this.c_import_std, true) ?? return out;
+    for (i) in 0..at.len {
+        out.put(*some.at(i), true);
+        *got.at(*at.at(i)) = this.c_reading_of(d, &inner, unum(@cast<u64>(i)), first + @cast<u32>(i) * PROBE_LINES, false);
+    }
+    return out;
+}
+
 // why clang has nothing for a name: the header's first error, when it has one
 attach fn no_reading(this: c_unit&) -> std::string {
     if (this.broken == null) {
@@ -389,7 +437,7 @@ attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, l
     val r = rt ?? return c_reading::NOTHING(fmt("it's a {}, which Volt has no type for", type_spelling(ct)));
     // a pointer to what's gone once the C function reading it returns, unless it's constant literals,
     // which outlive it in a static object
-    val dies = c_dies(*tv, false);
+    val dies = c_dies(*tv, false, false);
     if (dies.what.len() > 0 && points(ct)) {
         if (dies.fixed && !holds(ct) && u.errors.get(line + 1) == null) {
             return c_reading::KEPT(move r);
@@ -402,7 +450,7 @@ attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, l
     if (decays) {
         return c_reading::POINTER(move r);
     }
-    val local = c_dies(*tv, true);
+    val local = c_dies(*tv, true, false);
     if (scalar && u.errors.get(line + 3) == null && clang::clang_isConstQualifiedType(t) == 0 && local.what.len() == 0) {
         return c_reading::PLACE(move r);
     }
@@ -417,12 +465,15 @@ struct c_local {
 
 // what in the C expression under c (a probe's __typeof__) is gone when the function evaluating it
 // returns, and its value may point at: a compound literal's address, or an array one; an array of a
-// struct returned by value; alloca's memory. held: c's own address is part of the value
-fn c_dies(c: clang::CXCursor, held: bool) -> c_local {
+// struct returned by value; alloca's memory; a variable of the expression's own. held: c's own
+// address is part of the value; aside: c is a call's argument, or a statement before the value,
+// where the address of a variable is usually for something else
+fn c_dies(c: clang::CXCursor, held: bool, aside: bool) -> c_local {
     val k = clang::clang_getCursorKind(c);
     val t = clang::clang_getCanonicalType(clang::clang_getCursorType(c));
     val array = t.kind == clang::CXType_ConstantArray || t.kind == clang::CXType_IncompleteArray;
     var on = held;
+    var by = aside;
     var found: c_local = {};
     if (k == clang::CXCursor_CompoundLiteralExpr) {
         if (held || array) {
@@ -447,11 +498,26 @@ fn c_dies(c: clang::CXCursor, held: bool) -> c_local {
             return { what: S("alloca's memory") };
         }
         on = false;
+        by = true;
     } else if (k == clang::CXCursor_MemberRefExpr) {
         on = held || array;
+    } else if (k == clang::CXCursor_DeclRefExpr) {
+        val v = clang::clang_getCursorReferenced(c);
+        val own = clang::clang_getCursorKind(clang::clang_getCursorSemanticParent(v)) == clang::CXCursor_FunctionDecl;
+        if (own && !aside && (held || array) && clang::clang_Cursor_getStorageClass(v) != clang::CX_SC_Static) {
+            return { what: fmt("the macro's variable {}", cursor_name(c)) };
+        }
     }
-    for (x&) in children(c).items() {
+    val under_c = children(c);
+    for (i) in 0..under_c.len {
+        val x = under_c.at(i);
         var under = on;
+        if (k == clang::CXCursor_CompoundStmt && i + 1 < under_c.len) {
+            under = false; // (({ ...; x; }) is x)
+            by = true;
+        } else if (k == clang::CXCursor_CompoundStmt) {
+            by = aside;
+        }
         val xt = clang::clang_getCanonicalType(clang::clang_getCursorType(*x));
         if (k == clang::CXCursor_UnaryOperator && t.kind == clang::CXType_Pointer) {
             // (&x, not *p or p++)
@@ -459,13 +525,41 @@ fn c_dies(c: clang::CXCursor, held: bool) -> c_local {
         } else if (xt.kind == clang::CXType_Pointer && k != clang::CXCursor_ParenExpr && k != clang::CXCursor_VarDecl) {
             under = false; // (p->m, p[i]: where p points)
         }
-        val g = c_dies(*x, under);
+        val g = c_dies(*x, under, by);
         if (g.what.len() > 0) {
             found.fixed = g.fixed && (found.fixed || found.what.len() == 0);
             found.what = copy g.what;
         }
     }
     return found;
+}
+
+// does clang's error for an expression say only a function can have it: a statement expression, or a
+// compound literal of what isn't constant?
+fn needs_function(said: str) -> bool {
+    return contains(said, "not a compile-time constant") || contains(said, "not allowed at file scope");
+}
+
+// the variable declaration c, or those of the function c
+fn vars_in(c: clang::CXCursor) -> std::vec<clang::CXCursor> {
+    var out: std::vec<clang::CXCursor> = {};
+    if (clang::clang_getCursorKind(c) == clang::CXCursor_VarDecl) {
+        put(&out, c);
+        return out;
+    }
+    for (b&) in children(c).items() {
+        if (clang::clang_getCursorKind(*b) != clang::CXCursor_CompoundStmt) {
+            continue;
+        }
+        for (s&) in children(*b).items() {
+            for (v&) in children(*s).items() {
+                if (clang::clang_getCursorKind(*v) == clang::CXCursor_VarDecl) {
+                    put(&out, *v);
+                }
+            }
+        }
+    }
+    return out;
 }
 
 // is t a pointer or an array, or a struct with one in it?
@@ -627,8 +721,10 @@ attach fn c_ask(this: checker&, d: cdecls&, res: c_imported&) -> c_unit? {
         this.c_fill(d, &u);
     }
     var got = this.c_readings(d, &u, &names, &probes);
+    val within = this.c_inner_readings(d, &u, src.as_str(), &names, &probes, &got);
     for (i) in 0..macros {
         val n = *names.at(i);
+        val inner = within.get(n) != null;
         match (*got.at(i)) {
             .NUM(v) => { put(&d.consts, { name: n, v: v }); },
             .TEXT(s) => { put(&d.str_consts, { name: n, text: this.intern(copy s) }); },
@@ -636,10 +732,10 @@ attach fn c_ask(this: checker&, d: cdecls&, res: c_imported&) -> c_unit? {
                 put(&d.typedef_order, n);
                 d.typedefs.put(n, copy *t);
             },
-            .VALUE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "r" }); },
-            .POINTER(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "a" }); },
+            .VALUE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "r", inner: inner }); },
+            .POINTER(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "a", inner: inner }); },
             .KEPT(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "k" }); },
-            .PLACE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "l" }); },
+            .PLACE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "l", inner: inner }); },
             .NOTHING(why) => { d.whys.put(n, this.intern(copy why)); },
         }
     }

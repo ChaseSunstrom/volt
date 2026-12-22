@@ -8996,7 +8996,7 @@ attach fn module_pcm(this: checker&, name: str, path: str, args: std::vec<str>&,
         key.push(' ');
     }
     key.append(cx_str(clang::clang_getClangVersion()).as_str());
-    val dir = fmt("{}/cpp-modules", cache_base());
+    val dir = fmt("{}/cpp-modules", user_cache() ?? return fails(span, "C++ modules: there's no $HOME to keep a precompiled one in: set $VOLT_CACHE to a directory of yours"));
     std::fs::create_dir_all(dir.as_str()) catch |e| {};
     var safe = S("");
     for (ch) in name {
@@ -9201,8 +9201,8 @@ attach fn probe_head(this: cpp_gen&) -> void {
         return;
     }
     this.head_asked = true;
-    val base = cache_base();
-    if (this.inst_args.len < 2 || base.as_str() == "/tmp/volt-cache" || !this.inst_src.as_str().starts_with("#include ")) {
+    val base = user_cache() ?? return;
+    if (this.inst_args.len < 2 || !this.inst_src.as_str().starts_with("#include ")) {
         return;
     }
     for (a) in this.inst_args.items() {

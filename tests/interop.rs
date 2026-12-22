@@ -601,6 +601,11 @@ fn bindings_names() {
         Some(bin) => {
             bindings("java", "java/names.java");
             at("java", &bin.join("javac"), &["-Xlint:all", "-Werror", "-encoding", "UTF-8", "-d", "classes", "names.java"]);
+            // (on Windows and macOS two class files whose names differ in case only are one)
+            let mut classes: Vec<String> = std::fs::read_dir(e.dir.join("java/classes")).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().to_lowercase()).collect();
+            classes.sort();
+            let twice: Vec<_> = classes.windows(2).filter(|w| w[0] == w[1]).map(|w| &w[0]).collect();
+            assert!(twice.is_empty(), "class files that are one on Windows: {twice:?}");
         }
         None => eprintln!("no JDK 22 or later (javac): skipping its bindings of names"),
     }

@@ -371,9 +371,12 @@ fn file_doc(text: str) -> std::string {
     return out;
 }
 
-// `// text` → `text`
+// `// text` → `text`, and `/// text`
 fn comment_body(line: str) -> str {
     var b = line[2..line.len];
+    if (b.len > 0 && b[0] == '/') {
+        b = b[1..b.len];
+    }
     if (b.len > 0 && b[0] == ' ') {
         b = b[1..b.len];
     }
