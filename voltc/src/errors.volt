@@ -298,7 +298,7 @@ attach fn orelse(this: checker&, a: expr&, b: expr&, span: span) -> compile_erro
             },
         }
     }
-    val a0 = try this.expr(a, null);
+    val a0 = this.whole_place(a) ?? try this.expr(a, null);
     val av = try this.take(a0, a.span); // the payload comes out, so an owning optional moves
     if (this.t.is_ptr(av.ty)) {
         // p ?? x: a T* that isn't null is a T& (void* stays void*)
@@ -354,7 +354,7 @@ struct cond_code {
 
 // condition of if/while: bool, or an optional (present?). A local optional gets narrowed.
 attach fn cond(this: checker&, c: expr&) -> compile_error!cond_code {
-    val v = try this.expr(c, BOOL);
+    val v = this.whole_place(c) ?? try this.expr(c, BOOL);
     if (this.t.is_ptr(v.ty)) {
         // a pointer is true when it isn't null; a local T* narrows to a T& inside
         val test = this.ir.binary(binop_ir::NE, v.c, this.ir.node(ir_kind::NULLPTR, v.ty), BOOL);
@@ -382,6 +382,30 @@ attach fn cond(this: checker&, c: expr&) -> compile_error!cond_code {
     }
     val b = try this.coerce(v, BOOL, c.span);
     return { test: b.c, narrow: null };
+}
+
+// e as the whole optional or pointer it is, when an if or while around has narrowed it: the branch
+// may have changed it since, and tests it again (`if (cur)`, `cur ?? x`, `cur == null`). None for a
+// value that is itself a condition (a bool?'s bool)
+attach fn whole_place(this: checker&, e: expr&) -> tval? {
+    val key = this.place_key(e) ?? return null;
+    val l = this.lookup_local(key) ?? return null;
+    val c = l.orig_c ?? return null;
+    val t = this.t.ref_inner(l.ty) ?? l.ty;
+    if (t == BOOL || this.t.is_ptr(t) || this.t.opt_inner(t) != null) {
+        return null;
+    }
+    if (this.opts.lsp) {
+        this.lsp_local_use(c, key, l.orig_ty, e.span);
+    }
+    var v = vpure(l.orig_ty, c);
+    v.lv = true;
+    v.mutable = l.mutable;
+    v.ro = l.ro;
+    v.via = l.via;
+    v.root = l.root;
+    v.own = l.own;
+    return v;
 }
 
 // "x", "x.a.b", "this.next": places that narrowing can name
@@ -436,15 +460,7 @@ attach fn wrapper_field(this: checker&, b: tval&, name: str, span: span) -> comp
             if (b.lv) {
                 // a place: .value names the payload in place (a borrow: ownership stays put, and
                 // &x.value is its address)
-                val pt = this.t.ref_to(b.ty);
-                val o = this.tmp_local("o", pt);
-                val obj = this.ir.deref(o.c, b.ty);
-                var stmts = nodes(this.ir.decl(o.id, this.ir.addr(b.c, pt)));
-                val p = this.opt_parts(b.ty, obj);
-                put(&stmts, this.ir.if_(this.ir.unary(unop_ir::NOT, p.has, BOOL), this.on_bad("unwrapped a null value", loc), null));
-                val it = this.t.ref_to(inner);
-                val at = this.ir.seq(move stmts, this.ir.addr(p.value, it), it);
-                var r = vnew(inner, this.ir.deref(at, inner));
+                var r = vnew(inner, this.opt_place(b.ty, b.c, inner, span));
                 r.lv = true;
                 r.mutable = b.mutable;
                 return r;

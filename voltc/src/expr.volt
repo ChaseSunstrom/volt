@@ -95,8 +95,27 @@ attach fn narrow_recheck(this: checker&, l: local&) -> bool {
     return this.niche(inner);
 }
 
+// Is this an optional with a flag beside its value (an i32?), narrowed by if/while, that the branch
+// can set to null again (`x = next()`, or through a reference)?
+attach fn narrow_flagged(this: checker&, l: local&) -> bool {
+    return l.orig_c != null && l.mutable && !this.narrow_recheck(l);
+}
+
+// the value held by the optional (of type opt) at place c, as a place of type t: stops the program
+// when it's null
+attach fn opt_place(this: checker&, opt: u32, c: u32, t: u32, span: span) -> u32 {
+    val pt = this.t.ref_to(opt);
+    val o = this.tmp_local("o", pt);
+    val p = this.opt_parts(opt, this.ir.deref(o.c, opt));
+    val missing = this.ir.unary(unop_ir::NOT, p.has, BOOL);
+    val check = this.ir.if_(missing, this.on_bad("unwrapped a null value", this.loc(span)), null);
+    val it = this.t.ref_to(t);
+    return this.ir.deref(this.ir.seq(nodes2(this.ir.decl(o.id, this.ir.addr(c, pt)), check), this.ir.addr(p.value, it), it), t);
+}
+
 // a local as a value. A narrowed pointer re-checks for null on each read in debug builds (a null
-// one traps like `->` would); release builds don't check, like every raw pointer deref
+// one traps like `->` would); release builds don't check, like every raw pointer deref. Any other
+// narrowed optional that can be changed is checked as its .value is, in every build
 attach fn local_val(this: checker&, l: local&, span: span) -> tval {
     var v = vpure(l.ty, l.c);
     v.lv = true;
@@ -105,6 +124,10 @@ attach fn local_val(this: checker&, l: local&, span: span) -> tval {
     v.via = l.via;
     v.root = l.root;
     v.own = l.own;
+    if (this.narrow_flagged(l)) {
+        v.c = this.opt_place(l.orig_ty, l.orig_c ?? 0, l.ty, span);
+        return v;
+    }
     if (this.opts.release || !this.narrow_recheck(l)) {
         return v;
     }
@@ -867,7 +890,7 @@ attach fn path_expr(this: checker&, p: path&, want: u32?, span: span) -> compile
             if (this.opts.lsp) {
                 this.lsp_local_use(l.orig_c ?? l.c, name, l.ty, span);
             }
-            if (this.narrow_recheck(&l)) {
+            if (this.narrow_recheck(&l) || this.narrow_flagged(&l)) {
                 return this.local_val(&l, span);
             }
             if (this.cx.moved.has(l.c)) {

@@ -296,6 +296,13 @@ fn is_plain_place(e: expr&) -> bool {
     }
 }
 
+fn is_null_lit(e: expr&) -> bool {
+    match (e.kind) {
+        .NULL => { return true; },
+        default => { return false; },
+    }
+}
+
 // Binary operators. The right operand is checked expecting the left's type (so literals adapt),
 // integer constants fold, and integer arithmetic traps on overflow in debug builds.
 attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, span: span) -> compile_error!tval {
@@ -322,6 +329,17 @@ attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, sp
     // a literal past i128's maximum on the left is a u128, the one type that holds it
     if (operand_want == null && past_i128_lit(ae)) {
         operand_want = int_id(int_ty::U128);
+    }
+    if ((op == binop::EQ || op == binop::NE) && (is_null_lit(ae) || is_null_lit(be))) {
+        // a narrowed optional or pointer tested against null again
+        var x = ae;
+        if (is_null_lit(ae)) {
+            x = be;
+        }
+        val whole = this.whole_place(x);
+        if (whole) {
+            return this.compare(op, whole, vpure(NULL_TY, this.ir.zero(VOIDPTR)), span);
+        }
     }
     // a C enum's value is its number to operators, as in C
     val a = this.c_enum_view(try this.expr(ae, operand_want));
@@ -991,26 +1009,27 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     this.note_write(&l);
     this.note_mut(&l);
     if (op == null) {
-        // a narrowed optional takes either its payload type or the full optional back; a narrowed
-        // pointer is always stored whole (its checked read would trap on a null one)
+        // a narrowed optional or pointer is always stored whole, so it takes a value or null (and
+        // storing one isn't a read of what it holds, which is checked)
         val key = this.place_key(le);
         if (key) {
             val lo = this.lookup_local(key);
             if (lo != null && (lo ?? { c: 0, ty: 0, mutable: false }).orig_c != null) {
                 val loc = lo ?? { c: 0, ty: 0, mutable: false };
-                val r = try this.expr(re, l.ty);
+                var want = l.ty;
+                if (this.t.opt_inner(loc.orig_ty) != null) {
+                    want = loc.orig_ty;
+                }
+                val r = try this.expr(re, want);
                 this.note_store(&l, &r);
                 this.assigned(le, l.ty, span);
                 if (fresh) {
                     this.note_loan(fresh, fresh_name, &r);
                 }
-                if (!this.coercible(&r, l.ty) || this.narrow_recheck(&loc)) {
-                    var whole = vpure(loc.orig_ty, loc.orig_c ?? 0);
-                    whole.lv = true;
-                    whole.mutable = l.mutable;
-                    return this.store(whole, r, re.span);
-                }
-                return this.store(l, r, re.span);
+                var whole = vpure(loc.orig_ty, loc.orig_c ?? 0);
+                whole.lv = true;
+                whole.mutable = l.mutable;
+                return this.store(whole, r, re.span);
             }
         }
         val rr = try this.expr(re, l.ty);
@@ -1049,7 +1068,17 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     // evaluate the target once
     var pre: std::vec<u32> = {};
     var target = l.c;
-    if (!l.pure) {
+    var checked = false; // a narrowed optional's place, which checks that it holds a value
+    match (this.ir.at(l.c).kind) {
+        .DEREF(p) => {
+            match (this.ir.at(p).kind) {
+                .SEQ(ss, v) => { checked = true; },
+                default => {},
+            }
+        },
+        default => {},
+    }
+    if (!l.pure || checked) {
         val pt = this.t.ref_to(place_ty);
         val p = this.tmp_local("p", pt);
         put(&pre, this.ir.decl(p.id, this.ir.addr(l.c, pt)));
