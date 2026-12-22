@@ -682,11 +682,18 @@ attach fn ret(this: checker&, v: expr*, span: span) -> compile_error!tval {
         default => {},
     }
     var value: tval? = null;
+    var may_fail = false; // an error, or an error union that may hold one: anything else is a success
     if (v) {
         val e = v;
         try this.escapes(e, rt);
         this.warn_held_return(e);
         val x = try this.expr(e, rt);
+        may_fail = x.ty == ANYERR;
+        match (*this.t.get(x.ty)) {
+            .ERR_UNION(a, b) => { may_fail = true; },
+            .ENUM(id) => { may_fail = this.ei(id).is_error; },
+            default => {},
+        }
         // a std::func in this function's own memory lends its fn only while it lives
         if ((this.fn_holder(x.ty) ?? NO_TY) == rt && x.via == null && x.root != null) {
             return fail(e.span, fmt3("can't return '{}' as a {}: the fn value a {} lends is gone once it is, when this function returns (return the std::func itself)", S(x.root ?? ""), this.ty_name(rt), this.ty_name(x.ty)));
@@ -704,7 +711,7 @@ attach fn ret(this: checker&, v: expr*, span: span) -> compile_error!tval {
     val top = this.cx.scopes.len - 1;
     var defers = try this.scope_exit_code(top, 0, false);
     val slot = this.ret_slot();
-    if (is_eu && this.has_errdefer(top)) {
+    if (is_eu && may_fail && this.has_errdefer(top)) {
         val err_defers = try this.scope_exit_code(top, 0, true);
         {
             val code = this.eu_code(rt, slot.c);
