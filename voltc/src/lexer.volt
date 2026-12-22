@@ -321,7 +321,7 @@ fn lex(src: str, file: u32) -> compile_error!std::vec<token> {
             val rest = src[i..src.len];
             var found = false;
             for (p) in PUNCTS {
-                if (starts_with(rest, p)) {
+                if (p[0] == c && starts_with(rest, p)) {
                     i += p.len;
                     t = tok::PUNCT(p);
                     found = true;

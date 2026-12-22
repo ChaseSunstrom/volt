@@ -13,8 +13,11 @@ val KEYWORDS: str[] = {
 };
 
 fn is_keyword(s: str) -> bool {
+    if (s.len == 0) {
+        return false;
+    }
     for (k) in KEYWORDS {
-        if (k == s) {
+        if (k[0] == s[0] && k == s) {
             return true;
         }
     }
