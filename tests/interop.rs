@@ -3406,3 +3406,13 @@ fn cpp_derive7() {
         assert_eq!(ok(e.voltc(&["run", "cpp_derive7.volt", "--backend", backend]), "voltc run cpp_derive7.volt"), "bolt 21 7\npart 3 2\n", "{backend}");
     }
 }
+
+#[test]
+fn cpp_use_field() {
+    // a public field of an instance whose members are worked out per use (a std::map's pair) has a
+    // getter too, as a declared class's field has: kv.first(), and kv.first as before
+    let e = Env::new("cpp-use-field");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_use_field.volt", "--backend", backend]), "voltc run cpp_use_field.volt"), "ann 30\nbo 4\nann 30\nbo 4\n", "{backend}");
+    }
+}

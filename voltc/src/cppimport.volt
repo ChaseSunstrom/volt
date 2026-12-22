@@ -3704,6 +3704,13 @@ attach fn cpp_handle_method(this: checker&, sid: u32, r: tval, name: str, gargs:
                 return this.cpp_member_error(e2, sid, name[4..name.len]);
             };
         }
+        // a public field's getter, as a class the import declares has one
+        if (args.len == 0 && gargs.len == 0) {
+            val f = this.cpp_handle_field(sid, r, name, span);
+            if (f) {
+                return f;
+            }
+        }
         return this.cpp_member_error(e, sid, name);
     };
     return v;
