@@ -1,7 +1,8 @@
 // The website: site/gen, built by the bootstrap compiler, makes every page (the docs under
 // site/src/content/docs, a std::FILE page per file in site/src/data/std.json, the landing page and
 // 404) for the address it's given, refuses to finish when a link goes nowhere, and loads nothing
-// from anywhere else.
+// from anywhere else; site/check-live.sh tells a site served where it was made for from one that
+// isn't.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -292,6 +293,54 @@ fn links_follow_the_address() {
             assert!(!html.contains("chasesunstrom.github.io"), "{page} for {url} names the usual address");
         }
     }
+}
+
+/// site/check-live.sh, which the Pages workflow runs on what it deployed, passes a site served where
+/// it was made for and fails one that's served somewhere else (as it was when the repository's name
+/// changed) or lacks a file
+#[cfg(unix)]
+#[test]
+fn check_live_tells_a_misplaced_site() {
+    use std::io::{BufRead, BufReader, Write};
+    // what GitHub Pages does with a site under /volt/: files, a directory's index.html, else 404.html
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let served = temp("served");
+    let dir = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, dir) = (stream.unwrap(), dir.clone());
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                let Some(request) = lines.next() else { return };
+                for _ in lines.take_while(|l| !l.is_empty()) {}
+                let path = request.split(' ').nth(1).unwrap().split('?').next().unwrap();
+                let file = path.strip_prefix("/volt/").map(|p| dir.join(if p.is_empty() || p.ends_with('/') { format!("{p}index.html") } else { p.to_string() }));
+                let (status, body) = match file.and_then(|f| std::fs::read(f).ok()) {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", std::fs::read(dir.join("404.html")).unwrap()),
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).and_then(|_| stream.write_all(&body));
+            });
+        }
+    });
+    let check = |build: &str| {
+        let r = Command::new("sh").arg(Path::new(ROOT).join("site/check-live.sh")).arg(format!("{host}/volt/")).arg(build).env("NO_PROXY", "127.0.0.1").output().unwrap();
+        (r.status.success(), format!("{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr)))
+    };
+
+    copy_dir(&site_for("placed", &format!("{host}/volt")), &served);
+    std::fs::write(served.join("build.txt"), "1234abc\n").unwrap();
+    let (ok, said) = check("1234abc");
+    assert!(ok, "a good site failed:\n{said}");
+
+    std::fs::remove_file(served.join("site.css")).unwrap();
+    let (ok, said) = check("");
+    assert!(!ok && said.contains(&format!("404 {host}/volt/site.css")), "a site without its stylesheet passed:\n{said}");
+
+    copy_dir(&site_for("misplaced", &format!("{host}/volt-bootstrap")), &served);
+    let (ok, said) = check("");
+    assert!(!ok && said.contains(&format!("404 {host}/volt-bootstrap/site.css")) && said.contains("says it's at"), "a misplaced site passed:\n{said}");
 }
 
 #[test]
