@@ -5,6 +5,28 @@ sidebar:
   order: 6
 ---
 
+## Setting up
+
+[Install](/volt/start/install/) lists what the build needs (Rust, a C compiler, LLVM 23 and libclang).
+Then, in the repository:
+
+```sh
+cargo build                                    # voltc-bootstrap and bolt, in target/debug
+(cd voltc && ../target/debug/bolt build)       # voltc from voltc/src: voltc/target/debug/voltc
+voltc/target/debug/voltc run examples/tour.volt
+cargo test --test golden                       # one test suite; cargo test runs them all
+```
+
+[Architecture](/volt/internals/architecture/) says where everything is, and
+[Testing](/volt/internals/testing/) what each suite checks. For a change to the compiler, run the
+bootstrap check as well (voltc has to build itself, the same, through both backends):
+
+```sh
+cd voltc && VOLTC=../target/debug/voltc-bootstrap ../target/debug/bolt build bootstrap
+```
+
+## Conventions
+
 - **One compiler.** A change to the language (syntax, checking, diagnostics) goes into `voltc/src`
   alone; the tests run stage1, voltc built by `bootstrap/`. The bootstrap is stage 0 and frozen: it
   only builds voltc, so `voltc/src`, the parts of std it uses and `site/gen` stay within what it
@@ -27,10 +49,7 @@ sidebar:
   link. To look at it, build it into `site/dist` and serve that directory under `/volt/`:
   `voltc-bootstrap run site/gen/*.volt --std std -- site site/dist`.
 
-```sh
-cargo build && cargo test
-cd voltc && VOLTC=../target/debug/voltc-bootstrap ../target/debug/bolt build bootstrap
-```
+## CI
 
 CI (`.github/workflows/ci.yml`) runs on every push to main and every pull request, and any job
 that fails fails the run:

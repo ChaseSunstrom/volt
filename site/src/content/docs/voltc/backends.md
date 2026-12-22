@@ -55,7 +55,7 @@ Linux). Where C has neither (arm64 macOS, whose `long double` is a `double`), it
 and each operation on it a call to the soft quad routines LLVM calls there too (`std::softfloat`'s,
 under compiler-rt's names): the C writes every `f128` operation as a `volt_q_*` macro, a plain
 operator or cast where the type is native. `--cc -DVOLT_SOFT_F128` takes the soft path anywhere.
-`%` on an `f128` goes through a `double` in C.
+`%` on an `f128` is `std::softfloat`'s, exact, in both backends.
 
 ## LLVM
 
