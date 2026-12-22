@@ -43,16 +43,36 @@ attach fn export_instances(this: checker&, d: u32) -> compile_error!void {
     return;
 }
 
+val MAIN_HELP: str = "a program starts at fn main() -> void { ... }";
+
+// the program's main, or none; what's named main but can't be it is an error
+attach fn find_main(this: checker&) -> compile_error!(u32?) {
+    val l = this.ns(0).names.get("main") ?? return null;
+    val first = *this.list(*l).at(0);
+    val at = this.name_span(this.item_of(first).span, "main");
+    val f = this.fn_decl_of(first) ?? return with_help(fails(at, "main has to be a function"), S(MAIN_HELP));
+    if (f.extern_abi != null || f.is_export) {
+        return with_help(fails(at, "main can't be extern or export: the C name main is the program's entry, which calls this one"), S(MAIN_HELP));
+    }
+    if (this.fn_generics(first).len > 0) {
+        return with_help(fails(at, "main can't be generic: nothing says what its parameters are"), S(MAIN_HELP));
+    }
+    if (this.list(*l).len > 1) {
+        val second = *this.list(*l).at(1);
+        val e = fails(this.name_span(this.item_of(second).span, "main"), "a program has one main, and this is another");
+        return with_label(e, at, S("the first is here"));
+    }
+    return first;
+}
+
 // check the whole program from its roots (main, and every non-generic fn) into this.ir
 attach fn program(this: checker&) -> compile_error!void {
     val lib = this.opts.lib;
     var main: u32? = null;
     if (lib == null) {
-        val l = this.ns(0).names.get("main");
-        if (l) {
-            main = *this.list(*l).at(0);
-        } else if (!this.opts.lsp) { // the language server checks a file being written, or a library's
-            return with_help(fails(NO_SPAN, "no main function"), S("a program starts at fn main() -> void { ... }"));
+        main = try this.find_main();
+        if (main == null && !this.opts.lsp) { // the language server checks a file being written, or a library's
+            return with_help(fails(NO_SPAN, "no main function"), S(MAIN_HELP));
         }
     }
     this.unlink_union_globals(); // before any fn or global picks its linkage
@@ -178,6 +198,21 @@ attach fn program(this: checker&) -> compile_error!void {
             put(&this.errors, err_diag(&e));
         };
     }
+    // an enum that holds itself by value (a struct was checked when its fields were resolved)
+    for (i) in 0..this.t.list.len {
+        match (*this.t.get(@cast<u32>(i))) {
+            .ENUM(e) => {
+                if (this.ei(e).has_payloads) {
+                    var path: std::vec<u32> = {};
+                    val at = this.name_span(this.item_of(this.ei(e).decl).span, this.ei(e).name);
+                    this.sized(@cast<u32>(i), at, 0, &path) catch |err| {
+                        put(&this.errors, err_diag(&err));
+                    };
+                }
+            },
+            default => {},
+        }
+    }
     // what can't change, lent to fns that write through it (lends.volt)
     this.check_lends();
     this.warn_var_params();
@@ -265,7 +300,12 @@ attach fn main_wrapper(this: checker&, main: u32, mi: u32) -> compile_error!void
         code = c.c;
     }
     if (this.fi(mi).params.len > 0) {
-        return fails(span, "main takes no parameters");
+        var at = span;
+        match (this.item_of(main).kind) {
+            .FN(f&) => { at = f.params.at(0).span.to(f.params.at(f.params.len - 1).span); },
+            default => {},
+        }
+        return with_help(fails(at, "main takes no parameters"), S("the program's arguments are std::process::arg(1), arg(2)..., and std::process::arg_count() counts them"));
     }
     var all: std::vec<u32> = {};
     val argc_g = this.runtime_global("volt_argc", I32);
@@ -477,11 +517,8 @@ attach fn gen_fn(this: checker&, idx: u32) -> compile_error!void {
     put(&this.ir.bodies, irf);
 }
 
-// check a whole program: collect every file's items, then generate from the roots
-// how many errors a run reports before it stops checking
-
-// check the program: afterwards c.errors holds its errors (none: c.ir is the program) and c.warnings
-// its warnings
+// check a whole program (collect every file's items, then generate from the roots): afterwards
+// c.errors holds its errors (none: c.ir is the program) and c.warnings its warnings
 fn compile(files: std::vec<source_file>&, asts: std::vec<std::vec<item>>&, o: opts) -> std::box<checker> {
     var c = bx(new_checker(files, move o));
     var ok = true;
@@ -506,50 +543,43 @@ fn compile(files: std::vec<source_file>&, asts: std::vec<std::vec<item>>&, o: op
     return c;
 }
 
-// a run's diagnostics in source order, each once (an error in a shared template instance can come
-// up twice)
-// ponytail: the dedupe and sort_diags are O(n^2) in the errors found (no longer capped at 20);
-// fine for hundreds, switch to a hashed dedupe and a merge sort if generated code ever has thousands
+// a run's diagnostics (warnings and errors) in source order, each once: a generic fn's come up once
+// per instance
 fn all_diags(c: checker&) -> std::vec<diag> {
-    var out: std::vec<diag> = {};
+    var all: std::vec<diag> = {};
     for (w&) in c.warnings.items() {
-        // a generic fn's warning comes up once per instance
-        var seen = false;
-        for (d&) in out.items() {
-            if (same_span(d.span, w.span) && d.msg.as_str() == w.msg.as_str()) {
-                seen = true;
-            }
-        }
-        if (!seen) {
-            put(&out, copy *w);
-        }
+        put(&all, copy *w);
     }
     for (e&) in c.errors.items() {
+        put(&all, copy *e);
+    }
+    sort_diags(&all);
+    var out: std::vec<diag> = {};
+    for (d&) in all.items() {
+        // (the same ones start at the same place, so they're side by side but for others there)
         var seen = false;
-        for (d&) in out.items() {
-            if (same_span(d.span, e.span) && d.msg.as_str() == e.msg.as_str()) {
-                seen = true;
-            }
+        var k = out.len;
+        while (k > 0 && !seen && out.at(k - 1).span.file == d.span.file && out.at(k - 1).span.lo == d.span.lo) {
+            k -= 1;
+            seen = same_span(out.at(k).span, d.span) && out.at(k).msg.as_str() == d.msg.as_str();
         }
         if (!seen) {
-            put(&out, copy *e);
+            put(&out, copy *d);
         }
     }
-    sort_diags(&out);
     return out;
 }
 
-// a stable insertion sort by (file, lo), like Rust's sort_by_key
+// sort by (file, lo); those that start at one place keep their order
 fn sort_diags(out: std::vec<diag>&) -> void {
-    for (x) in 1..out.len {
-        var j = x;
-        while (j > 0 && (out.at(j - 1).span.file > out.at(j).span.file || (out.at(j - 1).span.file == out.at(j).span.file && out.at(j - 1).span.lo > out.at(j).span.lo))) {
-            val t = @read(out.at(j));
-            @write(out.at(j), @read(out.at(j - 1)));
-            @write(out.at(j - 1), t);
-            j -= 1;
+    out.items().sort_by(|| (a: diag&, b: diag&) -> i32 {
+        val x = if (a.span.file != b.span.file) a.span.file else a.span.lo;
+        val y = if (a.span.file != b.span.file) b.span.file else b.span.lo;
+        if (x < y) {
+            return -1;
         }
-    }
+        return if (x > y) 1 else 0;
+    });
 }
 
 // ---------- traits and attach blocks ----------

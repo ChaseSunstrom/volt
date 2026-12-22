@@ -253,7 +253,12 @@ attach fn enum_payloads(this: checker&, eid: u32, span: span) -> compile_error!(
     var out: std::vec<u32?> = {};
     for (v&) in e.variants.items() {
         if (v.payload) {
-            val t = try this.resolve_type(&v.payload, env);
+            val t = this.resolve_type(&v.payload, env) catch |err| {
+                // (not resolved: the next use fails the same way)
+                this.ei(eid).payloads = {};
+                this.ei(eid).has_payloads = false;
+                return err;
+            };
             if (t == VOID) {
                 put(&out, null);
             } else {
