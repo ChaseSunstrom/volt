@@ -173,11 +173,24 @@ attach fn check_uses(this: checker&) -> void {
     }
 }
 
+// the type a fn that isn't generic is attached to with `static this`; NO_TY for another fn
+attach fn static_type(this: checker&, d: u32) -> u32 {
+    match (this.recv_of(d)) {
+        .STATIC(pat) => {
+            val gps = this.fn_generics(d);
+            var binds = none_binds(gps.len);
+            return this.recv_pat_type(pat ?? return NO_TY, gps, &binds, this.dl(d).ns) ?? NO_TY;
+        },
+        default => { return NO_TY; },
+    }
+}
+
 // fn d again, in the same namespace with the same parameters and result: no call could pick one. (A
 // trait's fns and a block's aren't looked at: two traits may each give a type a fn of one name)
 attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
     val f = this.fn_decl_of(d) ?? return;
-    if (this.dl(d).parent != null) {
+    // (one whose C++ calls clang works out where they're made has no signature of its own)
+    if (this.dl(d).parent != null || this.cpp_call_attr(d) != null) {
         return;
     }
     var same: std::vec<u32> = {};
@@ -186,12 +199,14 @@ attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
     } else {
         same = this.named(&this.ns(this.dl(d).ns).names, f.name);
     }
+    val of = this.static_type(d);
     for (o) in same.items() {
         if (o >= d || this.dl(o).ns != this.dl(d).ns || this.dl(o).parent != null) {
             continue;
         }
         val g = this.fn_decl_of(o) ?? continue;
-        if (g.body == null || g.spec != null || g.is_comptime || g.is_export || g.params.len != f.params.len || this.fn_generics(o).len > 0) {
+        // (a method and a fn, or static fns of two types, are called in ways that tell them apart)
+        if (g.is_attach != f.is_attach || this.static_type(o) != of || this.cpp_call_attr(o) != null || g.body == null || g.spec != null || g.is_comptime || g.is_export || g.params.len != f.params.len || this.fn_generics(o).len > 0) {
             continue;
         }
         val j = this.fn_inst(o, {}, this.item_of(o).span) catch |e| { continue; }; // (said already)
