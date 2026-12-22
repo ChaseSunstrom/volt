@@ -6,6 +6,7 @@
 // backends and build libraries a program links against (C and LLVM mixed, both ways round). stage2
 // also builds the compiler through LLVM, and that compiler must compile itself exactly as stage2 does.
 use std::io;
+use std::thread;
 use { "dirent.h", "unistd.h" } as sys;
 
 fn die(msg: std::string) -> never {
@@ -251,82 +252,106 @@ fn has_word(words: str, w: str) -> bool {
     return false;
 }
 
-// run every golden test with stage and a backend; the failures
-fn golden(stage: str, std_dir: str, backend: str) -> i32 {
+// how one golden test went
+enum outcome { PASSED, FAILED, SKIPPED }
+
+// run the golden test in file with stage and a backend, saying what's wrong when it fails
+fn golden_one(stage: str, std_dir: str, backend: str, file: str) -> outcome {
+    val src = std::fs::read_file(file) catch |e| die(std::string::from("can't read a test"));
+    // `// os: linux macos`: run only on the systems named
+    var oses: std::vec<str> = {};
+    directives(src.as_str(), "os", &oses);
+    if (oses.len > 0 && !has_word(*oses.at(0), std::process::os())) {
+        return outcome::SKIPPED;
+    }
+    val want = expected(src.as_str());
+    var exits: std::vec<str> = {};
+    directives(src.as_str(), "exit", &exits);
+    // `// exit: N|M`: any of them (a trap is SIGILL on x86-64, SIGTRAP on arm64)
+    var want_text = "0";
+    if (exits.len > 0) {
+        want_text = *exits.at(0);
+    }
+    var want_codes: std::vec<i32> = {};
+    var from: usize = 0;
+    for (i) in 0..want_text.len + 1 {
+        if (i == want_text.len || want_text[i] == 124) {
+            want_codes.push(parse_int(want_text[from..i])) catch @panic("out of memory");
+            from = i + 1;
+        }
+    }
+    var flags: std::vec<str> = {};
+    directives(src.as_str(), "flags", &flags);
+    var argv: std::vec<str> = {};
+    argv.push(stage) catch @panic("out of memory");
+    argv.push("run") catch @panic("out of memory");
+    argv.push(file) catch @panic("out of memory");
+    argv.push("--std") catch @panic("out of memory");
+    argv.push(std_dir) catch @panic("out of memory");
+    argv.push("--backend") catch @panic("out of memory");
+    argv.push(backend) catch @panic("out of memory");
+    // flags lines hold space-separated options
+    for (l&) in flags.items() {
+        var i: usize = 0;
+        val s = *l;
+        while (i < s.len) {
+            while (i < s.len && s[i] == 32) {
+                i += 1;
+            }
+            var e = i;
+            while (e < s.len && s[e] != 32) {
+                e += 1;
+            }
+            if (e > i) {
+                argv.push(s[i..e]) catch @panic("out of memory");
+            }
+            i = e;
+        }
+    }
+    val r = std::process::capture(argv.items(), "") catch |e| die(std::string::from("can't run a test"));
+    val code = signal_code(r.code);
+    for (c) in want_codes.items() {
+        if (c == code && trim_end(r.out.as_str()) == trim_end(want.as_str())) {
+            return outcome::PASSED;
+        }
+    }
+    std::eprintln("FAIL {} ({}): exit {} (want {})\n--- want\n{}\n--- got\n{}\n--- stderr\n{}", file, backend, code, want_text, want, r.out, r.err);
+    return outcome::FAILED;
+}
+
+// run every golden test with stage and a backend, a few at a time (each compiles a program: this is
+// most of the bootstrap's time); the failures
+fn golden(stage: str, std_dir: str, backend: str) -> i64 {
     var files = volt_files("tests/run");
     for (f&) in volt_files("examples").items() {
         files.push(copy *f) catch @panic("out of memory");
     }
-    var failed: i32 = 0;
-    var skipped: i32 = 0;
-    for (f&) in files.items() {
-        val src = std::fs::read_file(f.as_str()) catch |e| die(std::string::from("can't read a test"));
-        // `// os: linux macos`: run only on the systems named
-        var oses: std::vec<str> = {};
-        directives(src.as_str(), "os", &oses);
-        if (oses.len > 0 && !has_word(*oses.at(0), std::process::os())) {
-            skipped += 1;
-            continue;
-        }
-        val want = expected(src.as_str());
-        var exits: std::vec<str> = {};
-        directives(src.as_str(), "exit", &exits);
-        // `// exit: N|M`: any of them (a trap is SIGILL on x86-64, SIGTRAP on arm64)
-        var want_text = "0";
-        if (exits.len > 0) {
-            want_text = *exits.at(0);
-        }
-        var want_codes: std::vec<i32> = {};
-        var from: usize = 0;
-        for (i) in 0..want_text.len + 1 {
-            if (i == want_text.len || want_text[i] == 124) {
-                want_codes.push(parse_int(want_text[from..i])) catch @panic("out of memory");
-                from = i + 1;
-            }
-        }
-        var flags: std::vec<str> = {};
-        directives(src.as_str(), "flags", &flags);
-        var argv: std::vec<str> = {};
-        argv.push(stage) catch @panic("out of memory");
-        argv.push("run") catch @panic("out of memory");
-        argv.push(f.as_str()) catch @panic("out of memory");
-        argv.push("--std") catch @panic("out of memory");
-        argv.push(std_dir) catch @panic("out of memory");
-        argv.push("--backend") catch @panic("out of memory");
-        argv.push(backend) catch @panic("out of memory");
-        // flags lines hold space-separated options
-        for (l&) in flags.items() {
-            var i: usize = 0;
-            val s = *l;
-            while (i < s.len) {
-                while (i < s.len && s[i] == 32) {
-                    i += 1;
+    var next: std::thread::atomic_i64 = {};
+    var failed: std::thread::atomic_i64 = {};
+    var skipped: std::thread::atomic_i64 = {};
+    {
+        var threads: std::vec<std::thread::thread> = {};
+        for (k) in 0..4 {
+            val t = std::thread::spawn(|stage, std_dir, backend, files&, next&, failed&, skipped&| () {
+                loop {
+                    val i = @cast<usize>(next.add(1));
+                    if (i >= files.len) {
+                        break;
+                    }
+                    match (golden_one(stage, std_dir, backend, files.at(i).as_str())) {
+                        .PASSED => {},
+                        .FAILED => { failed.add(1); },
+                        .SKIPPED => { skipped.add(1); },
+                    }
                 }
-                var e = i;
-                while (e < s.len && s[e] != 32) {
-                    e += 1;
-                }
-                if (e > i) {
-                    argv.push(s[i..e]) catch @panic("out of memory");
-                }
-                i = e;
-            }
+            }) catch |e| die(std::string::from("can't start a thread"));
+            threads.push(move t) catch @panic("out of memory");
         }
-        val r = std::process::capture(argv.items(), "") catch |e| die(std::string::from("can't run a test"));
-        val code = signal_code(r.code);
-        var code_ok = false;
-        for (c) in want_codes.items() {
-            if (c == code) {
-                code_ok = true;
-            }
-        }
-        if (trim_end(r.out.as_str()) != trim_end(want.as_str()) || !code_ok) {
-            std::eprintln("FAIL {}: exit {} (want {})\n--- want\n{}\n--- got\n{}\n--- stderr\n{}", f.as_str(), code, want_text, want, r.out, r.err);
-            failed += 1;
-        }
+        // (deleting the threads joins them)
     }
-    std::println("golden: {} of {} passed with stage2 ({})", @cast<i32>(files.len) - skipped - failed, @cast<i32>(files.len) - skipped, backend);
-    return failed;
+    val ran = @cast<i64>(files.len) - skipped.load();
+    std::println("golden: {} of {} passed with stage2 ({})", ran - failed.load(), ran, backend);
+    return failed.load();
 }
 
 fn main() -> i32 {

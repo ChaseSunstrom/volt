@@ -92,7 +92,7 @@ val USAGE: str = """
       --color WHEN           colour errors: auto (default: on a terminal, unless NO_COLOR is set), always, never
       --error-limit N        show at most N errors (default 20; 0: all of them)
       --backend c|llvm       generate C, or native code through LLVM (the default on x86-64 and
-                             aarch64 but for Windows; a program LLVM can't lower falls back to C)
+                             aarch64; a program LLVM can't lower falls back to C)
       --target T             through LLVM with no C at all: bare metal, linked by ld.lld (riscv32-none,
                              riscv64-none, thumbv6m-none, thumbv7m-none, thumbv7em-none, aarch64-none),
                              or WebAssembly, linked by wasm-ld (wasm32-none for a page, wasm32-wasi)
@@ -428,11 +428,10 @@ fn parse_cli() -> cli {
     if (c.target != null && !c.llvm) {
         die(S("--target builds through LLVM: leave out --backend c"));
     }
-    // LLVM is the default backend on x86-64 and aarch64 (Linux, macOS, FreeBSD). On Windows it's C, which
-    // is what CI runs the whole suite through there (x86-64 and arm64); only some tests ask for LLVM too.
-    // A program LLVM can't lower is built through C instead
+    // LLVM is the default backend where it's complete: x86-64 and aarch64. A program it can't lower
+    // is built through C instead
     if (!c.backend_set) {
-        comptime if ((@cfg("arch", "x86_64") || @cfg("arch", "aarch64")) && !@cfg("os", "windows")) {
+        comptime if (@cfg("arch", "x86_64") || @cfg("arch", "aarch64")) {
             c.llvm = true;
         }
     }
@@ -1909,6 +1908,12 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
     put(&argv, "-w");
     put(&argv, "-Wno-error=incompatible-pointer-types");
     put(&argv, "-Wno-error=int-conversion");
+    // what C lets the compiler assume or do that Volt (and the LLVM backend) doesn't: that a signed
+    // operation never overflows (u16 *% u16 is one, in C's int), that pointers to different types never
+    // meet, and a * b + c rounded once where the CPU has such an instruction
+    put(&argv, "-fwrapv");
+    put(&argv, "-fno-strict-aliasing");
+    put(&argv, "-ffp-contract=off");
     put(&argv, "-o");
     put(&argv, out);
     for (x&) in inputs.items() {
@@ -1996,7 +2001,6 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
     }
     if (c.release) {
         put(&argv, "-O2");
-        put(&argv, "-fwrapv");
         put(&argv, "-fno-math-errno"); // Volt never reads errno: sqrt and friends can be instructions
     } else {
         put(&argv, "-O0");

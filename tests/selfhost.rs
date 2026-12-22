@@ -121,12 +121,11 @@ fn release_voltc_works() {
         }
     }
     let clang = Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success());
-    let mut bad = Vec::new();
-    for (file, backend, release) in &runs {
+    let bad: Vec<String> = common::each(&runs, |(file, backend, release)| {
         let text = std::fs::read_to_string(file).unwrap();
         let want: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| l.trim_end()).collect();
         if want.is_empty() || !common::os_ok(&text) {
-            continue;
+            return None;
         }
         let flags: Vec<&str> = text.lines().find_map(|l| l.strip_prefix("// flags:")).map(|f| f.split_whitespace().collect()).unwrap_or_default();
         // a miscompile can loop forever (std_math did): run_for ends the run and the program it started
@@ -142,11 +141,14 @@ fn release_voltc_works() {
         }
         let o = common::run_for(cmd.current_dir(root), 300);
         let out = String::from_utf8_lossy(&o.stdout);
-        if out.lines().map(|l| l.trim_end()).collect::<Vec<_>>() != want {
+        (out.lines().map(|l| l.trim_end()).collect::<Vec<_>>() != want).then(|| {
             let how = if *release { " --release" } else { "" };
-            bad.push(format!("{} ({backend}{how}):\n{out}{}", file.display(), String::from_utf8_lossy(&o.stderr)));
-        }
-    }
+            format!("{} ({backend}{how}):\n{out}{}", file.display(), String::from_utf8_lossy(&o.stderr))
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(bad.is_empty(), "the release voltc built by itself differs on:\n{}", bad.join("\n"));
     hot_profiles(&second, &tmp);
     bare_metal(&second, &std_dir);
@@ -576,6 +578,25 @@ fn wasm() {
                 let names = String::from_utf8_lossy(&o.stdout);
                 assert!(o.status.success() && names.lines().all(|l| l.starts_with(imports)), "{target} imports more than its host's functions:\n{names}");
             }
+        }
+    }
+    // the host calls the program's export fns, after _start, and sees nothing of std's
+    let call = r#"
+        const { WASI } = require("node:wasi");
+        const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+        const wasi = new WASI({ version: "preview1", returnOnExit: true });
+        const env = { volt_console_write() {}, volt_exit(code) { throw code; } };
+        const { exports } = new WebAssembly.Instance(m, { env, wasi_snapshot_preview1: wasi.wasiImport });
+        if (process.argv[2] === "wasm32-wasi") wasi.start({ exports }); else try { exports._start(); } catch (e) { if (e !== 0) throw e; }
+        console.log(Object.keys(exports).sort().join(" "), exports.add(2));"#;
+    for target in ["wasm32-wasi", "wasm32-none"] {
+        for release in [false, true] {
+            let out = tmp.join(format!("export-{target}-{release}.wasm"));
+            let b = Command::new(common::voltc()).args(["build", "tests/llvm/wasm_export.volt", "--std", "std", "--target", target, "-o"]).arg(&out).args(release.then_some("--release")).current_dir(root).output().unwrap();
+            assert!(b.status.success(), "voltc build --target {target}: {}", String::from_utf8_lossy(&b.stderr));
+            let o = Command::new("node").args(["-e", call]).arg(&out).arg(target).output().unwrap();
+            let got = String::from_utf8_lossy(&o.stdout);
+            assert!(got.lines().last() == Some("_start add memory 42"), "{target} (release {release}):\n{got}{}", String::from_utf8_lossy(&o.stderr));
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);

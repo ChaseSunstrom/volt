@@ -73,7 +73,7 @@ or after an `=`: `--backend c`, `--backend=c`.
 | --- | --- |
 | `--target T` | build for another machine through LLVM, with no C compiler or C library: bare metal (`riscv32-none`, `riscv64-none`, `thumbv6m-none`, `thumbv7m-none`, `thumbv7em-none`, `aarch64-none`), linked by `ld.lld` ([Bare metal](/volt/voltc/bare-metal/)), or WebAssembly (`wasm32-none` for a page, `wasm32-wasi` for a WASI host), linked by `wasm-ld` ([WebAssembly](/volt/voltc/webassembly/)) |
 | `--link-script FILE` | the linker script for a bare-metal `--target`: the board's memory and the symbols the start code reads |
-| `--backend c\|llvm` | generate C, or native code through LLVM, the default on x86-64 and aarch64 but for Windows. A program LLVM can't lower is built through C by default, with a note saying so; with `--backend llvm` it's an error ([Backends](/volt/voltc/backends/)) |
+| `--backend c\|llvm` | generate C, or native code through LLVM, the default on x86-64 and aarch64. A program LLVM can't lower is built through C by default, with a note saying so; with `--backend llvm` it's an error ([Backends](/volt/voltc/backends/)) |
 
 ### Messages
 

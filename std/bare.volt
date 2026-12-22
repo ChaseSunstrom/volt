@@ -1,9 +1,9 @@
 // std on bare metal (voltc --target ..-none): the runtime the compiler's code calls, in Volt instead of
 // C. Panics, bounds and printing go to the board's volt_console_write; the program ends in the board's
 // volt_exit (voltc's start code has defaults for both). Memory comes from a heap between the linker
-// script's __heap_start and __heap_end. It also gives what LLVM calls for copies, fills, 64-bit
-// division and floating point on 32-bit cores (and division, 64-bit shifts and multiplies on a
-// Cortex-M0), which a C library and libgcc would.
+// script's __heap_start and __heap_end. It also gives what LLVM calls for copies, fills, 128-bit
+// division, 64-bit division and floating point on 32-bit cores (and division, 64-bit shifts and
+// multiplies on a Cortex-M0), which a C library and libgcc would.
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
 @attributes([@cfg("os", "none")])
@@ -399,9 +399,9 @@ namespace bare {
         }
     }
 
-    // what LLVM calls for 128-bit multiplies, divisions and shifts by a variable on WebAssembly
-    // (compiler-rt's names), in 64-bit halves: an i128 operation here would call itself
-    @attributes([@cfg("arch", "wasm32")])
+    // what LLVM calls for 128-bit integers (compiler-rt's names): division and conversions to and from
+    // floats on every target here, multiplies and shifts by a variable on WebAssembly. In 64-bit
+    // halves: an i128 operation here would call itself
     namespace wide128 {
         // (by its bytes, little-endian: even a constant shift is a call in a debug build)
         fn halves(x: u128) -> (u64, u64) {
@@ -755,5 +755,11 @@ namespace bare {
         export fn __extendhfdf2(x: f16) -> f64 { return @bitcast<f64>(std::softfloat::f128_to_f64(wide(x))); }
         export fn __truncsfhf2(x: f32) -> f16 { return of(std::softfloat::f32_to_f128(@bitcast<u32>(x))); }
         export fn __truncdfhf2(x: f64) -> f16 { return of(std::softfloat::f64_to_f128(@bitcast<u64>(x))); }
+        // 32-bit ARM's names for f32's
+        @attributes([@cfg("arch", "arm")])
+        namespace arm {
+            export fn __gnu_h2f_ieee(x: f16) -> f32 { return __extendhfsf2(x); }
+            export fn __gnu_f2h_ieee(x: f32) -> f16 { return __truncsfhf2(x); }
+        }
     }
 }

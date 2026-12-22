@@ -13,7 +13,7 @@ bindings = ["c", "cpp", "rust", "python", "pyi"]
 path = "../../std"
 
 # a script's JIT links against the runtime this library exports, which the LLVM backend's runtime
-# unit does and the C backend's (static) doesn't: Windows builds with C by default
+# unit does and the C backend's (static) doesn't
 [profile.dev]
 backend = "llvm"
 

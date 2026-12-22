@@ -23,29 +23,6 @@ fn files(dir: &str) -> Vec<PathBuf> {
     v
 }
 
-/// what check says of each file (None: nothing to check on this system), a few files at a time; the
-/// answers are in the order of the files' names
-fn each(files: &[PathBuf], check: impl Fn(&Path) -> Option<Result<(), String>> + Sync) -> Vec<Result<(), String>> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done = std::sync::Mutex::new(Vec::new());
-    // (half the threads there are: this binary's other tests have the rest)
-    let threads = std::env::var("RUST_TEST_THREADS").ok().and_then(|n| n.parse().ok()).or_else(|| std::thread::available_parallelism().ok().map(|n| n.get())).unwrap_or(1);
-    std::thread::scope(|s| {
-        for _ in 0..threads.div_ceil(2) {
-            s.spawn(|| {
-                while let Some(f) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    if let Some(r) = check(f) {
-                        done.lock().unwrap().push((f, r));
-                    }
-                }
-            });
-        }
-    });
-    let mut done = done.into_inner().unwrap();
-    done.sort_by_key(|(f, _)| *f);
-    done.into_iter().map(|(_, r)| r).collect()
-}
-
 /// a program run: its stdout, exit code and what its stderr has to say are its directives'
 fn runs_as_said(bin: &Path, f: &Path) -> Option<Result<(), String>> {
     let src = std::fs::read_to_string(f).unwrap();
@@ -95,8 +72,9 @@ fn fails_as_said(bin: &Path, f: &Path) -> Result<(), String> {
 fn golden() {
     let bin = common::voltc();
     let programs: Vec<PathBuf> = files("tests/run").into_iter().chain(files("examples")).collect();
-    let mut results = each(&programs, |f| runs_as_said(&bin, f));
-    results.extend(each(&files("tests/fail"), |f| Some(fails_as_said(&bin, f))));
+    let refused = files("tests/fail");
+    let mut results: Vec<_> = common::each(&programs, |f| runs_as_said(&bin, f)).into_iter().flatten().collect();
+    results.extend(common::each(&refused, |f| fails_as_said(&bin, f)));
     let count = results.len();
     let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
     assert!(count > 0 && failures.is_empty(), "{} of {count} golden tests failed:\n\n{}", failures.len(), failures.join("\n\n"));
@@ -149,8 +127,7 @@ fn llvm_falls_back_to_c() {
         let out = Command::new(common::voltc()).arg("run").arg(&f).output().unwrap();
         let (got, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let want = directives(&src, "expect").join("\n");
-        // on Windows C is the default backend, so there's nothing to fall back from and no note
-        let notes = cfg!(windows) || directives(&src, "expect-stderr").iter().all(|w| err.contains(w.as_str()));
+        let notes = directives(&src, "expect-stderr").iter().all(|w| err.contains(w.as_str()));
         assert!(out.status.success() && got.trim_end() == want.trim_end() && notes, "{}:\n--- want\n{want}\n--- got\n{got}\n--- stderr\n{err}", f.display());
     }
 }
@@ -318,7 +295,7 @@ fn f128_soft_c() {
     assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
     let text = String::from_utf8_lossy(&c.stdout);
     let prelude = include_str!("../runtime/prelude.h");
-    for op in ["volt_q_mul(", "volt_q_div(", "volt_q_gt(", "volt_q_hex(", "volt_q_from(f16, ", "volt_q_to(f64, ", "volt_q_to(i64, "] {
+    for op in ["volt_q_mul(", "volt_q_div(", "volt_q_gt(", "volt_q_hex(", "volt_q_from(f16, ", "volt_q_to(f64, ", "volt_f128_to_i64("] {
         assert!(text.matches(op).count() > prelude.matches(op).count(), "floats_wide's C has no {op}");
     }
     // f128_ops through both C compilers, natively and soft (golden runs them all through LLVM), and
@@ -364,6 +341,57 @@ fn u128_literals_c() {
     let got = String::from_utf8_lossy(&o.stdout);
     let want = directives(&std::fs::read_to_string(root.join(file)).unwrap(), "expect").join("\n");
     assert!(o.status.success() && got.trim_end() == want, "u128_literals in C printed:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// the debug info of a debug build names an enum's values, and a tagged union's, optional's, error
+/// union's and C union's members, which a debugger showed as "no data fields"
+#[test]
+fn debug_info_names_enums() {
+    let o = Command::new(common::voltc()).args(["emit-llvm", "tests/llvm/debug_info.volt", "--profiler"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let ir = String::from_utf8_lossy(&o.stdout);
+    let wants = [
+        "DW_TAG_enumeration_type, name: \"color\"",
+        "!DIEnumerator(name: \"GREEN\", value: 7, isUnsigned: true)",
+        "DW_TAG_enumeration_type, name: \"shape::tag\"",
+        "!DIEnumerator(name: \"RECT\", value: 2, isUnsigned: true)",
+        "DW_TAG_member, name: \"CIRCLE\"",
+        "DW_TAG_member, name: \"RECT\"",
+        "!DIEnumerator(name: \"BAD\"",
+        "DW_TAG_member, name: \"is_some\"",
+        "DW_TAG_member, name: \"error\"",
+        "DW_TAG_member, name: \"word\"",
+        "DW_TAG_member, name: \"real\"",
+    ];
+    let missing: Vec<_> = wants.iter().filter(|w| !ir.contains(*w)).collect();
+    assert!(missing.is_empty(), "debug_info.volt's IR lacks {missing:?}");
+}
+
+/// what C leaves undefined and Volt doesn't, through the C backend optimized by each C compiler (which
+/// take different liberties with it): the smallest int / -1, a float past an int's range, pointers of
+/// different types to the same memory, floats kept wider than their type. Golden runs these through
+/// LLVM
+#[test]
+fn undefined_in_c() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for cc in ["cc", "clang"] {
+        // (Windows: PATH's clang is LLVM's own, for MSVC's libraries: $CC is the one voltc builds with)
+        if cc != "cc" && (cfg!(windows) || Command::new(cc).arg("--version").output().is_err()) {
+            continue;
+        }
+        for prog in ["release_div_min", "cast_float_to_int", "pointer_cast_alias_c", "float_steps", "int_literal_float"] {
+            let file = format!("tests/run/{prog}.volt");
+            let want = directives(&std::fs::read_to_string(root.join(&file)).unwrap(), "expect").join("\n");
+            let mut voltc = Command::new(common::voltc());
+            voltc.args(["run", &file, "--backend", "c", "--release"]).current_dir(root);
+            if !cfg!(windows) {
+                voltc.env("CC", cc);
+            }
+            let o = voltc.output().unwrap();
+            let got = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && got.trim_end() == want, "{prog} in C ({cc} -O2) printed:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
 }
 
 /// tests/run/strings_multiline.volt saved with Windows line endings prints the same: a \r\n in a

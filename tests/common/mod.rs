@@ -59,6 +59,28 @@ pub fn run_for(cmd: &mut Command, secs: u64) -> Run {
     Run { code: status.code(), stdout: out.join().unwrap(), stderr: err.join().unwrap(), timed_out }
 }
 
+/// f of each item, on as many threads as there are CPUs (or $RUST_TEST_THREADS); the results in the
+/// items' order. For tests that run a compiler on hundreds of programs, each on its own
+#[allow(dead_code)]
+pub fn each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads = std::env::var("RUST_TEST_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((i, item)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, items.get(i)?))) {
+            done.push((i, f(item)));
+        }
+        done
+    };
+    let mut all: Vec<(usize, R)> = std::thread::scope(|s| {
+        let running: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(work)).collect();
+        running.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    all.sort_by_key(|r| r.0);
+    all.into_iter().map(|r| r.1).collect()
+}
+
 /// SIGKILL to process group `id` (run_for made the command its leader)
 #[cfg(unix)]
 #[allow(dead_code)]

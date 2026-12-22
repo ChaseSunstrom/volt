@@ -50,6 +50,10 @@ static v_point v_add(v_point a, v_point b) {
 statement expressions, `__int128` and zero-length arrays, which gcc and clang (Apple's, and clang on
 Windows) take and MSVC's `cl` doesn't, so `cl` isn't a C compiler voltc supports.
 
+C leaves some things undefined that Volt doesn't, so voltc passes `-fwrapv` (integers wrap),
+`-fno-strict-aliasing` (pointers to different types may meet) and `-ffp-contract=off` (`a * b + c`
+rounds twice, on every CPU). Pass them too when you compile `emit-c`'s output yourself.
+
 An `f128` is the C compiler's `__float128`, or `long double` where that is binary128 (aarch64
 Linux). Where C has neither (arm64 macOS, whose `long double` is a `double`), it's 16 bytes of bits
 and each operation on it a call to the soft quad routines LLVM calls there too (`std::softfloat`'s,
@@ -62,9 +66,8 @@ operator or cast where the type is native. `--cc -DVOLT_SOFT_F128` takes the sof
 The LLVM backend generates native code through LLVM's C API, with no C compiler in between (`cc`
 still links the program and compiles the tiny C runtime). `voltc emit-llvm` prints the IR.
 
-It's the default on x86-64 and aarch64 (Linux, macOS, FreeBSD). On Windows it works too, and the
-test suite runs through it there, but C is the default; `--backend c` or `--backend llvm` chooses
-either way. C's `static inline` functions from headers are reached through
+It's the default on x86-64 and aarch64 (Linux, macOS, Windows, FreeBSD); `--backend c` or
+`--backend llvm` chooses either way. C's `static inline` functions from headers are reached through
 pointers that a small generated C unit exports.
 
 A header struct with members Volt can't read (a bitfield, a `_Complex`, a `long double`) gets its

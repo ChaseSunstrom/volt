@@ -1847,14 +1847,13 @@ attach fn ct_convert(this: checker&, v: cval, to: u32, unchecked: bool, span: sp
             match (tt) {
                 .FLOAT(b) => { return ct_float(x, to, q); },
                 .INT(k) => {
-                    if (unchecked && from == F128) {
-                        if (!k.signed()) {
-                            return cval::INT(@cast<i128>(std::softfloat::f128_to_unsigned(q, 128)), to);
-                        }
-                        return cval::INT(std::softfloat::f128_to_signed(q, 128), to);
-                    }
                     if (unchecked) {
-                        return cval::INT(@cast<i128>(x), to);
+                        // (an f128's own bits: an f64 reading of it is rounded)
+                        var b = q;
+                        if (from != F128) {
+                            b = std::softfloat::f64_to_f128(@bitcast<u64>(x));
+                        }
+                        return cval::INT(sat_int(b, k), to);
                     }
                 },
                 default => {},

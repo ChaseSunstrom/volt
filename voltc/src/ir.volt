@@ -16,7 +16,8 @@ enum unop_ir {
 }
 
 enum binop_ir {
-    ADD, SUB, MUL, DIV, REM, // ints wrap (two's complement); DIV/REM truncate; floats IEEE, REM is fmod
+    ADD, SUB, MUL, DIV, REM, // ints wrap (two's complement; MIN / -1 is MIN); DIV/REM truncate; floats
+                             // IEEE, each rounded to its type, REM is fmod
     BITAND, BITOR, BITXOR,
     SHL, SHR,                // amount already checked < bits; SHR is arithmetic for signed
     EQ, NE, LT, GT, LE, GE,  // result bool; ints compare by signedness
@@ -56,7 +57,8 @@ enum ir_kind {
     UNARY: (unop_ir, u32),
     BINARY: (binop_ir, u32, u32),
     CHECKED: (binop_ir, u32, u32, str), // ADD/SUB/MUL that panic with "integer overflow" at loc
-    CONV: u32,       // convert to the node type: int/float/bool/pointer/enum-tag conversions
+    CONV: u32,       // convert to the node type: int/float/bool/pointer/enum-tag conversions (a float
+                     // past an int's range gives the end of the range it's past, a NaN 0)
     BITCAST: u32,    // the same bits as the node type (sizes match)
     CALL: (u32, std::vec<u32>), // callee (a fn pointer value), args
     AGG: std::vec<field_init>,  // an aggregate of the node type; fields not given are zero
@@ -397,6 +399,18 @@ attach fn panic(this: ir_prog&, msg: str, loc: str) -> u32 {
     put(&args, this.node(ir_kind::CSTR(msg), CSTR));
     put(&args, this.node(ir_kind::CSTR(loc), CSTR));
     return this.rt_call("volt_panic", move args, NEVER);
+}
+
+// a float's value, by its binary128 bits, as an int of kind k: what CONV gives. Toward zero; past k's
+// range the end it's past, and 0 for a NaN
+fn sat_int(b: u128, k: int_ty) -> i128 {
+    if ((b << 1) > (@cast<u128>(32767) << 113)) {
+        return 0; // a NaN
+    }
+    if (k.signed()) {
+        return std::softfloat::f128_to_signed(b, @cast<i32>(k.bits()));
+    }
+    return @cast<i128>(std::softfloat::f128_to_unsigned(b, @cast<i32>(k.bits())));
 }
 
 // a list of nodes, built from up to three
