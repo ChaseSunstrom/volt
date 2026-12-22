@@ -16,8 +16,7 @@ mod toml;
 
 use build::{Build, Exe};
 use manifest::Kind;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -28,7 +27,8 @@ bolt: the Volt build tool
 usage: bolt <command> [options]
 
 commands:
-  new PATH [--lib]        make a package in a new directory PATH (--lib: a library instead of a program)
+  new PATH [--lib]        make a package in a new directory PATH (--lib: a library instead of a program);
+                          --name NAME: not the directory's name; --vcs none: no git repository
   init [PATH] [--lib]     make a package in an existing directory (default: here)
   build [STEP] [-Dk=v]    build the package, or run a step from its build files (-D: their options)
   check                   type-check without building anything
@@ -48,7 +48,8 @@ commands:
   tree                    show the dependency tree
   metadata                describe the workspace as JSON
   install                 build a package (--path DIR, --git URL) with the release profile and copy
-                          its executables to ROOT/bin (--root, $BOLT_INSTALL_ROOT, ~/.local)
+                          its executables to ROOT/bin (--root, $BOLT_INSTALL_ROOT, ~/.local);
+                          --bin NAME: just that one; --force: over what's there
   uninstall NAME...       remove what install put there
 
 options:
@@ -112,6 +113,18 @@ pub fn warn(msg: impl std::fmt::Display) {
 pub fn fail(msg: impl std::fmt::Display) -> ! {
     progress::above(&format!("{} {msg}\n", paint("error:", 31)));
     exit(1);
+}
+
+/// what a command answers with, on stdout. A reader that has gone (bolt tree | head) ends bolt quietly
+pub fn say(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            exit(1);
+        }
+        fail(format!("can't write to stdout: {e}"));
+    }
 }
 
 /// with -v, the command about to run
@@ -196,7 +209,8 @@ fn parse(args: Vec<String>) -> Opts {
             Some((k, v)) if arg.starts_with("--") => (k.to_string(), Some(v.to_string())),
             _ => (arg.clone(), None),
         };
-        let mut val = || inline.take().or_else(|| it.next()).unwrap_or_else(|| fail(format!("{a} needs a value")));
+        // (an empty one is what a script's unset variable leaves: --target-dir=$OUT would be here)
+        let mut val = || inline.take().or_else(|| it.next()).filter(|v| !v.is_empty() || a == "--features" || a == "-F").unwrap_or_else(|| fail(format!("{a} needs a value")));
         match a.as_str() {
             "-r" | "--release" => o.release = true,
             "--profile" => o.profile = Some(val()),
@@ -222,7 +236,7 @@ fn parse(args: Vec<String>) -> Opts {
             "--backtrace" => o.backtrace = true,
             "--frozen" => (o.locked, o.offline) = (true, true),
             "--manifest-path" => o.manifest_path = Some(val().into()),
-            "--message-format" => o.message_format = Some(val()),
+            "--message-format" => o.message_format = Some(val()).filter(|f| ["human", "short", "json"].contains(&f.as_str())).or_else(|| fail("--message-format takes human, short or json")),
             "--error-limit" => o.error_limit = Some(val()).filter(|n| n.parse::<usize>().is_ok()).or_else(|| fail("--error-limit takes a number (0: no limit)")),
             "--color" => {
                 color = val();
@@ -251,20 +265,48 @@ fn parse(args: Vec<String>) -> Opts {
             "-h" | "--help" => o.cmd = "help".into(),
             "-V" | "--version" => o.cmd = "version".into(),
             "--" => o.prog_args.extend(it.by_ref()),
+            d if d.starts_with("-D") && d.len() > 2 && !d.contains('=') => fail(format!("{d} needs a value: {d}=VALUE")),
             d if d.starts_with("-D") && d.len() > 2 => o.defines.push(d.to_string()),
-            f if f.starts_with('-') => fail(format!("unknown option '{f}' (see bolt help)")),
+            // -j4
+            j if j.starts_with("-j") && j[2..].parse::<usize>().is_ok_and(|n| n > 0) => o.jobs = j[2..].parse().ok(),
+            f if f.starts_with('-') && f.len() > 1 => fail(format!("unknown option '{f}' (see bolt help)")),
             _ if o.cmd.is_empty() => o.cmd = arg,
             _ => o.words.push(arg),
         }
+        // --release=no would otherwise be --release
+        if inline.is_some() {
+            fail(format!("{a} takes no value"));
+        }
     }
-    use std::io::IsTerminal;
     let color = match color.as_str() {
         "always" => true,
         "never" => false,
-        _ => std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() && std::env::var("TERM").map_or(true, |t| t != "dumb"),
+        _ => progress::terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
     };
     let _ = UI.set(Ui { quiet, verbose, color });
     o
+}
+
+/// words and arguments the command has no use for are mistakes, not things to skip over silently
+fn check_words(o: &Opts) {
+    let (most, instead) = match o.cmd.as_str() {
+        "run" | "r" => (0, "the program's arguments go after --; --bin NAME picks an executable"),
+        "check" | "c" => (0, "-p NAME picks a package"),
+        "install" => (0, "--path DIR or --git URL says what to install"),
+        "clean" => (0, "--release or --profile NAME cleans just that profile's"),
+        "fetch" | "tree" | "metadata" => (0, "it's about the whole workspace"),
+        "build" | "b" => (1, "one step at a time"),
+        "test" | "t" | "bench" => (1, "one filter: the part of the names to run"),
+        "new" | "init" => (1, "one package at a time"),
+        "add" => (1, "one dependency at a time"),
+        _ => (usize::MAX, ""),
+    };
+    if let Some(w) = o.words.get(most) {
+        fail(format!("bolt {} doesn't take '{w}' ({instead})", o.cmd));
+    }
+    if !o.prog_args.is_empty() && !["run", "r", "hot", "help"].contains(&o.cmd.as_str()) {
+        fail(format!("bolt {} runs no program to give '{}' to (-- is for run and hot)", o.cmd, o.prog_args[0]));
+    }
 }
 
 // ---------- targets ----------
@@ -292,7 +334,9 @@ fn select(b: &Build, o: &Opts, default: &[Kind]) -> Vec<Exe> {
             if !b.has_features(r, t) {
                 fail(format!("{} '{n}' needs the features {} (--features)", kind.name(), t.required_features.join(", ")));
             }
-            out.push(b.exe_of(r, t));
+            if !out.iter().any(|e| e.pkg == r && e.kind == kind && e.name == *n) {
+                out.push(b.exe_of(r, t));
+            }
         }
     }
     let kinds: &[Kind] = if picked(o) { &o.all_of } else { default };
@@ -304,16 +348,11 @@ fn select(b: &Build, o: &Opts, default: &[Kind]) -> Vec<Exe> {
         }
     }
     for (i, e) in out.iter().enumerate() {
-        if out[..i].iter().any(|x| x.kind == e.kind && x.name == e.name) {
+        if [Kind::Bin, Kind::Example].contains(&e.kind) && out[..i].iter().any(|x| x.kind == e.kind && x.name == e.name) {
             fail(format!("two packages have a {} called '{}': pick one with -p", e.kind.name(), e.name));
         }
     }
     out
-}
-
-/// the selected packages' build-file plans
-fn plans(b: &Build, o: &Opts) -> HashMap<usize, build::Plan> {
-    b.roots.iter().map(|&r| (r, b.plan(r, &o.defines).or_fail())).collect()
 }
 
 // ---------- building commands ----------
@@ -323,22 +362,30 @@ fn build_cmd(o: &Opts) {
     let mut b = Build::new(o, "dev", needs_dev(o, &[Kind::Bin]));
     if let Some(step) = o.words.first() {
         let [r] = b.roots[..] else { fail("steps belong to one package: pick it with -p") };
-        let plan = b.plan(r, &o.defines).or_fail();
-        b.run_step(r, step, &plan).or_fail();
+        b.run_step(r, step).or_fail();
         return;
     }
-    let plans = plans(&b, o);
     let mut exes = select(&b, o, &[Kind::Bin]);
+    b.own_files(&mut exes);
     if !picked(o) {
         // build files' executables come with the package's own
-        for (&r, plan) in &plans {
-            exes.extend(b.install_exes(r, plan).into_iter().filter(|e| !exes.iter().any(|x| x.name == e.name)).collect::<Vec<_>>());
+        for &r in &b.roots {
+            for e in b.install_exes(r).or_fail() {
+                match exes.iter().find(|x| x.kind == Kind::Bin && x.name == e.name) {
+                    None => exes.push(e),
+                    Some(x) if x.pkg != r => fail(format!("two packages have a bin called '{}': pick one with -p", e.name)),
+                    Some(_) => {}
+                }
+            }
         }
+    }
+    if exes.is_empty() && !picked(o) && b.roots.iter().all(|r| b.g.pkgs[*r].m.lib.is_none()) {
+        warn("nothing to build: no src/, lib/ or [[bin]] here (or its required features are off)");
     }
     // every selected library too (a library-only package builds just that)
     let libs: Vec<usize> = b.roots.iter().filter(|_| !picked(o) || o.lib).flat_map(|&r| b.closure(r, false)).collect();
     b.libraries(&libs).or_fail();
-    b.executables(&exes, &plans).or_fail();
+    b.executables(&exes).or_fail();
     if !picked(o) || o.lib {
         for r in b.roots.clone() {
             b.foreign(r).or_fail();
@@ -349,7 +396,7 @@ fn build_cmd(o: &Opts) {
 
 fn check_cmd(o: &Opts) {
     let start = Instant::now();
-    let b = Build::new(o, "dev", needs_dev(o, &[Kind::Bin]));
+    let mut b = Build::new(o, "dev", needs_dev(o, &[Kind::Bin]));
     let mut jobs: Vec<(usize, Option<Exe>)> = Vec::new();
     for &r in &b.roots {
         if b.g.pkgs[r].m.lib.is_some() && (!picked(o) || o.lib) {
@@ -357,110 +404,143 @@ fn check_cmd(o: &Opts) {
         }
     }
     jobs.extend(select(&b, o, &[Kind::Bin]).into_iter().map(|e| (e.pkg, Some(e))));
-    build::parallel(b.jobs, jobs, |(p, e)| b.check(p, e.as_ref())).or_fail();
+    b.check(jobs).or_fail();
     b.finished(start);
 }
 
 fn run_cmd(o: &Opts) {
     let start = Instant::now();
-    let mut b = Build::new(o, "dev", !o.examples.is_empty());
+    let mut b = Build::new(o, "dev", needs_dev(o, &[Kind::Bin]));
     let exe = built_exe(&mut b, o);
     b.finished(start);
+    b.unlock();
     let mut c = Command::new(&exe.out);
     c.args(&o.prog_args);
     status("Running", format!("`{}`", build::show(&c).replacen(&exe.out.display().to_string(), &build::rel(&exe.out), 1)));
     let st = c.status().unwrap_or_else(|e| fail(format!("can't run {}: {e}", exe.out.display())));
-    exit(st.code().unwrap_or(1));
+    if st.code().is_none() {
+        warn(format!("{} was ended by {}", build::rel(&exe.out), build::ended(st)));
+    }
+    exit(build::exit_code(st));
+}
+
+/// a new directory only this user can look into, for a build that isn't kept. (Made, never reused:
+/// in a shared /tmp anyone could have put one of that name there first)
+fn private_dir() -> PathBuf {
+    let base = std::env::temp_dir();
+    for n in 0.. {
+        let dir = base.join(if n == 0 { format!("bolt-hot-{}", std::process::id()) } else { format!("bolt-hot-{}-{n}", std::process::id()) });
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                let _ = std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+                return dir;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {}
+            Err(e) => fail(format!("can't make {}: {e}", dir.display())),
+        }
+    }
+    unreachable!()
 }
 
 /// bolt hot: build with voltc --profiler (the package's executable, or loose .volt files), run it,
 /// and report where it spent its time (hot.rs)
 fn hot_cmd(o: &Opts) {
-    let start = Instant::now();
-    let files: Vec<&String> = o.words.iter().filter(|w| w.ends_with(".volt")).collect();
-    let mut temp = None;
-    let exe = if files.is_empty() {
-        let mut b = Build::new(o, "release", !o.examples.is_empty());
+    if !cfg!(target_os = "linux") {
+        fail("bolt hot runs on Linux only for now: the program samples itself with Linux's timers");
+    }
+    if let Some(w) = o.words.iter().find(|w| !w.ends_with(".volt")) {
+        fail(format!("bolt hot doesn't take '{w}' (.volt files, or none for the package here; the program's arguments go after --)"));
+    }
+    if o.words.is_empty() {
+        let start = Instant::now();
+        let mut b = Build::new(o, "release", needs_dev(o, &[Kind::Bin]));
         b.profiled();
         let exe = built_exe(&mut b, o);
         b.finished(start);
-        exe.out
-    } else {
-        let dir = std::env::temp_dir().join(format!("bolt-hot-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(format!("can't make {}: {e}", dir.display())));
-        let exe = dir.join(std::path::Path::new(files[0]).file_stem().unwrap_or_default());
-        let mut c = Command::new(build::find_voltc());
-        c.args(["build", "--release", "--profiler"]).args(&files).arg("-o").arg(&exe);
-        if let Some(b) = &o.backend {
-            c.args(["--backend", b]);
-        }
-        status("Building", files.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(" "));
-        let st = c.status().unwrap_or_else(|e| fail(format!("can't run voltc: {e}")));
-        if !st.success() {
-            exit(1);
-        }
-        temp = Some(dir);
-        exe
-    };
-    let mut prof = exe.clone().into_os_string();
-    prof.push(".prof");
-    let prof = PathBuf::from(prof);
-    let mut c = Command::new(&exe);
+        b.unlock();
+        sampled(o, &exe.out).or_fail();
+        return;
+    }
+    let dir = private_dir();
+    let exe = dir.join(Path::new(&o.words[0]).file_stem().unwrap_or_default());
+    let mut c = Command::new(build::find_voltc());
+    c.args(["build", "--release", "--profiler"]).args(&o.words).arg("-o").arg(&exe);
+    if let Some(b) = &o.backend {
+        c.args(["--backend", b]);
+    }
+    status("Building", o.words.join(" "));
+    let done = build::run_checked(c, &format!("compiling {}", o.words.join(" "))).and_then(|_| sampled(o, &exe));
+    let _ = std::fs::remove_dir_all(dir);
+    done.or_fail();
+}
+
+/// runs a --profiler build and reports where its samples fell
+fn sampled(o: &Opts, exe: &Path) -> Result<(), String> {
+    let prof = PathBuf::from(format!("{}.prof", exe.display()));
+    // (an earlier run's isn't this one's, should this one end without writing it)
+    let _ = std::fs::remove_file(&prof);
+    let mut c = Command::new(exe);
     c.args(&o.prog_args).env("VOLT_PROFILE_OUT", &prof);
     status("Running", format!("`{}` (sampling)", build::show(&c)));
-    let st = c.status().unwrap_or_else(|e| fail(format!("can't run {}: {e}", exe.display())));
+    let st = c.status().map_err(|e| format!("can't run {}: {e}", exe.display()))?;
     if !st.success() {
-        status("Note", format!("the program exited with {}", st.code().map_or("a signal".to_string(), |c| c.to_string())));
+        status("Note", format!("the program ended with {}", build::ended(st)));
     }
-    let stats = hot::read_profile(&prof).and_then(|p| hot::analyze(&exe, &p));
-    if let Some(d) = temp {
-        let _ = std::fs::remove_dir_all(d);
+    if !prof.exists() {
+        return Err("the program wrote no samples: it has to return from main or call exit, not be stopped".into());
     }
-    let stats = stats.unwrap_or_else(|e| fail(e));
+    let stats = hot::read_profile(&prof).and_then(|p| hot::analyze(exe, &p))?;
     // the text report first: a page that can't be written doesn't lose it
-    print!("\n{}", hot::report(&exe, &stats, 10));
-    let write = |f: &PathBuf, text: String| {
-        std::fs::write(f, text).unwrap_or_else(|e| fail(format!("can't write {}: {e}", f.display())));
+    say(&format!("\n{}", hot::report(exe, &stats, 10)));
+    let write = |f: &PathBuf, text: String| -> Result<(), String> {
+        std::fs::write(f, text).map_err(|e| format!("can't write {}: {e}", f.display()))?;
         status("Wrote", f.display());
+        Ok(())
     };
     if let Some(f) = &o.html {
-        write(f, hot::html(&exe, &stats, 10));
+        write(f, hot::html(exe, &stats, 10))?;
     }
     if let Some(f) = &o.folded {
-        write(f, hot::folded(&stats));
+        write(f, hot::folded(&stats))?;
     }
+    Ok(())
 }
 
 /// the executable `run` (and `hot`) means, built: --bin/--example, else the package's own
 fn built_exe(b: &mut Build, o: &Opts) -> Exe {
-    let plans = plans(b, o);
-    let exe = if !o.examples.is_empty() || !o.bins.is_empty() {
+    let named = !o.examples.is_empty() || !o.bins.is_empty();
+    let mut own = if named {
+        // a build file's executable goes by name too
+        let extra: Vec<Exe> = b.roots.iter().flat_map(|&r| b.install_exes(r).or_fail()).filter(|e| o.bins.contains(&e.name)).collect();
         let mut picked = o.clone();
-        picked.bins.retain(|n| !plans.values().any(|p| p.exes.iter().any(|(x, _)| x == n)));
-        let mut v = select(&b, &picked, &[]);
-        // a build file's executable, by name
-        for n in o.bins.iter().filter(|n| !picked.bins.contains(n)) {
-            let (&r, plan) = plans.iter().find(|(_, p)| p.exes.iter().any(|(x, _)| x == n)).unwrap();
-            v.extend(b.install_exes(r, plan).into_iter().filter(|e| e.name == *n));
-        }
-        v.remove(0)
+        picked.bins.retain(|n| !extra.iter().any(|e| e.name == *n));
+        let mut v = if picked.bins.is_empty() && picked.examples.is_empty() { Vec::new() } else { select(b, &picked, &[]) };
+        v.extend(extra);
+        v
     } else {
         // the package's own executable ([[bin]] or src/), not tools from its build files
-        let mut own = select(&b, o, &[Kind::Bin]);
-        if own.len() > 1 {
+        select(b, o, &[Kind::Bin])
+    };
+    if own.is_empty() {
+        let off = b.roots.iter().flat_map(|&r| b.g.pkgs[r].m.of(Kind::Bin)).find(|t| !t.required_features.is_empty());
+        fail(match off {
+            Some(t) => format!("bin '{}' needs the features {} (--features)", t.name, t.required_features.join(", ")),
+            None => "no executable to run ([[bin]] or src/)".into(),
+        });
+    }
+    if own.len() > 1 {
+        let names = own.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join(", ");
+        if !named {
             let wanted: Vec<&String> = b.roots.iter().filter_map(|r| b.g.pkgs[*r].m.default_run.as_ref()).collect();
             own.retain(|e| wanted.contains(&&e.name));
         }
-        match own.len() {
-            1 => own.remove(0),
-            0 if select(&b, o, &[Kind::Bin]).is_empty() => fail("no executable to run ([[bin]] or src/)"),
-            _ => {
-                let names: Vec<String> = select(&b, o, &[Kind::Bin]).iter().map(|e| e.name.clone()).collect();
-                fail(format!("several executables ({}); pick one with --bin NAME, or set default-run", names.join(", ")))
-            }
+        if own.len() != 1 {
+            fail(format!("several executables ({names}); pick one with --bin NAME{}", if named { "" } else { ", or set default-run" }));
         }
-    };
-    b.executables(std::slice::from_ref(&exe), &plans).or_fail();
+    }
+    let exe = own.remove(0);
+    b.executables(std::slice::from_ref(&exe)).or_fail();
     exe
 }
 
@@ -473,11 +553,13 @@ fn test_cmd(o: &Opts, bench: bool) {
         exes.retain(|e| e.name.contains(f.as_str()));
     }
     // the selected packages' test blocks, unless particular targets were asked for
-    if !bench && !picked(o) && o.tests.is_empty() {
+    if !bench && !picked(o) {
         exes.extend(b.roots.iter().flat_map(|&r| b.units_of(r)));
     }
-    b.executables(&exes, &HashMap::new()).or_fail();
+    b.own_files(&mut exes);
+    b.executables(&exes).or_fail();
     b.finished(start);
+    b.unlock();
     if !o.no_run && !b.run_tests(&exes, bench, o.words.first().map(String::as_str)) {
         exit(1);
     }
@@ -489,17 +571,33 @@ fn clean_cmd(o: &Opts) {
     let dir = match (&o.profile, o.release) {
         (Some(p), _) => target.join(manifest::profile(&ws.profiles, p).or_fail().dir),
         (None, true) => target.join("release"),
-        (None, false) => target,
+        (None, false) => target.clone(),
     };
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| fail(format!("can't remove {}: {e}", dir.display())));
-        status("Removed", dir.display());
+    if !dir.exists() {
+        return;
     }
+    // everything in it goes, so a --target-dir has to be one bolt built in
+    let lock = target.join(".bolt-lock");
+    if o.target_dir.is_some() && !lock.is_file() {
+        fail(format!("{} isn't a directory bolt built in: not removing it", target.display()));
+    }
+    // not under another bolt's feet (and Windows removes no file that's open: this one last)
+    let held = build::lock_file(&lock);
+    if dir == target {
+        for e in std::fs::read_dir(&dir).unwrap_or_else(|e| fail(format!("can't read {}: {e}", dir.display()))).flatten().filter(|e| e.path() != lock) {
+            let p = e.path();
+            let gone = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            gone.unwrap_or_else(|e| fail(format!("can't remove {}: {e}", p.display())));
+        }
+        drop(held);
+    }
+    std::fs::remove_dir_all(&dir).unwrap_or_else(|e| fail(format!("can't remove {}: {e}", dir.display())));
+    status("Removed", dir.display());
 }
 
 fn main() {
     // plumbing voltc runs for `use LANG { ... }`: its own arguments
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.into_string().unwrap_or_else(|a| fail(format!("the argument {} isn't UTF-8 text", a.display())))).collect();
     // the voltc bolt runs finds this bolt for `use LANG { ... }`
     if std::env::var_os("BOLT").is_none() {
         if let Ok(me) = std::env::current_exe() {
@@ -511,13 +609,14 @@ fn main() {
         exit(import::main(&args[1..]));
     }
     let o = parse(args);
+    check_words(&o);
     match o.cmd.as_str() {
-        "help" => print!("{USAGE}"),
+        "help" => say(USAGE),
         "" => {
-            eprint!("{USAGE}");
+            progress::above(USAGE);
             exit(2);
         }
-        "version" => println!("bolt {}", env!("CARGO_PKG_VERSION")),
+        "version" => say(&format!("bolt {}\n", env!("CARGO_PKG_VERSION"))),
         "new" => commands::new_package(&o, false),
         "init" => commands::new_package(&o, true),
         "build" | "b" => build_cmd(&o),
