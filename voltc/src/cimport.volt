@@ -3438,7 +3438,7 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
         }
         if (df.body.len == 0) {
             d.whys.put(df.name, "the header defines it as nothing");
-        } else if (whole_c(&defs, &bodies, df.body.items(), 0)) {
+        } else if (whole_c(&defs, &bodies, df.body.items(), 0, false)) {
             put(&d.probes, df.name);
         } else {
             d.whys.put(df.name, "it's a macro whose text is no expression or type by itself");
@@ -3447,8 +3447,10 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
 }
 
 // could a macro's body be an expression or a type by itself: its brackets close, it has no ; or
-// assembler, and it doesn't start as a declaration does (extern "C" {)? The macros it names the same
-fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32) -> bool {
+// assembler, no comma between two of them (640, 480), and it doesn't start as a declaration does
+// (extern "C" {)? The macros it names the same (inside: in brackets of the macro naming it, where a
+// comma is fine)
+fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32, inside: bool) -> bool {
     var open: i32 = 0;
     for (i) in 0..t.len {
         match (t[i]) {
@@ -3460,7 +3462,7 @@ fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..],
                     if (open < 0) {
                         return false;
                     }
-                } else if (p == ";") {
+                } else if (p == ";" || (p == "," && open == 0 && !inside)) {
                     return false;
                 }
             },
@@ -3469,7 +3471,7 @@ fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..],
                     return false;
                 }
                 val at = bodies.get(n);
-                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1)) {
+                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1, inside || open > 0)) {
                     return false;
                 }
             },
