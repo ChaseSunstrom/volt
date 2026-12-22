@@ -281,7 +281,9 @@ attach fn skip(this: cpp_gen&, c: clang::CXCursor) -> bool {
 }
 
 // a declaration of the C++ library the use names (std_stems): a public name (no _Reserved one, no
-// __detail namespace) in a file implementing one of the named headers (<map>: bits/stl_map.h)
+// __detail namespace) in a file implementing one of the named headers: one with its name in it
+// (<map>: libstdc++'s bits/stl_map.h), or one in libc++'s directory for it (<charconv>:
+// __charconv/to_chars_integral.h, <locale>: __locale_dir/)
 attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     if (this.std_stems.len == 0) {
         return false;
@@ -297,7 +299,15 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     val full = f.as_str();
     var from: usize = 0;
     for (i) in 0..full.len {
-        if (full[i] == '/') {
+        if (full[i] == '/' || full[i] == '\\') {
+            if (starts_with(full[from..i], "__")) {
+                val dir = full[from + 2..i];
+                for (st&) in this.std_stems.items() {
+                    if (starts_with(dir, st.as_str()) && (dir.len == st.len() || dir[st.len()..dir.len] == "_dir")) {
+                        return true;
+                    }
+                }
+            }
             from = i + 1;
         }
     }

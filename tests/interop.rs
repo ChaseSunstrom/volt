@@ -3424,13 +3424,26 @@ fn c_header_mistake() {
     }
 }
 
+/// clang++ with libc++ as a $CXX, when its headers are installed
+fn clang_libcxx() -> Option<String> {
+    let clang = common::llvm_tool("clang++");
+    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
+    probe.is_ok_and(|o| o.status.success()).then(|| format!("{clang} -stdlib=libc++"))
+}
+
 #[test]
 fn cpp_std_alone() {
-    // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
-    // to_chars writes into a char array a cstr would hide the constness of
+    // C++ headers, each imported by itself: every generated wrapper compiles, and to_chars writes into
+    // a char array a cstr would hide the constness of. Under libc++ too, which declares most of a
+    // header's names in files of a directory (__charconv/to_chars_integral.h)
     let e = Env::new("cpp-std-alone");
+    let want = "4 1234\nC\ntrue\nfalse true\n";
     for backend in ["c", "llvm"] {
-        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), "4 1234\nC\ntrue\n", "C++ headers alone ({backend})");
+        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), want, "C++ headers alone ({backend})");
+    }
+    match clang_libcxx() {
+        Some(cxx) => assert_eq!(ok(e.voltc_cxx(&["run", "cpp_std_alone.volt"], Some(&cxx)), "with libc++"), want, "C++ headers alone (libc++)"),
+        None => eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers"),
     }
 }
 
