@@ -20,7 +20,7 @@ qemu.
 
 | Suite | What it checks |
 | --- | --- |
-| `tests/golden.rs` | every program in `tests/run` and `examples/` compiles, prints its `// expect:` lines and exits with its `// exit:` code; every file in `tests/fail` fails with its `// error:` texts; std's and `f128`'s special builds |
+| `tests/golden.rs` | every program in `tests/run` and `examples/` compiles, prints its `// expect:` lines and exits with its `// exit:` code; every file in `tests/fail` fails with its `// error:` texts; std's and `f128`'s special builds, and 32-bit Linux's |
 | `tests/diag.rs` | diagnostic snapshots: each `.volt` file in `tests/diag` must print exactly the `.stderr` file of the same name |
 | `tests/selfhost.rs` | stage1 checks its own sources; the reviewed C output in `tests/cgen`; a release voltc built by itself runs `tests/run` on both backends, bare metal under qemu and WebAssembly under node; the runtime and std compile for other systems; and [the bootstrap](/volt/internals/bootstrap/) |
 | `tests/abi.rs` | the LLVM backend's calling conventions give each export fn in `tests/abi/sigs.volt` the signature clang gives the same C, for each host; on aarch64, C and Volt call each other under qemu |

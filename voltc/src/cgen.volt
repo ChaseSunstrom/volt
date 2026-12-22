@@ -824,6 +824,15 @@ attach fn float_to_int(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
     out.push(')');
 }
 
+// how many bits an integer or an enum's number has (0 for anything else)
+attach fn int_bits_of(this: cgen&, t: u32) -> u32 {
+    match (*this.c.t.get(t)) {
+        .INT(k) => { return k.bits(); },
+        .ENUM(e) => { return this.c.ei(e).tag.bits(); },
+        default => { return 0; },
+    }
+}
+
 attach fn float_bits(this: cgen&, t: u32) -> u32 {
     match (*this.c.t.get(t)) {
         .FLOAT(b) => { return @cast<u32>(b); },
@@ -845,7 +854,7 @@ attach fn q_fold(this: cgen&, n: u32) -> u128? {
             }
         },
         .INT(v) => {
-            if (this.c.t.int_of(t) != null) {
+            if (this.int_bits_of(t) != 0) {
                 // a u128's bits past i128's maximum read as a negative i128
                 if (v < 0 && t == int_id(int_ty::U128)) {
                     return std::softfloat::u128_to_f128(false, @cast<u128>(v));
@@ -1524,7 +1533,7 @@ attach fn expr_node(this: cgen&, out: std::string&, n: u32) -> void {
                 out.append(") != 0)");
             } else if (this.c.t.is_float(xt) && !this.c.t.is_float(t)) {
                 this.float_to_int(out, x, t);
-            } else if (!this.in_init && this.float_bits(t) == 16 && (this.c.t.int_of(xt) ?? int_ty::U8).bits() > 16) {
+            } else if (!this.in_init && this.float_bits(t) == 16 && this.int_bits_of(xt) > 16) {
                 out.append("((");
                 out.append(this.ty(t));
                 out.append(")volt_");
@@ -2903,6 +2912,12 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     g.type_defs();
     var files: std::vec<c_file> = {};
     var h = S("// volt.h: what every part of the program needs: the runtime prelude, C headers, the types,\n// and the declarations of every function and global\n");
+    // the layouts folded at compile time are only right for a C compiler with the same pointers
+    if (usize_bits == 32) {
+        h.append("#if __SIZEOF_POINTER__ != 4\n#error \"this C is for 32-bit pointers (--cfg pointer_bits=32)\"\n#endif\n");
+    } else {
+        h.append("#if __SIZEOF_POINTER__ != 8\n#error \"this C is for 64-bit pointers (voltc's --cfg pointer_bits=32 makes C for 32-bit ones)\"\n#endif\n");
+    }
     h.append(this.c_first);
     if (!this.opts.release) {
         h.append("#define VOLT_DEBUG_ALLOC 1\n");

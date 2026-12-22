@@ -376,7 +376,7 @@ attach fn cast_scalar(this: checker&, t: u32) -> bool {
         .CSTR => { return true; },
         .FN_PTR(a, b, c) => { return true; },
         .OPT(i) => { return this.t.is_niche(i); },
-        .ENUM(e) => { return this.ei(e).c_enum; }, // a C enum converts as its number
+        .ENUM(e) => { return !this.ei(e).has_payload; }, // (as its number)
         default => { return false; },
     }
 }
@@ -541,7 +541,10 @@ attach fn builtin(this: checker&, name: str, gargs: std::vec<garg>&, args_opt: s
         if ((past_i128_lit(e) && to == int_id(int_ty::U128)) || (to == F128 && only_literals(e))) {
             want = to;
         }
-        val v = try this.expr(e, want);
+        var v = try this.expr(e, want);
+        if (v.lit != null && (to == F32 || to == F16) && this.coercible(&v, to)) {
+            v = try this.coerce(v, to, span); // a literal is rounded once, not to an f64 first
+        }
         if (this.cast_scalar(v.ty) && this.cast_scalar(to)) {
             var r = vnew(to, this.ir.conv(v.c, to));
             r.pure = v.pure;

@@ -1316,6 +1316,24 @@ attach fn ct_bool(this: checker&, e: expr&) -> compile_error!bool {
     }
 }
 
+// the wider of two float types; VOID, an untyped literal's, is the narrowest
+attach fn wider_float(this: checker&, a: u32, b: u32) -> u32 {
+    match (*this.t.get(a)) {
+        .FLOAT(x) => {
+            match (*this.t.get(b)) {
+                .FLOAT(y) => {
+                    if (y > x) {
+                        return b;
+                    }
+                },
+                default => {},
+            }
+            return a;
+        },
+        default => { return b; },
+    }
+}
+
 // a binary op on two values; an int meeting a float becomes a float, and any two values compare with
 // == and !=
 attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: span) -> compile_error!cval {
@@ -1330,16 +1348,21 @@ attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: sp
         .INT(x, ta) => {
             match (b) {
                 .INT(y, tb) => { return this.ct_int_op(op, x, ta, y, tb, span); },
-                .FLOAT(f, tb, q) => { return this.ct_binop(op, ct_int_float(x, ta, VOID), copy b, span); },
+                .FLOAT(f, tb, q) => { return this.ct_binop(op, ct_int_float(x, ta, tb), copy b, span); },
                 default => {},
             }
         },
         .FLOAT(x, ta, qx) => {
             match (b) {
                 .FLOAT(y, tb, qy) => {
-                    var t = ta;
-                    if (t == VOID) {
-                        t = tb;
+                    // each side in the type the operator works in, as at run time: the typed one's,
+                    // or the wider of two
+                    val t = this.wider_float(ta, tb);
+                    if (ta != t) {
+                        return this.ct_binop(op, ct_float(x, t, qx), copy b, span);
+                    }
+                    if (tb != t) {
+                        return this.ct_binop(op, copy a, ct_float(y, t, qy), span);
                     }
                     // both readings, each in its own precision (an f128's binary128 as run time
                     // rounds it, std::softfloat); ct_float keeps the one t has
@@ -1347,6 +1370,11 @@ attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: sp
                     if (op == binop::SUB) { return ct_float(x - y, t, std::softfloat::sub128(qx, qy)); }
                     if (op == binop::MUL) { return ct_float(x * y, t, std::softfloat::mul128(qx, qy)); }
                     if (op == binop::DIV) { return ct_float(x / y, t, std::softfloat::div128(qx, qy)); }
+                    if (op == binop::REM) {
+                        // (exact, so an f64's by way of binary128s is its own)
+                        val f = std::softfloat::rem128(std::softfloat::f64_to_f128(@bitcast<u64>(x)), std::softfloat::f64_to_f128(@bitcast<u64>(y)));
+                        return ct_float(quad_f64(f), t, std::softfloat::rem128(qx, qy));
+                    }
                     if (t == F128) {
                         // -1, 0, 1, or 2 for a NaN, which every test but != fails
                         val c = std::softfloat::cmp128(qx, qy);
@@ -1365,7 +1393,7 @@ attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: sp
                     if (op == binop::GE) { return cval::BOOL(x >= y); }
                     return fails(span, "this operator doesn't work on floats");
                 },
-                .INT(y, tb) => { return this.ct_binop(op, copy a, ct_int_float(y, tb, VOID), span); },
+                .INT(y, tb) => { return this.ct_binop(op, copy a, ct_int_float(y, tb, ta), span); },
                 default => {},
             }
         },
@@ -1609,29 +1637,19 @@ fn ct_num(x: i128, t: u32) -> std::string {
     return num(x);
 }
 
-// a compile-time integer of type t as an f64 (a u128's bits read unsigned)
-fn ct_int_f64(x: i128, t: u32) -> f64 {
-    if (t == int_id(int_ty::U128) && x < 0) {
-        return @cast<f64>(@cast<u128>(x));
-    }
-    return @cast<f64>(x);
-}
-
 // integer x (of type from) as a float of type t, each reading rounded from x itself
 fn ct_int_float(x: i128, from: u32, t: u32) -> cval {
-    var q = std::softfloat::i128_to_f128(x);
-    if (from == int_id(int_ty::U128) && x < 0) {
-        q = std::softfloat::u128_to_f128(false, @cast<u128>(x));
-    }
-    return ct_float(ct_int_f64(x, from), t, q);
+    val (f, q) = int_float(x, from == int_id(int_ty::U128), t);
+    return ct_float(f, t, q);
 }
 
 // a float value of type t from its f64 reading f and binary128 reading q: an untyped one (VOID) keeps
-// both, an f128 is q (f becomes q narrowed, as a conversion to f64 would give), and a narrower float
-// is f (q becomes f widened), so a conversion between types reads the right one
+// both, an f128 is q, an f32 or f16 is q rounded to it (f becomes q narrowed, as a conversion to f64
+// would give), and an f64 is f (q becomes f widened), so a conversion between types reads the right one
 fn ct_float(f: f64, t: u32, q: u128) -> cval {
-    if (t == F128) {
-        return cval::FLOAT(@bitcast<f64>(std::softfloat::f128_to_f64(q)), t, q);
+    if (t == F128 || t == F32 || t == F16) {
+        val own = round_quad(q, t);
+        return cval::FLOAT(quad_f64(own), t, own);
     }
     if (t == VOID) {
         return cval::FLOAT(f, t, q);
@@ -1834,6 +1852,66 @@ fn cvals_eq(a: std::vec<cval>&, b: std::vec<cval>&) -> bool {
         }
     }
     return true;
+}
+
+// @cast at compile time, by run time's rules: a bool or a plain enum's variant is its number, and a
+// number is false when it's 0, or the variant that has it
+attach fn ct_cast(this: checker&, var v: cval, to: u32, span: span) -> compile_error!cval {
+    if (this.ct_type_of(&v) == to) {
+        return v;
+    }
+    var n: cval? = null;
+    match (v) {
+        .BOOL(b) => {
+            if (b) {
+                n = cval::INT(1, VOID);
+            } else {
+                n = cval::INT(0, VOID);
+            }
+        },
+        .VARIANT(t, name, p) => {
+            val eid = this.enum_of(t);
+            if (p == null && eid != null) {
+                val e = this.ei(eid ?? 0);
+                n = cval::INT(*e.values.at(this.variant_index(eid ?? 0, name) ?? 0), int_id(e.tag));
+            }
+        },
+        default => {},
+    }
+    if (n) {
+        v = copy n;
+    }
+    match (copy *this.t.get(to)) {
+        .BOOL => {
+            match (v) {
+                .INT(x, t) => { return cval::BOOL(x != 0); },
+                .FLOAT(x, t, q) => {
+                    if (t == F128) {
+                        return cval::BOOL((q << 1) != 0);
+                    }
+                    return cval::BOOL(x != 0.0);
+                },
+                default => {},
+            }
+        },
+        .ENUM(e) => {
+            if (!this.ei(e).has_payload) {
+                match (try this.ct_convert(copy v, int_id(this.ei(e).tag), true, span)) {
+                    .INT(x, t) => {
+                        for (i) in 0..this.ei(e).values.len {
+                            if (*this.ei(e).values.at(i) == x) {
+                                return cval::VARIANT(to, *this.ei(e).names.at(i), null);
+                            }
+                        }
+                        return fail(span, fmt2("{} has no variant whose number is {}", this.ty_name(to), ct_num(x, t)));
+                    },
+                    default => {},
+                }
+            }
+        },
+        default => {},
+    }
+    return this.ct_convert(move v, to, true, span);
 }
 
 // an explicit conversion (`as`); with unchecked (@cast) an int wraps to fit and a float truncates
@@ -4147,7 +4225,7 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
                 }
             },
         }
-        return this.ct_convert(move v, to, true, span);
+        return this.ct_cast(move v, to, span);
     }
     if (name == "bitcast") {
         if (gargs.len != 1 || args.len != 1) {
@@ -4442,7 +4520,16 @@ attach fn cval_text(this: checker&, v: cval&) -> std::string {
             return S("false");
         },
         .INT(n, k) => { return num(n); },
-        .FLOAT(f, k, q) => { return std::format("{}", f); },
+        .FLOAT(f, k, q) => {
+            if (k == F32) {
+                return std::format("{}", @cast<f32>(f));
+            } else if (k == F16) {
+                return std::format("{}", @cast<f16>(f));
+            } else if (k == F128) {
+                return std::format("{}", @bitcast<f128>(q));
+            }
+            return std::format("{}", f);
+        },
         .STR(s) => { return fmt("\"{}\"", copy s); },
         .FN(i) => { return S(this.fi(i).name); },
         .TYPE(t) => { return this.ty_name(t); },

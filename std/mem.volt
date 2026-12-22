@@ -203,7 +203,7 @@ namespace mem {
     // n bytes of T's go in the small blocks
     <T: type>
     fn is_small(n: usize) -> bool {
-        return n != 0 && n <= SMALL_MAX && @alignof(T) <= 16;
+        return n != 0 && n <= SMALL_MAX && @alignof(T) <= malloc_align();
     }
 
     // realloc to, from or within the small blocks: the same class needs nothing, anything else a new
@@ -242,8 +242,17 @@ namespace mem {
         return @cast<void*>(h);
     }
 
-    // T's aligned past 16 bytes (an @align struct), more than malloc promises: the alignment and two
-    // words more, the block at the first multiple of the alignment past those words, malloc's
+    // what C's malloc promises to align a block to: 16 bytes, but 8 on 32-bit systems
+    fn malloc_align() -> usize {
+        comptime if (@cfg("hosted") && @cfg("pointer_bits", "32")) {
+            return 8;
+        } else {
+            return 16;
+        }
+    }
+
+    // T's aligned past that (an @align struct; on 32-bit systems an f128 or a vector): the alignment
+    // and two words more, the block at the first multiple of the alignment past those words, malloc's
     // pointer in the word before it and the size in the one before that (checked when it's given
     // back). The same in every build, hosted or bare
     <T: type>
@@ -286,7 +295,7 @@ namespace mem {
     attach allocator -> default_allocator {
         <T: type> fn malloc(this, count: usize = 1) -> mem_error!(T*) {
             val n = try bytes<T>(count);
-            if (@alignof(T) > 16) { // (at run time: a C struct has no compile-time layout)
+            if (@alignof(T) > malloc_align()) { // (at run time: a C struct has no compile-time layout)
                 return try over_malloc<T>(n);
             }
             comptime if (@cfg("release") && @cfg("hosted")) {
@@ -304,7 +313,7 @@ namespace mem {
         <T: type> fn realloc(this, ptr: T*, old: usize, count: usize) -> mem_error!(T*) {
             val was = old * @sizeof(T);
             val now = try bytes<T>(count);
-            if (@alignof(T) > 16) {
+            if (@alignof(T) > malloc_align()) {
                 return try over_realloc<T>(ptr, was, now);
             }
             comptime if (@cfg("release") && @cfg("hosted")) {
@@ -325,7 +334,7 @@ namespace mem {
                 return;
             }
             val n = count * @sizeof(T);
-            if (@alignof(T) > 16) {
+            if (@alignof(T) > malloc_align()) {
                 over_free<T>(ptr, n);
                 return;
             }

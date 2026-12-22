@@ -348,7 +348,7 @@ fn parse_cnum(s: str, long32: bool) -> cnum? {
             return null;
         }
         if (end < t.len && t[end] == 'f') {
-            return cfloat32(f);
+            return cfloat32(@cast<f64>(strtof(num.c_str(), null))); // (rounded once, as C does)
         }
         return cfloat(f);
     }

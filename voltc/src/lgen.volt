@@ -1590,7 +1590,16 @@ attach fn cval(this: lg&, n: u32, t: u32) -> llvm::LLVMOpaqueValue* {
         .CONV(x) => {
             // an int converted at compile time, or a conversion that changes no LLVM type
             match (this.c.ir.at(x).kind) {
-                .INT(v) => { return this.int_const(v, t); },
+                .INT(v) => {
+                    if (this.c.t.is_float(t)) {
+                        val (f, q) = int_float(v, this.c.ir.ty_of(x) == int_id(int_ty::U128), t);
+                        if (t == F128) {
+                            return this.quad_const(q, t);
+                        }
+                        return llvm::LLVMConstReal(this.lt(t), f);
+                    }
+                    return this.int_const(v, t);
+                },
                 default => {},
             }
             if (this.lt(nt) == this.lt(this.c.ir.ty_of(x))) {

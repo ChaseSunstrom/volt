@@ -58,13 +58,17 @@ no `printf` format.
 
 - Integers are written by a digit loop. Any base and width (`i128` included) is divided in 32-bit
   pieces, so 32-bit cores need no 128-bit division; padding counts UTF-8 characters.
-- Floats are written by Ryu (Ulf Adams, PLDI 2018): the shortest text that reads back as the same
-  value, found by exact integer arithmetic on the bits. It replaced up to 17 rounds of `snprintf` and
-  `strtod` per float (the `print` benchmark measures it). Its tables are generated with exact
-  big-integer arithmetic.
+- An `f16`, `f32` or `f64` is written by Ryu (Ulf Adams, PLDI 2018): the shortest text that reads
+  back as the same value, found by exact integer arithmetic on the bits. It replaced up to 17 rounds
+  of `snprintf` and `strtod` per float (the `print` benchmark measures it). Its tables are generated
+  with exact big-integer arithmetic.
 - A float with a precision (`{:.3}`, `{:.5e}`) is written from its exact decimal expansion, a big
   integer for the whole part and one digit per multiplication by 10 for the fraction, rounded half to
   even as `printf` does. A test checks it against `snprintf` on random values.
+- An `f128` is written, either way, from a fraction of two big integers, one digit after another
+  (Steele and White's algorithm, with Burger and Dybvig's scaling): Ryu's tables for its exponents
+  would be far bigger than the code. It's slower, a few microseconds for an everyday value, and only
+  a program that prints an `f128` has it.
 
 **Reading floats** is in `std/text.volt`, for `parse_float` and JSON numbers, in three tries, as Go's
 `strconv` does:

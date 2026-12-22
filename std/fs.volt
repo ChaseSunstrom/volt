@@ -39,8 +39,8 @@ namespace fs {
     extern "C" fn ferror(f: void*) -> i32;
     extern "C" fn clearerr(f: void*) -> void;
     extern "C" fn fflush(f: void*) -> i32;
-    extern "C" fn fseek(f: void*, offset: i64, whence: i32) -> i32;
-    extern "C" fn ftell(f: void*) -> i64;
+    extern "C" fn fseek(f: void*, offset: isize, whence: i32) -> i32; // (a C long)
+    extern "C" fn ftell(f: void*) -> isize;
     extern "C" fn getline(line: u8**, cap: usize*, f: void*) -> isize;
     extern "C" fn free(p: void*) -> void;
     extern "C" fn access(path: cstr, mode: i32) -> i32;
@@ -59,6 +59,7 @@ namespace fs {
     extern "C" fn opendir(path: cstr) -> void*;
     extern "C" fn readdir(dir: void*) -> u8*;
     extern "C" fn closedir(dir: void*) -> i32;
+    extern "C" fn dirfd(dir: void*) -> i32;
     extern "C" fn strlen(s: cstr) -> usize;
 
     // Windows: the CRT's names for C's FILE calls with UTF-16 paths and 64-bit offsets, and kernel32 for
@@ -168,10 +169,18 @@ namespace fs {
             val p = try c_text(path, pb[..]);
             var st: file_info;
             var rc = 0;
-            if (follow) {
-                rc = sys::stat(p, @cast<void*>(&st.words));
+            comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+                var flags = 0;
+                if (!follow) {
+                    flags = 0x100; // AT_SYMLINK_NOFOLLOW
+                }
+                rc = statx(-100, p, flags, &st); // AT_FDCWD
             } else {
-                rc = sys::lstat(p, @cast<void*>(&st.words));
+                if (follow) {
+                    rc = sys::stat(p, @cast<void*>(&st.words));
+                } else {
+                    rc = sys::lstat(p, @cast<void*>(&st.words));
+                }
             }
             if (rc != 0) {
                 return from_errno();
@@ -181,10 +190,25 @@ namespace fs {
         }
     }
 
+    // struct statx in st's words, by the kernel's call for 32-bit Linux
+    fn statx(fd: i32, path: cstr, flags: i32, st: file_info&) -> i32 {
+        var number = 291;
+        comptime if (@cfg("arch", "x86")) {
+            number = 383;
+        } else if (@cfg("arch", "arm")) {
+            number = 397;
+        }
+        val rc = platform::syscall(@cast<isize>(number), fd, @cast<void*>(path), flags, 0x7ff, @cast<void*>(&st.words)); // STATX_BASIC_STATS
+        // the device and the inode first, where the other systems' struct stat has them
+        st.words[0] = st.words[17];
+        st.words[1] = st.words[4];
+        return @cast<i32>(rc);
+    }
+
     // the fields of a file_info, from its words
     attach fn read_words(this: file_info&) -> void {
-        // where struct stat keeps st_mode and st_size: Linux on x86-64, and on the other 64-bit CPUs;
-        // macOS's (on x86-64, plain stat is the old one, with 32-bit inode numbers); FreeBSD 12's
+        // where struct stat keeps st_mode and st_size: Linux on x86-64, and on the other 64-bit CPUs
+        // (struct statx on 32-bit ones); macOS's (on x86-64, plain stat is the old one, with 32-bit inode numbers); FreeBSD 12's
         var mode_at: usize = 24;
         var size_at: usize = 6;
         comptime if (@cfg("os", "macos") && @cfg("arch", "x86_64")) {
@@ -195,6 +219,9 @@ namespace fs {
             size_at = 12;
         } else if (@cfg("os", "freebsd")) {
             size_at = 14;
+        } else if (@cfg("pointer_bits", "32")) {
+            mode_at = 28;
+            size_at = 5;
         } else if (!@cfg("arch", "x86_64")) {
             mode_at = 16;
         }
@@ -253,7 +280,13 @@ namespace fs {
                 // a directory opens for reading, and only a read says what it is (on FreeBSD before 13
                 // not even that: it gives the raw entries). Windows says so here too
                 var st: file_info;
-                if (sys::fstat(fileno(f), @cast<void*>(&st.words)) == 0) {
+                var rc = 0;
+                comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+                    rc = statx(fileno(f), "", 0x1000, &st); // AT_EMPTY_PATH: fd itself
+                } else {
+                    rc = sys::fstat(fileno(f), @cast<void*>(&st.words));
+                }
+                if (rc == 0) {
                     st.read_words();
                     if (st.dir) {
                         fclose(f);
@@ -289,7 +322,11 @@ namespace fs {
         comptime if (@cfg("os", "windows")) {
             return win::_fseeki64(f, offset, whence);
         } else {
-            return fseek(f, offset, whence);
+            val at = @cast<isize>(offset);
+            if (@cast<i64>(at) != offset) {
+                return -1; // past what a 32-bit system's C library seeks to
+            }
+            return fseek(f, at, whence);
         }
     }
 
@@ -297,7 +334,7 @@ namespace fs {
         comptime if (@cfg("os", "windows")) {
             return win::_ftelli64(f);
         } else {
-            return ftell(f);
+            return @cast<i64>(ftell(f));
         }
     }
 
@@ -403,11 +440,40 @@ namespace fs {
         }
     }
 
+    // the next entry of directory d, null after the last. On 32-bit Linux it's getdents64's, read into
+    // room a few at a time: at is where in it the next one starts, end where they stop
+    fn next_entry(d: void*, room: u8[..], at: usize&, end: usize&) -> u8* {
+        comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+            if (*at == *end) {
+                var number = 61;
+                comptime if (@cfg("arch", "x86")) {
+                    number = 220;
+                } else if (@cfg("arch", "arm")) {
+                    number = 217;
+                }
+                val got = platform::syscall(@cast<isize>(number), dirfd(d), @cast<void*>(room.ptr), room.len);
+                if (got <= 0) {
+                    return null;
+                }
+                *at = 0;
+                *end = @cast<usize>(got);
+            }
+            val ent = room.ptr + *at;
+            *at += @cast<usize>(room[*at + 16]) | @cast<usize>(room[*at + 17]) << 8; // d_reclen
+            return ent;
+        } else {
+            return readdir(d);
+        }
+    }
+
     // scan, through opendir and readdir
     <A: std::mem::allocator>
     fn scan_posix(path: str, names: std::vec<std::string<A>, A>&, dirs: std::vec<bool, A>&) -> fs_error!void {
-        var pb: u8[4096];
-        val d = opendir(try c_text(path, pb[..])) ?? return from_errno();
+        var words: u64[512];
+        val room = @slice(@cast<u8*>(&words[0]), 4096); // path as C text, then next_entry's
+        val d = opendir(try c_text(path, room)) ?? return from_errno();
+        var at: usize = 0;
+        var end: usize = 0;
         // where struct dirent keeps d_type and d_name: glibc and musl on 64-bit Linux; macOS's (on
         // x86-64, plain readdir is the old one, with 32-bit inode numbers); FreeBSD 12's
         var type_at: usize = 18;
@@ -423,7 +489,7 @@ namespace fs {
         }
         loop {
             platform::clear_errno(); // null is the end, or, with errno set, a failure
-            val ent = readdir(d);
+            val ent = next_entry(d, room, &at, &end);
             if (ent == null) {
                 if (platform::errno() != 0) {
                     val e = from_errno();

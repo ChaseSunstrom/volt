@@ -52,7 +52,7 @@ or after an `=`: `--backend c`, `--backend=c`.
 | `--test-pkg NAME` | with `--test`, package `NAME`'s test blocks too (it implies `--test`; no program files needed) |
 | `--profiler` | build for [`bolt hot`](/volt/bolt/commands/#finding-the-hot-spots): line information, frame pointers, and a sampler that writes `$VOLT_PROFILE_OUT` when the program exits (Linux on x86-64 and aarch64), with `OUT.voltmap` beside the program naming its functions. Through the C backend it's compiled with clang when that's installed and `$CC` isn't set: gcc leaves frame pointers out of leaf functions, which loses a leaf's caller |
 | `--cc ARG` | pass ARG to the C compiler: a `.c` file, `-lNAME`, `-I`, `-D`... (repeatable, one word each: `--cc -L/opt/z/lib --cc -lz`); `-std=c11` or `-std=c++17` is the standard C or C++ imports are read and compiled under instead of the newest (Volt's own C, and `.c` files given here, under its GNU form) |
-| `--cfg [PKG:]KEY[=VALUE]` | set KEY for `@cfg` in the program's files, or in package PKG's; `os`, `arch` and `pointer_bits` replace the host's in every package, for checking another platform's code ([the target](/volt/guide/comptime/#the-target)); building with another `arch` needs that arch's `--target`, or `--backend c` |
+| `--cfg [PKG:]KEY[=VALUE]` | set KEY for `@cfg` in the program's files, or in package PKG's; `os`, `arch` and `pointer_bits` replace the host's in every package, for checking another platform's code ([the target](/volt/guide/comptime/#the-target)); building with another `arch` needs that arch's `--target`, or `--backend c` ([32-bit programs](/volt/voltc/backends/#32-bit-programs)) |
 
 ### Packages
 

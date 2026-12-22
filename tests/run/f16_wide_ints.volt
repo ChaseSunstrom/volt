@@ -37,8 +37,8 @@ fn main() -> void {
 // expect: -170141183460469231731687303715884105728 0 -633825300114114700748351602688
 // expect: 0 0 0
 // expect: 2048 2052
-// expect: -65504 65504
+// expect: -65500 65500
 // expect: inf inf
 // expect: -inf inf
 // expect: -1 0
-// expect: inf -inf 32768
+// expect: inf -inf 32770
