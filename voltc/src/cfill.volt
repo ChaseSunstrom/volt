@@ -283,12 +283,21 @@ attach fn c_readings(this: checker&, d: cdecls&, u: c_unit&, names: std::vec<str
     return out;
 }
 
+// why clang has nothing for a name: the header's first error, when it has one
+attach fn no_reading(this: c_unit&) -> std::string {
+    if (this.broken == null) {
+        return S("clang can't read it");
+    }
+    return fmt("clang says of the header: {}", copy this.broken ?? S(""));
+}
+
 attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, line: u32) -> c_reading {
     val bad = u.errors.get(line);
     if (bad) {
         return c_reading::NOTHING(fmt("clang says: {}", copy *bad));
     }
-    val tv = u.vars.get(fmt("volt_mt{}", copy k).as_str()) ?? return c_reading::NOTHING(S("clang can't read it"));
+    // (no error of the probe's own: what it names has one in the header)
+    val tv = u.vars.get(fmt("volt_mt{}", copy k).as_str()) ?? return c_reading::NOTHING(u.no_reading());
     val t = clang::clang_getPointeeType(clang::clang_getCursorType(*tv));
     val ct = clang::clang_getCanonicalType(t);
     val as_type = u.typedefs.get(fmt("volt_my{}", copy k).as_str());
@@ -535,7 +544,7 @@ attach fn c_why(this: checker&, ns: u32, name: str) -> str? {
         }
     }
     if (why.len() == 0 && u.broken != null) {
-        why = fmt("clang says of the header: {}", copy u.broken ?? S(""));
+        why = u.no_reading();
     }
     x.d.whys.put(this.intern(S(cn)), this.intern(copy why));
     return *(x.d.whys.get(cn) ?? return null);
