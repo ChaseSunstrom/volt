@@ -1,0 +1,55 @@
+warning: this number is past f32's maximum, 3.4028235e38, so it's infinity
+  ┌─ tests/diag/float_too_big.volt:5:24
+  │
+5 │ fn f() -> f32 { return 1e39; }
+  │                        ^^^^
+  │
+  = help: if infinity is meant, std::math::INF says it
+
+warning: this number is past f16's maximum, 65504, so it's infinity
+  ┌─ tests/diag/float_too_big.volt:6:25
+  │
+6 │ fn g() -> f16 { return -65520.0; }
+  │                         ^^^^^^^
+  │
+  = help: if infinity is meant, std::math::INF says it
+
+warning: this number is past f64's maximum, 1.7976931348623157e308, so it's infinity
+  ┌─ tests/diag/float_too_big.volt:8:32
+  │
+8 │ fn twice(x: T) -> f64 { return 1e999; }
+  │                                ^^^^^
+  │
+  = help: if infinity is meant, std::math::INF says it
+
+warning: this number is past f64's maximum, 1.7976931348623157e308, so it's infinity
+  ┌─ tests/diag/float_too_big.volt:9:24
+  │
+9 │ val c: f64[2] = { 1.0, 1e309 };
+  │                        ^^^^^
+  │
+  = help: if infinity is meant, std::math::INF says it
+
+warning: this number is past f64's maximum, 1.7976931348623157e308, so it's infinity
+   ┌─ tests/diag/float_too_big.volt:10:18
+   │
+10 │ comptime val k = 1e310;
+   │                  ^^^^^
+   │
+   = help: if infinity is meant, std::math::INF says it
+
+warning: this number is past f64's maximum, 1.7976931348623157e308, so it's infinity
+   ┌─ tests/diag/float_too_big.volt:13:13
+   │
+13 │     val x = 1e400;
+   │             ^^^^^
+   │
+   = help: if infinity is meant, std::math::INF says it
+
+warning: this number is past f128's maximum, 1.189731495357231765085759326628007e4932, so it's infinity
+   ┌─ tests/diag/float_too_big.volt:15:19
+   │
+15 │     val z: f128 = 1e5000;
+   │                   ^^^^^^
+   │
+   = help: if infinity is meant, std::math::INF says it

@@ -3,7 +3,7 @@
 use std::string;
 
 // types named like keywords
-public enum lambda: u8 { off, on }
+public enum lambda: u8 { off, on, init, constructor, context }
 // (values that need all the tag's bits, and none that is 0)
 public enum level: i64 { low = -5, high = 9000000000 }
 public enum huge: u64 { one = 1, most = 18446744073709551615 }
@@ -14,6 +14,7 @@ public struct event { at: i64; kind: lambda; }
 public struct range { lo: i32; hi: i32; }
 public struct record { name: str; id: u32; }
 public struct union_ { x: i32; }
+public struct closed { x: i32; }
 public struct package { size: u64; }
 public struct interface { n: i32; }
 public struct function { n: i32; }
@@ -34,6 +35,10 @@ public struct String { n: i32; }
 public struct Int { n: i32; }
 public struct Long { n: i32; }
 public error Exception { lost, None, init, self, name, test, Unknown }
+// and like macros of C's headers, on one system or another
+public enum constant: i32 { HUGE = 1, NAN, INFINITY, OVERFLOW, DOMAIN, EOF, NULL, SEEK_SET, ENOENT, SIGINT, M_PI, stdin, errno, unix, linux, WIN32, major, minor }
+public error Domain { DOMAIN, EDOM, HUGE, isnan }
+public struct stdout { errno: i32; HUGE: i32; major: i32; INT_MAX: i32; }
 // a field named like its struct, or like another
 public struct size { size: u64; range: range; }
 
@@ -97,6 +102,8 @@ export fn session_release(s: session&) -> i32 { return s.count + 13; }
 export fn session_handle(s: session&) -> i32 { return s.count + 14; }
 export fn session_from_raw(s: session&) -> i32 { return s.count + 15; }
 export fn session_get(s: session&) -> i32 { return s.count + 16; }
+export fn session_errno(s: session&) -> i32 { return s.count + 17; }
+export fn session_major(s: session&) -> i32 { return s.count + 18; }
 
 // a comment that ends one, or starts one: */ /* and "quotes" """three""" 'one' \u0041 \users {@code}
 // <b> & ${x} #{y} %d ]] --[[ on two lines, naïve
@@ -111,6 +118,7 @@ export fn names_ranges(rs: range[..]) -> i32 {
 }
 export fn names_record(r: record) -> u32 { return r.id + @cast<u32>(r.name.len); }
 export fn names_lambda(x: lambda?) -> lambda? { return x; }
+export fn names_closed(x: closed) -> closed { return x; }
 export fn names_union(x: union_) -> union_ { return x; }
 export fn names_package(x: package) -> package { return x; }
 export fn names_interface(x: interface) -> interface { return x; }
@@ -155,6 +163,13 @@ export fn names_level(x: level, m: mode) -> level {
 export fn names_small(x: small) -> small { return x; }
 export fn names_huge(x: huge?) -> huge? { return x; }
 export fn names_least(x: least) -> least { return x; }
+export fn names_constant(NAN: constant, major: i32) -> Domain!constant {
+    if (major == 0) {
+        return Domain::HUGE;
+    }
+    return NAN;
+}
+export fn names_stdout(x: stdout) -> stdout { return x; }
 export fn names_say(x: str) -> std::string { return std::string::from(x); }
 export fn names_list(xs: i32[..]) -> std::vec<i32> {
     var v: std::vec<i32> = {};
@@ -174,3 +189,4 @@ export fn names_params(range: range, event: event, size: size, lambda: lambda, r
 export fn len(x: str) -> usize { return x.len; }
 export fn print(x: i32) -> i32 { return x + 1; }
 export fn enumerate(x: i32) -> i32 { return x + 2; }
+export fn minor(x: i32) -> i32 { return x + 3; }

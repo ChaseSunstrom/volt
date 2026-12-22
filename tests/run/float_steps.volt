@@ -31,7 +31,7 @@ fn main() -> void {
 // expect: inf
 // expect: 2048 2048 false 2048
 // expect: 2048
-// expect: 1.4619140625 3.408203125 true 1.099609375
+// expect: 1.462 3.408 true 1.1
 // expect: 1.2089844
 // expect: 281474940000000 281474930000000
 // expect: 0

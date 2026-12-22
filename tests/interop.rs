@@ -292,7 +292,7 @@ fn bindings_round_trip() {
                 std::fs::copy(e.dir.join("mathlib.java"), jdir.join("mathlib.java")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/Client.java"), jdir.join("Client.java")).unwrap();
                 ok(Command::new(bin.join("javac")).args(["-Xlint:all", "-Werror", "-d", "classes", "mathlib.java", "Client.java"]).current_dir(&jdir).output().unwrap(), "javac");
-                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "Client"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).output().unwrap();
+                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "Client"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).env("PATH", common::path_with(&lib_dir)).output().unwrap();
                 assert_eq!(ok(o, "java Client"), MATHLIB_OUT, "Java ({backend})");
             }
             None => eprintln!("no JDK 22 or later (javac): skipping the Java client"),
@@ -407,8 +407,7 @@ fn bindings_round_trip() {
     std::fs::write(pkg_dir.join("bolt.toml"), "[package]\nname = \"twice\"\nversion = \"0.1.0\"\n\n[lib]\nkind = [\"volt\", \"shared\", \"static\"]\nbindings = [\"c\", \"python\", \"node\", \"js\", \"ts\", \"lua\", \"ruby\", \"swift\", \"kotlin\"]\n\n[std]\npath = \"STD\"\n".replace("STD", &Path::new(ROOT).join("std").display().to_string().replace('\\', "/"))).unwrap();
     std::fs::write(pkg_dir.join("lib/twice.volt"), "export fn twice(x: i32) -> i32 { return x * 2; }\n").unwrap();
     // ~/.local/bin on the PATH, where a downloaded ruby goes
-    let path = std::env::var("PATH").unwrap_or_default();
-    let path = std::env::var("HOME").map(|h| format!("{h}/.local/bin:{path}")).unwrap_or(path);
+    let path = std::env::var_os("HOME").map_or_else(|| std::env::var_os("PATH").unwrap_or_default(), |h| common::path_with(Path::new(&h).join(".local/bin")));
     let b = Command::new(env!("CARGO_BIN_EXE_bolt")).arg("build").current_dir(&pkg_dir).env("VOLTC", &e.voltc).env("BOLT_HOME", e.dir.join("cache")).env("PATH", &path).output().unwrap();
     assert!(b.status.success(), "bolt build: {}", String::from_utf8_lossy(&b.stderr));
     for f in [dylib("twice").as_str(), "libtwice.a", "deps/libtwice.a", "bindings/twice.h", "bindings/twice.py", "bindings/twice_node.c", "bindings/twice.js", "bindings/twice.d.ts", "bindings/twice_lua.c", "bindings/twice_ruby.c", "bindings/twice.swift", "bindings/Ctwice/module.modulemap", "bindings/twice.kt", "bindings/twice.def"] {
@@ -516,7 +515,8 @@ fn bindings_names() {
     let dir = e.path("");
     let at = |sub: &str, program: &Path, args: &[&str]| {
         let mut c = dotnet_cmd(program);
-        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
+        // (Python prints é in the console's code page on Windows unless told not to)
+        c.args(args).current_dir(e.dir.join(sub)).env("PYTHONUTF8", "1").env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
         ok(c.output().unwrap(), &format!("{} {}", program.display(), args.join(" ")))
     };
     let tool = |name: &str, arg: &str| {
@@ -526,12 +526,14 @@ fn bindings_names() {
         }
         found
     };
+    // (C and C++ after the standard headers, and what macOS's define besides: names of theirs are macros)
+    let macros = "#include <assert.h>\n#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <signal.h>\n#include <stdio.h>\n#include <sys/types.h>\n#ifndef HUGE\n#define HUGE 1e500\n#endif\n#ifndef OVERFLOW\n#define OVERFLOW 3\n#endif\n#ifndef DOMAIN\n#define DOMAIN 1\n#endif\n#ifndef major\n#define major(x) ((int)((x) >> 24))\n#define minor(x) ((int)((x) & 0xffffff))\n#endif\n";
     bindings("c", "names.h");
-    write("c.c", "#include \"names.h\"\n");
+    write("c.c", &format!("{macros}#include \"names.h\"\n"));
     at("", Path::new("cc"), &["-Wall", "-Wextra", "-Werror", "-c", "c.c", "-o", "c.o"]);
     // (C++20 too, where clang wants a vector's element whole at its first use)
     bindings("cpp", "names.hpp");
-    write("cpp.cpp", "#include \"names.hpp\"\n");
+    write("cpp.cpp", &format!("{macros}#include \"names.hpp\"\n\nint use(names::session &s) {{\n    return names::minor_(1) + s.major_() + (int)names::constant::HUGE_ + (int)names::Domain::HUGE_;\n}}\n"));
     for (cxx, std) in [("c++", "-std=c++17"), ("c++", "-std=c++20"), ("clang++", "-std=c++20")] {
         if let Some(cxx) = tool(cxx, "--version") {
             at("", &cxx, &[std, "-Wall", "-Werror", "-c", "cpp.cpp", "-o", "cpp.o"]);
@@ -749,7 +751,7 @@ fn bindings_shapes() {
                 std::fs::copy(e.dir.join("shapelib.java"), jdir.join("shapelib.java")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/ClientShapes.java"), jdir.join("ClientShapes.java")).unwrap();
                 ok(Command::new(bin.join("javac")).args(["-Xlint:all", "-Werror", "-d", "classes", "shapelib.java", "ClientShapes.java"]).current_dir(&jdir).output().unwrap(), "javac ClientShapes.java");
-                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "ClientShapes"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).output().unwrap();
+                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "ClientShapes"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).env("PATH", common::path_with(&lib)).output().unwrap();
                 assert_eq!(String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"), "volt live: 0\n", "ClientShapes.java ({backend}): the library's allocations at exit");
                 assert_eq!(ok(o, "java ClientShapes"), format!("checked true OVERDRAWN\nlimit true OVERDRAWN\nsign positive not positive\n{SHAPES_OUT}"), "ClientShapes.java ({backend})");
             }
@@ -1148,8 +1150,13 @@ fn java_package() {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
         c.args(["run", "-q", "--backend", backend]).current_dir(&app).env("VOLTC", &e.voltc).env("BOLT_HOME", e.dir.join("cache")).env("JAVA_APP_CLASSES", &classes);
         // a JDK found through ~/.local: the build file finds it through $JAVA_HOME
-        if let Some(home) = bin.parent().filter(|h| !h.as_os_str().is_empty()) {
+        let home = bin.parent().filter(|h| !h.as_os_str().is_empty()).map(Path::to_path_buf);
+        if let Some(home) = &home {
             c.env("JAVA_HOME", home);
+        }
+        // (a Windows program finds the JDK's jvm.dll on PATH: it has no rpath to it)
+        if let Some(home) = home.or_else(|| std::env::var_os("JAVA_HOME").map(PathBuf::from)).filter(|_| cfg!(windows)) {
+            c.env("PATH", common::path_with(home.join("bin").join("server")));
         }
         let o = c.output().unwrap();
         assert!(o.status.success(), "bolt run ({backend}): {}", String::from_utf8_lossy(&o.stderr));
@@ -3302,8 +3309,7 @@ fn interop_examples() {
     let dir = e.dir.join("interop");
     copy_dir(&Path::new(ROOT).join("examples/interop"), &dir);
     let _ = std::fs::remove_dir_all(dir.join("calls-volt/greet/target"));
-    let path = std::env::var("PATH").unwrap_or_default();
-    let path = std::env::var("HOME").map(|h| format!("{h}/.local/bin:{path}")).unwrap_or(path);
+    let path = std::env::var_os("HOME").map_or_else(|| std::env::var_os("PATH").unwrap_or_default(), |h| common::path_with(Path::new(&h).join(".local/bin")));
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for side in ["calls-volt", "volt-calls"] {
         let mut examples: Vec<PathBuf> = std::fs::read_dir(dir.join(side)).unwrap().flatten().map(|d| d.path()).filter(|p| p.join("run.sh").is_file()).collect();
@@ -3803,4 +3809,134 @@ fn cpp_twice() {
     for backend in ["c", "llvm"] {
         assert_eq!(ok(e.voltc(&["run", "cpp_twice.volt", "--backend", backend]), "voltc run cpp_twice.volt"), "2 1\n1 2\n1 2 true false\n101\n", "{backend}");
     }
+}
+
+/// tests/interop/odd/LANG: a small library with members Volt can't take, or takes only part of, each
+/// of which once kept the whole library out (or did worse). Run on both backends, as inventory's
+fn odd(lang: &str, args: &[&str], set: &[(&str, &Path)]) {
+    let e = Env::new(&format!("odd-{lang}"));
+    let dir = e.dir.join("odd");
+    copy_dir(&Path::new(ROOT).join("tests/interop/odd").join(lang), &dir);
+    let src = std::fs::read_to_string(dir.join("main.volt")).unwrap();
+    let want: String = src.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| format!("{l}\n")).collect();
+    for backend in ["c", "llvm"] {
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").args(args).args(["--backend", backend, "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std"));
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        c.envs(set.iter().copied());
+        assert_eq!(ok(c.output().unwrap(), "voltc run"), want, "use {lang} ({backend})");
+    }
+}
+
+#[test]
+fn odd_rust() {
+    odd("rust", &["--leak-check"], &[("RUSTUP_TOOLCHAIN", Path::new(&rust_toolchain()))]);
+}
+
+#[test]
+fn odd_zig() {
+    let Some(zig) = zig() else {
+        eprintln!("zig isn't installed: skipping use zig");
+        return;
+    };
+    odd("zig", &["--leak-check"], &[("ZIG", &zig)]);
+}
+
+#[test]
+fn odd_go() {
+    let Some(go) = local_tool("go", "version").filter(|_| !cfg!(all(windows, target_arch = "aarch64"))) else {
+        eprintln!("go isn't installed (or is on Windows arm64, see go_direct): skipping use go");
+        return;
+    };
+    odd("go", &[], &[("GO", &go)]);
+}
+
+#[test]
+fn odd_python() {
+    if !python_dev() {
+        eprintln!("Python's development files aren't installed: skipping use python");
+        return;
+    }
+    odd("python", &[], &[]);
+}
+
+/// Python with what a program embedding it needs
+fn python_dev() -> bool {
+    Command::new("python3-config").arg("--includes").output().is_ok_and(|o| o.status.success())
+}
+
+/// `use python` with a virtual environment: activated or named by $PYTHON, the module is read, built
+/// and run with that environment's python, whatever python3-config is on the PATH; and another
+/// environment is another build
+#[test]
+fn python_venv() {
+    if !python_dev() {
+        eprintln!("Python's development files aren't installed: skipping use python in a virtual environment");
+        return;
+    }
+    let e = Env::new("python_venv");
+    let dir = e.dir.join("app");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("which.py"), "import only_here\n\n\ndef where() -> str:\n    return only_here.NAME\n").unwrap();
+    std::fs::write(dir.join("main.volt"), "use std::io;\nuse { \"which.py\" } as which;\n\nfn main() -> void {\n    std::println(\"{}\", which::where());\n}\n").unwrap();
+    let bin = |name: &str| e.dir.join(name).join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let python = |name: &str| bin(name).join(if cfg!(windows) { "python.exe" } else { "python3" });
+    for name in ["one", "two"] {
+        ok(Command::new(if cfg!(windows) { "python" } else { "python3" }).args(["-m", "venv", "--without-pip"]).arg(e.dir.join(name)).output().unwrap(), "python3 -m venv");
+        let site = ok(Command::new(python(name)).args(["-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]).output().unwrap(), "the environment's python");
+        std::fs::write(Path::new(site.trim()).join("only_here.py"), format!("NAME = \"{name}\"\n")).unwrap();
+        // (what a python3-config of another Python would say)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let config = bin(name).join("python3-config");
+            std::fs::write(&config, "#!/bin/sh\necho -I/another/python\n").unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let run = |set: &dyn Fn(&mut Command)| {
+        let mut c = Command::new(&e.voltc);
+        c.args(["run", "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std")).env_remove("PYTHON").env_remove("PYTHON_CONFIG");
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        set(&mut c);
+        ok(c.output().unwrap(), "voltc run")
+    };
+    for name in ["one", "two", "one"] {
+        let path = std::env::join_paths(std::iter::once(bin(name)).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let out = run(&|c| {
+            c.env("PATH", &path).env("VIRTUAL_ENV", e.dir.join(name));
+        });
+        assert_eq!(out, format!("{name}\n"), "activated");
+    }
+    let out = run(&|c| {
+        c.env("PYTHON", python("two"));
+    });
+    assert_eq!(out, "two\n", "named by $PYTHON");
+    // bolt builds again for another environment too
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for f in ["main.volt", "which.py"] {
+        std::fs::rename(dir.join(f), dir.join("src").join(f)).unwrap();
+    }
+    std::fs::write(dir.join("bolt.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[std]\npath = '{}'\n", Path::new(ROOT).join("std").display())).unwrap();
+    for name in ["one", "two"] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
+        c.args(["run", "-q"]).current_dir(&dir).env_remove("PYTHON_CONFIG").env("PYTHON", python(name));
+        c.env("VOLTC", &e.voltc).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        assert_eq!(ok(c.output().unwrap(), "bolt run"), format!("{name}\n"), "bolt run");
+    }
+}
+
+#[test]
+fn odd_js() {
+    if !node_strips() {
+        eprintln!("node 22.13+ or JavaScriptCore isn't installed: skipping use js");
+        return;
+    }
+    odd("js", &[], &[]);
+}
+
+/// node that strips TypeScript's types, and JavaScriptCore
+fn node_strips() -> bool {
+    let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
+    strips && Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success())
 }

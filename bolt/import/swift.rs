@@ -16,10 +16,10 @@
 //   overloads -> Volt overloads (ones Volt can't tell apart: f_<labels>); async, and an actor's
 //   members -> what they settle to (the shim waits); @MainActor -> called on the main thread;
 //   #if -> the branch that holds, as swiftc says
-use super::glue::{number, prim, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
+use super::glue::{blame, number, prim, tag, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use crate::foreign::{int_value, lex, toks_line, Cur, Tok};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -54,21 +54,26 @@ pub fn import(r: &Req) -> Result<(), String> {
         p.decls(&tokens(&resolve_ifs(t, &holds)), None, false);
     }
     let (model, swift) = p.finish();
-    let (shim, volt) = Gen::new(&model, &r.alias, &swift).write(if files.len() == 1 { "the file" } else { "the files" });
-
     let shim_file = r.out.join("shim.swift");
-    crate::build::write_if_changed(&shim_file, &shim)?;
     // a shared library: swiftc links the Swift runtime it needs (and its runpath) itself
     // ponytail: the program loads it from bolt's cache; a static build if programs move elsewhere
     let lib = r.out.join(crate::build::shared_lib(&format!("volt_import_{}", r.alias)));
-    let mut c = Command::new(&swiftc);
-    c.args(["-emit-library", "-parse-as-library", "-suppress-warnings", "-module-name"]).arg(format!("volt_swift_{}", r.alias));
-    c.arg(if r.release { "-O" } else { "-Onone" });
-    c.args(&files).arg(&shim_file).arg("-o").arg(&lib);
-    let o = c.output().map_err(|e| format!("use swift: can't run {swiftc}: {e} (set $SWIFTC to the swiftc to use)"))?;
-    if !o.status.success() {
-        return Err(format!("use swift: swiftc couldn't build the glue for {}:\n{}", names.join(", "), String::from_utf8_lossy(&o.stderr)));
-    }
+    let build = |_: &[String], barred: &BTreeMap<String, String>| {
+        let model = Model { barred: barred.clone(), ..model.clone() };
+        let (shim, volt, parts) = Gen::new(&model, &r.alias, &swift).write(if files.len() == 1 { "the file" } else { "the files" });
+        crate::build::write_if_changed(&shim_file, &shim)?;
+        let mut c = Command::new(&swiftc);
+        c.args(["-emit-library", "-parse-as-library", "-suppress-warnings", "-module-name"]).arg(format!("volt_swift_{}", r.alias));
+        c.arg(if r.release { "-O" } else { "-Onone" });
+        c.args(&files).arg(&shim_file).arg("-o").arg(&lib);
+        let o = c.output().map_err(|e| format!("use swift: can't run {swiftc}: {e} (set $SWIFTC to the swiftc to use)"))?;
+        if o.status.success() {
+            return Ok((volt, String::new()));
+        }
+        let errors = format!("use swift: swiftc couldn't build the glue for {}:\n{}", names.join(", "), String::from_utf8_lossy(&o.stderr));
+        Err(super::Rejected { parts: blame(&parts, &shim_file, &errors), errors })
+    };
+    let (volt, _) = super::build_glue(&RefCell::default(), &[], build)?;
     save(r, &Made { volt, flags: vec![lib.display().to_string(), format!("-Wl,-rpath,{}", r.out.display())], deps: files }, &st)
 }
 
@@ -266,7 +271,7 @@ impl Parser {
             }
             for (params, labels) in sigs {
                 let name = if self.taken.contains(&(t.clone(), "new".to_string())) { format!("new_{}", labels.first().cloned().unwrap_or_default()) } else { "new".into() };
-                let s = Sig { name, recv: Recv::None, params, ret: Some(Ty::SelfTy), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+                let s = Sig { name, recv: Recv::None, params, ret: Some(Ty::SelfTy), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
                 self.add(Some(&t), s, CallInfo { labels, init: true, owner: t.clone(), is_static: true, ..CallInfo::default() });
             }
         }
@@ -535,7 +540,7 @@ impl Parser {
             Some(_) if m.mutating => Recv::Mut,
             Some(_) => Recv::Ref,
         };
-        let mut s = Sig { name, recv, params: Vec::new(), ret: if throws { ret.map(|t| Ty::Res(Box::new(t))) } else { ret }, skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let mut s = Sig { name, recv, params: Vec::new(), ret: if throws { ret.map(|t| Ty::Res(Box::new(t))) } else { ret }, skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         let labels = Self::params(&items, owner, &mut s);
         if generic {
             s.skip = Some("it's generic");
@@ -606,7 +611,7 @@ impl Parser {
         if throws {
             ret = Ty::Res(Box::new(ret));
         }
-        let mut s = Sig { name: String::new(), recv: Recv::None, params: Vec::new(), ret: Some(ret), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let mut s = Sig { name: String::new(), recv: Recv::None, params: Vec::new(), ret: Some(ret), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         let labels = Self::params(&items, owner, &mut s);
         s.name = if self.taken.contains(&(o.to_string(), "new".to_string())) { format!("new_{}", labels.first().filter(|l| *l != "_").cloned().unwrap_or_default()) } else { "new".into() };
         if generic {
@@ -825,7 +830,7 @@ impl Parser {
                 // (read as a class's is when the struct turns out a handle; a plain one has the
                 // field itself)
                 if !m.private {
-                    let s = Sig { name: name.clone(), recv: Recv::Ref, params: Vec::new(), ret: stored_ty, skip: m.barred, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(self.calls.len().to_string()) };
+                    let s = Sig { name: name.clone(), recv: Recv::Ref, params: Vec::new(), ret: stored_ty, skip: m.barred, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(self.calls.len().to_string()) };
                     self.calls.push(CallInfo { swift: name, prop: true, owner: o.to_string(), own_main: m.main || self.scope_main, nonisolated: m.nonisolated || self.scope_nonisolated, ..CallInfo::default() });
                     self.m.fields.entry(o.to_string()).or_default().push(s);
                 }
@@ -835,7 +840,7 @@ impl Parser {
         if m.private {
             return;
         }
-        let s = Sig { name, recv: Recv::Ref, params: Vec::new(), ret: if get_throws { ty.map(|t| Ty::Res(Box::new(t))) } else { ty }, skip: m.barred, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let s = Sig { name, recv: Recv::Ref, params: Vec::new(), ret: if get_throws { ty.map(|t| Ty::Res(Box::new(t))) } else { ty }, skip: m.barred, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         let info = CallInfo { prop: true, owner: o.to_string(), asyn: get_async, own_main: m.main || self.scope_main, nonisolated: m.nonisolated || self.scope_nonisolated, ..CallInfo::default() };
         self.add(owner, s, info);
     }
@@ -847,7 +852,7 @@ impl Parser {
         let raw = self.raw.contains(owner);
         loop {
             let Some(n) = c.id() else { break };
-            let next = self.m.types[at].variants.as_ref().map_or(0, |vs| vs.last().map_or(0, |l| l.1 + 1));
+            let next = self.m.types[at].variants.as_ref().map_or(0, |vs| vs.last().map_or(0, |l| l.1.wrapping_add(1)));
             let mut value = next;
             if c.is("(") {
                 c.skip_group();
@@ -1580,6 +1585,7 @@ impl Lang for Swift {
                 let mut from = format!("func __volt_from_{n}(_ x: Int64) -> {n} {{\n    switch x {{\n");
                 let mut to = format!("func __volt_to_{n}(_ v: {n}) -> Int64 {{\n    switch v {{\n");
                 for (c, x) in &vs {
+                    let x = tag(*x);
                     let _ = writeln!(from, "    case {x}: return .{c}");
                     let _ = writeln!(to, "    case .{c}: return {x}");
                 }

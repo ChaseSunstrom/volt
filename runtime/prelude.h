@@ -361,6 +361,16 @@ VOLT_FLOAT_TO(i128, volt_i128, -VOLT_I128_MAX - 1, VOLT_I128_MAX, -0x1p127, 0x1p
 VOLT_FLOAT_TO(u32, uint32_t, 0, UINT32_MAX, 0x0p0, 0x1p32, 0, 0x401F000000000000ULL)
 VOLT_FLOAT_TO(u64, uint64_t, 0, UINT64_MAX, 0x0p0, 0x1p64, 0, 0x403F000000000000ULL)
 VOLT_FLOAT_TO(u128, volt_u128, 0, (volt_u128)-1, 0x0p0, 0x1p128, 0, 0x407F000000000000ULL)
+/* an f16 as a 128-bit int, by way of 32 bits (every f16 but the infinities is below 65536): the call it
+   takes is in libgcc only, not in LLVM's runtime library */
+static inline volt_i128 volt_f16_to_i128(double x) { return x > 65504 ? VOLT_I128_MAX : x < -65504 ? -VOLT_I128_MAX - 1 : (volt_i128)volt_f64_to_i32(x); }
+static inline volt_u128 volt_f16_to_u128(double x) { return x > 65504 ? (volt_u128)-1 : (volt_u128)volt_f64_to_u32(x); }
+/* an int to cast to an f16: 65520 is the first that rounds to infinity, and stands for all past it. A
+   128-bit int's cast is a call only libgcc has, and clang 23 takes a power of two for one an f16 holds
+   exactly however large it is (2^17 read back as 131072) */
+#define VOLT_TO_F16(N, T) static inline int32_t volt_##N##_f16(T x) { return x > 65520 ? 65520 : (T)-1 < (T)0 && x < (T)-65520 ? -65520 : (int32_t)x; }
+VOLT_TO_F16(i32, int32_t) VOLT_TO_F16(u32, uint32_t) VOLT_TO_F16(i64, int64_t) VOLT_TO_F16(u64, uint64_t)
+VOLT_TO_F16(i128, volt_i128) VOLT_TO_F16(u128, volt_u128)
 #define VOLT_SAT(N, T, UT) \
     static inline T volt_sat_##N(T v, unsigned n) { \
         T hi = (T)((T)-1 < (T)0 ? ((UT)1 << (n - 1)) - 1 : ((UT)1 << n) - 1), lo = (T)-1 < (T)0 ? -hi - 1 : 0; \

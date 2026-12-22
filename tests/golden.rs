@@ -173,6 +173,38 @@ fn golden_layout_targets() {
     assert!(o.status.success() && got == "wide 12 4 / C 12 4\ndbl 16 4 / C 16 4\ni64 4 f64 4\n", "i386's layout:\n{got}{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// a 32-bit program with std on an OS: i386 Linux through C (--cc -m32), where the C library's own
+/// structs aren't the 64-bit systems' (files, folders, clocks, socket timeouts) and malloc may align to
+/// 8. And a C compiler of the other pointer width is refused, saying what to pass
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn hosted_32_bit() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = |file: &str, args: &[&str]| Command::new(common::voltc()).args(["run", file, "--std", "std", "--backend", "c", "--cfg", "arch=x86", "--cfg", "pointer_bits=32"]).args(args).current_dir(root).output().unwrap();
+    let o = run("tests/run/std_net.volt", &[]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("builds for another CPU or pointer width") && err.contains("--cc -m32"), "32-bit C with a 64-bit compiler: {err}");
+    let cc = std::env::var("CC").unwrap_or("cc".into());
+    let mut c = Command::new(cc);
+    c.args(["-m32", "-x", "c", "-", "-lm", "-o", "/dev/null"]).stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let m32 = c.spawn().and_then(|mut c| {
+        use std::io::Write;
+        c.stdin.take().unwrap().write_all(b"#include <stdio.h>\nint main(void) { return printf(\"\"); }\n")?;
+        c.wait()
+    });
+    if !m32.is_ok_and(|s| s.success()) {
+        eprintln!("hosted_32_bit: no cc -m32 here, not run");
+        return;
+    }
+    for name in ["std_net", "std_net_edges", "std_os", "std_fs_edges", "std_fs_posix", "std_threads", "simd", "f16_f128_print", "f16_f128_math"] {
+        let file = format!("tests/run/{name}.volt");
+        let want = directives(&std::fs::read_to_string(root.join(&file)).unwrap(), "expect").join("\n");
+        let o = run(&file, &["--cc", "-m32"]);
+        let got = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && got.trim_end() == want.trim_end(), "{name} on i386:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
 /// packages precompiled with `voltc lib` and linked: same output as compiling them from source
 #[test]
 fn std_linked() {

@@ -1590,7 +1590,16 @@ attach fn cval(this: lg&, n: u32, t: u32) -> llvm::LLVMOpaqueValue* {
         .CONV(x) => {
             // an int converted at compile time, or a conversion that changes no LLVM type
             match (this.c.ir.at(x).kind) {
-                .INT(v) => { return this.int_const(v, t); },
+                .INT(v) => {
+                    if (this.c.t.is_float(t)) {
+                        val (f, q) = int_float(v, this.c.ir.ty_of(x) == int_id(int_ty::U128), t);
+                        if (t == F128) {
+                            return this.quad_const(q, t);
+                        }
+                        return llvm::LLVMConstReal(this.lt(t), f);
+                    }
+                    return this.int_const(v, t);
+                },
                 default => {},
             }
             if (this.lt(nt) == this.lt(this.c.ir.ty_of(x))) {
@@ -1972,6 +1981,19 @@ attach fn convert(this: lg&, v: llvm::LLVMOpaqueValue*, from: u32, to: u32) -> l
         return llvm::LLVMBuildZExt(this.b, v, tl, "");
     }
     if (fk == llvm::LLVMIntegerTypeKind && this.is_fp(tk)) {
+        if (tk == llvm::LLVMHalfTypeKind && llvm::LLVMGetIntTypeWidth(fl) > 16) {
+            // 65520 is the first that rounds to infinity, and stands for all past it: a 128-bit int's
+            // conversion is a call only libgcc has, and LLVM 23 takes a power of two for one an f16
+            // holds exactly however large it is (2^17 read back as 131072)
+            val signed = this.int_signed(from);
+            val most = llvm::LLVMConstInt(fl, 65520, 0);
+            var near = llvm::LLVMBuildSelect(this.b, llvm::LLVMBuildICmp(this.b, if (signed) llvm::LLVMIntSGT else llvm::LLVMIntUGT, v, most, ""), most, v, "");
+            if (signed) {
+                val least = llvm::LLVMConstNeg(most);
+                near = llvm::LLVMBuildSelect(this.b, llvm::LLVMBuildICmp(this.b, llvm::LLVMIntSLT, v, least, ""), least, near, "");
+            }
+            return llvm::LLVMBuildSIToFP(this.b, this.convert(near, from, I32), tl, "");
+        }
         if (this.int_signed(from)) {
             return llvm::LLVMBuildSIToFP(this.b, v, tl, "");
         }
@@ -3937,20 +3959,10 @@ fn llvm_runtime_c(chk: checker&, hdr: std::vec<str>&, runtime: bool) -> std::str
     if (runtime) {
         out.append(RUNTIME_H);
     }
-    for (inc&) in chk.c_includes.items() {
-        out.append(*inc);
-        out.push('\n');
-    }
     // the header functions' pointers too, but a DLL's: Windows exports no weak definition (lld's
     // --export-all-symbols passes them over), and an embedded VM's JIT finds a load's by name
     out.append("#ifdef _WIN32\n#define VOLT_PTR_LINKAGE\n#else\n#define VOLT_PTR_LINKAGE VOLT_RT_LINKAGE\n#endif\n");
-    for (h) in hdr.items() {
-        out.append("VOLT_PTR_LINKAGE void *");
-        out.append(chk.c_ptr(h).as_str());
-        out.append(" = (void *)");
-        out.append(h);
-        out.append(";\n");
-    }
+    out.append(chk.c_unit_c(null, hdr).as_str());
     return out;
 }
 

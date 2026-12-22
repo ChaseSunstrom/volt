@@ -539,7 +539,7 @@ attach fn builtin(this: parser&) -> compile_error!expr {
         val open = this.prev_span();
         var list: std::vec<garg> = {};
         while (!this.eat(")")) {
-            put(&list, try this.generic_arg(")"));
+            put(&list, try this.generic_arg(")", !takes_types(name)));
             try this.next_elem(open, ")");
         }
         args = move list;
@@ -933,8 +933,10 @@ attach fn loop_expr(this: parser&, lab: str?, is_comptime: bool) -> compile_erro
         while (!this.eat("}")) {
             val astart = this.span();
             var alts: std::vec<pat> = {};
+            this.arm_at = astart.lo;
             put(&alts, try this.pat());
             while (this.eat("|")) {
+                this.arm_at = this.span().lo;
                 put(&alts, try this.pat());
             }
             try same_names(&alts);
@@ -1153,9 +1155,60 @@ fn has_name(xs: std::vec<str>&, n: str) -> bool {
 attach fn sub_pat(this: parser&) -> compile_error!pat {
     val p = try this.pat();
     if (this.is("|")) {
-        return fails(this.span(), "alternatives (a | b) go at the top of a match arm, not inside a pattern");
+        val e = fails(this.span(), "alternatives (a | b) go at the top of a match arm, not inside a pattern");
+        val whole = this.spelled_out(p.span) ?? return e;
+        return with_help(e, fmt("write the whole pattern for each: {}", whole));
     }
     return p;
+}
+
+// 1 for an opening ( or [, -1 for a closing one, else 0
+fn nests(t: tok&) -> i32 {
+    val p = punct_of(t) ?? return 0;
+    if (p == "(" || p == "[") {
+        return 1;
+    }
+    return if (p == ")" || p == "]") -1 else 0;
+}
+
+// the arm's pattern once for each alternative inside it, the first of them at `first` and the current
+// token the | after it: .A(1 | 2) is .A(1) | .A(2). None when that's no short line, or doesn't parse
+attach fn spelled_out(this: parser&, first: span) -> std::string? {
+    var alts: std::vec<span> = {};
+    put(&alts, first);
+    while (this.eat("|")) {
+        val p = this.pat() catch return null;
+        put(&alts, p.span);
+    }
+    val end = this.prev_span().hi;
+    // the groups open around the alternatives, then the rest of the pattern up to where they close
+    var open: i32 = 0;
+    var i = this.pos;
+    while (i > 0 && this.toks.at(i - 1).span.lo >= this.arm_at) {
+        i -= 1;
+        open += nests(&this.toks.at(i).tok);
+    }
+    while (open > 0) {
+        if (this.at_eof() || this.is("=>") || this.is("|")) {
+            return null;
+        }
+        open += nests(this.tok());
+        this.bump();
+    }
+    val (head, tail) = (this.src[this.arm_at..first.lo], this.src[end..this.prev_span().hi]);
+    var out: std::string = {};
+    for (a&, k) in alts.items() {
+        if (k > 0) {
+            out.append(" | ");
+        }
+        out.append(head);
+        out.append(this.source_of(*a));
+        out.append(tail);
+    }
+    if (out.len() > 100 || contains(out.as_str(), "\n")) {
+        return null;
+    }
+    return out;
 }
 
 // a match pattern. A bare name binds (`n`, or `n&` by reference); a constructor needs `.X`, a

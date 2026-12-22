@@ -1032,6 +1032,7 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
                     val lo = this.lookup_local(p.segs.at(0).name);
                     if (lo) {
                         fresh = lo.c;
+                        this.cx.pointing.remove(lo.c); // (it points elsewhere from now on)
                         fresh_name = p.segs.at(0).name;
                     }
                 }

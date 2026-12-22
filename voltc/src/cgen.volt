@@ -15,6 +15,7 @@ struct cgen {
     defs: std::string = {};
     locals: std::vec<str> = {};       // C names of the current fn's locals
     globals: std::map<str, bool> = {}; // file-scope C names, which locals avoid (global_names)
+    macros: std::map<str, bool> = {};  // the C imports' macros, which locals and members avoid
     // fn_idx: the fn whose body is being written; tmp: its fresh() counter
     fn_idx: u32 = 0;
     tmp: u32 = 0;
@@ -65,7 +66,7 @@ fn int_wrap_c(k: int_ty) -> str {
     return "volt_u128";
 }
 
-// n itself, or "" when n is a C keyword (put_member prefixes those with volt_kw_)
+// n itself, or "" when n is a C keyword
 fn c_member(n: str) -> str {
     val kw: str[49] = { "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local", "asm", "typeof", "bool", "true", "false" };
     for (k) in kw {
@@ -76,7 +77,6 @@ fn c_member(n: str) -> str {
     return n;
 }
 
-// n as a C member name, renamed volt_kw_n when it is a C keyword
 // the real type of C's complex when t is the import's cf32 or cf64 (volt_cf32, volt_cf64): a header
 // struct's member of that type is C's _Complex, laid out alike
 attach fn c_complex_of(this: cgen&, t: u32) -> str? {
@@ -103,6 +103,7 @@ attach fn complex_member(this: cgen&, t: u32, mt: u32) -> bool {
     }
 }
 
+// n as a C member name, renamed volt_kw_n when it is a C keyword or a macro of an import's headers
 attach fn put_member(this: cgen&, out: std::string&, n: str) -> void {
     if (n.len > 0 && n[0] == '@') {
         // padding in Volt's copy of a C struct (clang.volt's pad_fields): @pad0 is volt_pad0
@@ -110,7 +111,7 @@ attach fn put_member(this: cgen&, out: std::string&, n: str) -> void {
         out.append(n[1..]);
         return;
     }
-    if (c_member(n).len == 0) {
+    if (c_member(n).len == 0 || this.macros.get(n) != null) {
         out.append("volt_kw_");
     }
     out.append(n);
@@ -537,7 +538,12 @@ attach fn member_name(this: cgen&, out: std::string&, agg: u32, i: u32) -> void 
                 out.append("?");
                 return;
             };
-            this.put_member(out, fs.at(@cast<usize>(i)).name);
+            val n = fs.at(@cast<usize>(i)).name;
+            if (this.c.header_struct(s) && !starts_with(n, "@")) {
+                out.append(this.c.c_member(s, @cast<usize>(i)) ?? n);
+                return;
+            }
+            this.put_member(out, n);
         },
         .TUPLE(ts, names) => {
             out.push('f');
@@ -807,6 +813,8 @@ attach fn float_to_int(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
     }
     if (this.is_f128(this.c.ir.ty_of(x))) {
         out.append("volt_f128_to_");
+    } else if (k.bits() > 64 && this.float_bits(this.c.ir.ty_of(x)) == 16) {
+        out.append("volt_f16_to_");
     } else {
         out.append("volt_f64_to_");
     }
@@ -820,6 +828,15 @@ attach fn float_to_int(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
         out.push(')');
     }
     out.push(')');
+}
+
+// how many bits an integer or an enum's number has (0 for anything else)
+attach fn int_bits_of(this: cgen&, t: u32) -> u32 {
+    match (*this.c.t.get(t)) {
+        .INT(k) => { return k.bits(); },
+        .ENUM(e) => { return this.c.ei(e).tag.bits(); },
+        default => { return 0; },
+    }
 }
 
 attach fn float_bits(this: cgen&, t: u32) -> u32 {
@@ -843,7 +860,7 @@ attach fn q_fold(this: cgen&, n: u32) -> u128? {
             }
         },
         .INT(v) => {
-            if (this.c.t.int_of(t) != null) {
+            if (this.int_bits_of(t) != 0) {
                 // a u128's bits past i128's maximum read as a negative i128
                 if (v < 0 && t == int_id(int_ty::U128)) {
                     return std::softfloat::u128_to_f128(false, @cast<u128>(v));
@@ -1522,6 +1539,14 @@ attach fn expr_node(this: cgen&, out: std::string&, n: u32) -> void {
                 out.append(") != 0)");
             } else if (this.c.t.is_float(xt) && !this.c.t.is_float(t)) {
                 this.float_to_int(out, x, t);
+            } else if (!this.in_init && this.float_bits(t) == 16 && this.int_bits_of(xt) > 16) {
+                out.append("((");
+                out.append(this.ty(t));
+                out.append(")volt_");
+                out.append(this.q_kind(xt));
+                out.append("_f16(");
+                this.full(out, x);
+                out.append("))");
             } else {
                 out.append("((");
                 out.append(this.ty(t));
@@ -2588,7 +2613,7 @@ attach fn name_locals(this: cgen&, i: u32) -> void {
         var name = base;
         // renamed, it only has to be free (a user's own x_3 may hold the name x gets: add _k again)
         var bad = base.len == 0 || c_reserved(base);
-        while (bad || seen.get(name) != null || this.globals.get(name) != null) {
+        while (bad || seen.get(name) != null || this.globals.get(name) != null || this.macros.get(name) != null) {
             bad = false;
             var n = S(name);
             n.push('_');
@@ -2793,7 +2818,7 @@ struct c_file {
 // helpers: drop and copy glue, error names), and program.c, which includes them all: the program
 // builds as that one unit, so nothing about linkage changes
 attach fn c_files(this: checker&) -> std::vec<c_file> {
-    var g: cgen = { c: this };
+    var g: cgen = { c: this, macros: this.c_own_macros() };
     val live = reachable(this);
     // which output file each source file goes to (glue for no source)
     val glue_file = this.files.len;
@@ -2893,6 +2918,12 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     g.type_defs();
     var files: std::vec<c_file> = {};
     var h = S("// volt.h: what every part of the program needs: the runtime prelude, C headers, the types,\n// and the declarations of every function and global\n");
+    // the layouts folded at compile time are only right for a C compiler with the same pointers
+    if (usize_bits == 32) {
+        h.append("#if __SIZEOF_POINTER__ != 4\n#error \"this C is for 32-bit pointers (--cfg pointer_bits=32)\"\n#endif\n");
+    } else {
+        h.append("#if __SIZEOF_POINTER__ != 8\n#error \"this C is for 64-bit pointers (voltc's --cfg pointer_bits=32 makes C for 32-bit ones)\"\n#endif\n");
+    }
     h.append(this.c_first);
     if (!this.opts.release) {
         h.append("#define VOLT_DEBUG_ALLOC 1\n");
@@ -2905,10 +2936,9 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     }
     h.append(PRELUDE_H);
     h.push('\n');
-    for (inc&) in this.c_includes.items() {
-        h.append(*inc);
-        h.push('\n');
-    }
+    val none: std::vec<str> = {};
+    h.append(this.c_unit_c(null, &none).as_str());
+    h.append(this.c_undefs(&g.macros).as_str());
     h.append("\n// ---------- types ----------\n\n");
     h.append(g.fwd.as_str());
     h.append(g.defs.as_str());

@@ -317,6 +317,8 @@ namespace process {
             var n = platform::wide(name) ?? return;
             var none: u16 = 0;
             win::_wputenv_s(n.ptr, &none); // an empty value removes it
+            // (one that was set to nothing the CRT doesn't have, so it leaves it to Windows)
+            win::SetEnvironmentVariableW(n.ptr, @cast<u16*>(0));
         } else {
             var n = std::string::from(name);
             unsetenv(n.c_str());
@@ -658,7 +660,11 @@ namespace process {
                 sigemptyset(@cast<void*>(&set));
                 sigaddset(@cast<void*>(&set), 13);
                 var now: std::time::timespec = { sec: 0, nsec: 0 };
-                while (sigtimedwait(@cast<void*>(&set), @cast<void*>(0), &now) < 0 && interrupted()) {}
+                comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+                    while (platform::syscall(421, @cast<void*>(&set), @cast<void*>(0), @cast<void*>(&now), 8) < 0 && interrupted()) {} // rt_sigtimedwait_time64
+                } else {
+                    while (sigtimedwait(@cast<void*>(&set), @cast<void*>(0), &now) < 0 && interrupted()) {}
+                }
             }
             sigprocmask(platform::by_os(2, 3, 3, 0), @cast<void*>(&h.old), @cast<void*>(0)); // SIG_SETMASK
         }

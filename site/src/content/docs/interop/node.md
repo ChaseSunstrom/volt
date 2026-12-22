@@ -38,9 +38,9 @@ fn main() -> void {
 | an exported class | a handle: a reference to the object (a copy refers to the same one); `is_null()` for `null` |
 | `new T(...)` | `T::new(...)` |
 | methods, `static` methods | methods, and `T::f(...)`; a subclass has its base's too |
-| a field, a `get`/`set` accessor | `x()` and, unless it's `readonly` (or has no setter), `set_x(v)`; `T::x()` for a static one |
+| a field, a public parameter property, a `get`/`set` accessor | `x()` and, unless it's `readonly` (or has no setter), `set_x(v)`; `T::x()` for a static one |
 | a base class `B` of the module | `as_B()`: the same object, as a `B` |
-| a numeric `enum` | a Volt enum with the same values |
+| an `enum` of whole numbers | a Volt enum with the same values; one of text or of expressions (`1 << 2`) is left out |
 | `number`, `boolean` | `f64`, `bool` |
 | `string` | `str` in, `std::string` out |
 | `T[]` of those | `T[..]` in (what JavaScript changes in an array of numbers or booleans comes back), `std::vec<T>` out |
@@ -69,10 +69,13 @@ holding it, so one it keeps until the program ends is never freed.
   (`never settled`). An async call from inside a callback JavaScript is running can't settle either.
 - **Types have to be written**: a function's parameter types, and its return type when it returns
   something.
-- **One file at a time**: imports between modules aren't followed (bundle them into one file first),
-  and TypeScript that needs more than stripping (parameter properties, namespaces) is refused.
+- **One file at a time**: imports between modules aren't followed (bundle them into one file first).
+- **Named exports only**: `export function f` or `export { f }`. A default export with no name of its
+  own is left out.
 
-What's left out is listed in a comment of the generated declarations:
+What Volt can't take is left out, and the rest comes in without it. That goes for the second of two
+names that are one in Volt too: overloads, `match` and `match_`, or a function with its interface's
+name. A comment in the generated declarations lists them:
 `VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them.
 
 ## JavaScript calls Volt

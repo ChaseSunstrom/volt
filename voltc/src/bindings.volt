@@ -1944,7 +1944,7 @@ fn has_type(lang: str, n: str) -> bool {
     }
     if (lang == "csharp") {
         // (the first line's are words C# reads specially where a type is named)
-        val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "global",
+        val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "union", "closed", "global",
             "System", "Action", "Api", "ArgumentException", "Callback", "Callbacks", "Dictionary", "Encoding", "Exception", "Func", "GC", "GCHandle", "IDisposable", "IEnumerable", "IntPtr", "Interlocked", "InvalidOperationException", "LayoutKind", "LibraryImport", "List", "Marshal", "Math", "Native", "NativeMemory", "ObjectDisposedException", "SafeHandle", "Span", "StructLayout", "UnmanagedCallersOnly", "Volt*" };
         return cs_keyword(n) || has_word(words, n) || has_prefix(words, n);
     }
@@ -2281,22 +2281,46 @@ fn c_ident(name: str, cpp: bool) -> std::string {
     return S(name);
 }
 
-// a name C or C++ can't declare: reserved (__x, _X), a keyword of either (C23's too), or a macro
-// the standard headers define as a value by a lowercase or one-word name (errno, NULL; unix and
-// linux in GNU C)
-// ponytail: the standard headers' value macros, by name; a header a binding's own code includes
-// (ruby.h, lua.h) can define more, but those are capitalised or prefixed
+// the macros C's standard headers define as values, on one system or another, and GNU C itself (unix,
+// linux): a declaration that uses one's name doesn't compile once its header is included. errno.h's,
+// signal.h's, the rest of one word (math.h's HUGE and OVERFLOW are macOS's), and those with a _
+// ponytail: by name, those a package might use: a system's own (macOS's IOPOL_*, Linux's CLONE_*) and
+// what any other header defines (windows.h's ERROR) aren't here
+val C_ERRNOS: str[] = { "E2BIG", "EACCES", "EADDRINUSE", "EADDRNOTAVAIL", "EADV", "EAFNOSUPPORT", "EAGAIN", "EALREADY", "EAUTH", "EBADARCH", "EBADE", "EBADEXEC", "EBADF", "EBADFD", "EBADMACHO", "EBADMSG", "EBADR", "EBADRPC", "EBADRQC", "EBADSLT", "EBFONT", "EBUSY", "ECANCELED", "ECHILD", "ECHRNG", "ECOMM", "ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EDEADLK", "EDEADLOCK", "EDESTADDRREQ", "EDEVERR", "EDOM", "EDOTDOT", "EDQUOT", "EEXIST", "EFAULT", "EFBIG", "EFSBADCRC", "EFSCORRUPTED", "EFTYPE", "EHOSTDOWN", "EHOSTUNREACH", "EHWPOISON", "EIDRM", "EILSEQ", "EINPROGRESS", "EINTR", "EINVAL", "EIO", "EISCONN", "EISDIR", "EISNAM", "EKEYEXPIRED", "EKEYREJECTED", "EKEYREVOKED", "EL2HLT", "EL2NSYNC", "EL3HLT", "EL3RST", "ELAST", "ELIBACC", "ELIBBAD", "ELIBEXEC", "ELIBMAX", "ELIBSCN", "ELNRNG", "ELOOP", "EMEDIUMTYPE", "EMFILE", "EMLINK", "EMSGSIZE", "EMULTIHOP", "ENAMETOOLONG", "ENAVAIL", "ENEEDAUTH", "ENETDOWN", "ENETRESET", "ENETUNREACH", "ENFILE", "ENOANO", "ENOATTR", "ENOBUFS", "ENOCSI", "ENODATA", "ENODEV", "ENOENT", "ENOEXEC", "ENOFILE", "ENOKEY", "ENOLCK", "ENOLINK", "ENOMEDIUM", "ENOMEM", "ENOMSG", "ENONET", "ENOPKG", "ENOPOLICY", "ENOPROTOOPT", "ENOSPC", "ENOSR", "ENOSTR", "ENOSYS", "ENOTBLK", "ENOTCAPABLE", "ENOTCONN", "ENOTDIR", "ENOTEMPTY", "ENOTNAM", "ENOTRECOVERABLE", "ENOTSOCK", "ENOTSUP", "ENOTTY", "ENOTUNIQ", "ENXIO", "EOPNOTSUPP", "EOVERFLOW", "EOWNERDEAD", "EPERM", "EPFNOSUPPORT", "EPIPE", "EPROCLIM", "EPROCUNAVAIL", "EPROGMISMATCH", "EPROGUNAVAIL", "EPROTO", "EPROTONOSUPPORT", "EPROTOTYPE", "EPWROFF", "EQFULL", "ERANGE", "EREMCHG", "EREMOTE", "EREMOTEIO", "ERESTART", "ERFKILL", "EROFS", "ERPCMISMATCH", "ESHLIBVERS", "ESHUTDOWN", "ESOCKTNOSUPPORT", "ESPIPE", "ESRCH", "ESRMNT", "ESTALE", "ESTRPIPE", "ETIME", "ETIMEDOUT", "ETOOMANYREFS", "ETXTBSY", "EUCLEAN", "EUNATCH", "EUSERS", "EWOULDBLOCK", "EXDEV", "EXFULL" };
+val C_SIGNALS: str[] = { "SIGABRT", "SIGALRM", "SIGBREAK", "SIGBUS", "SIGCHLD", "SIGCLD", "SIGCONT", "SIGEMT", "SIGFPE", "SIGHUP", "SIGILL", "SIGINFO", "SIGINT", "SIGIO", "SIGIOT", "SIGKILL", "SIGPIPE", "SIGPOLL", "SIGPROF", "SIGPWR", "SIGQUIT", "SIGRTMAX", "SIGRTMIN", "SIGSEGV", "SIGSTKFLT", "SIGSTKSZ", "SIGSTOP", "SIGSYS", "SIGTERM", "SIGTRAP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGUNUSED", "SIGURG", "SIGUSR1", "SIGUSR2", "SIGVTALRM", "SIGWINCH", "SIGXCPU", "SIGXFSZ" };
+val C_VALUES: str[] = { "BADSIG", "BUFSIZ", "DOMAIN", "EOF", "HUGE", "INFINITY", "MAXFLOAT", "MINSIGSTKSZ", "NAN", "NBBY", "NSIG", "NULL", "NZERO", "OVERFLOW", "PAGESIZE", "PLOSS", "SING", "SNAN", "STRUNCATE", "TLOSS", "UNALIGNED", "UNDERFLOW", "WEOF", "WIN32", "WIN64", "WINNT", "environ", "errno", "i386", "linux", "stderr", "stdin", "stdout", "unix" };
+val C_LIMITS: str[] = { "ARG_MAX", "BIG_ENDIAN", "BYTE_ORDER", "CHAR_BIT", "CHAR_MAX", "CHAR_MIN", "CLOCKS_PER_SEC", "CLOCK_BOOTTIME", "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_PROCESS_CPUTIME_ID", "CLOCK_REALTIME", "CLOCK_THREAD_CPUTIME_ID", "DBL_DIG", "DBL_EPSILON", "DBL_MAX", "DBL_MIN", "DECIMAL_DIG", "EXIT_FAILURE", "EXIT_SUCCESS", "FE_ALL_EXCEPT", "FE_DFL_ENV", "FE_DIVBYZERO", "FE_DOWNWARD", "FE_INEXACT", "FE_INVALID", "FE_OVERFLOW", "FE_TONEAREST", "FE_TOWARDZERO", "FE_UNDERFLOW", "FE_UPWARD", "FILENAME_MAX", "FLT_DIG", "FLT_EPSILON", "FLT_MAX", "FLT_MIN", "FLT_RADIX", "FOPEN_MAX", "FP_INFINITE", "FP_NAN", "FP_NORMAL", "FP_SUBNORMAL", "FP_ZERO", "F_LOCK", "F_OK", "F_TEST", "F_ULOCK", "HOST_NAME_MAX", "HUGE_VAL", "HUGE_VALF", "HUGE_VALL", "INT16_MAX", "INT16_MIN", "INT32_MAX", "INT32_MIN", "INT64_MAX", "INT64_MIN", "INT8_MAX", "INT8_MIN", "INTMAX_MAX", "INTMAX_MIN", "INTPTR_MAX", "INTPTR_MIN", "INT_MAX", "INT_MIN", "IOV_MAX", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME", "LDBL_DIG", "LDBL_EPSILON", "LDBL_MAX", "LDBL_MIN", "LINE_MAX", "LITTLE_ENDIAN", "LLONG_MAX", "LLONG_MIN", "LONG_MAX", "LONG_MIN", "MB_CUR_MAX", "MB_LEN_MAX", "M_1_PI", "M_2_PI", "M_2_SQRTPI", "M_E", "M_LN10", "M_LN2", "M_LOG10E", "M_LOG2E", "M_PI", "M_PI_2", "M_PI_4", "M_SQRT1_2", "M_SQRT2", "NAME_MAX", "OPEN_MAX", "PAGE_SIZE", "PATH_MAX", "PDP_ENDIAN", "PIPE_BUF", "PTRDIFF_MAX", "PTRDIFF_MIN", "RAND_MAX", "R_OK", "SCHAR_MAX", "SCHAR_MIN", "SEEK_CUR", "SEEK_DATA", "SEEK_END", "SEEK_HOLE", "SEEK_SET", "SHRT_MAX", "SHRT_MIN", "SIG_BLOCK", "SIG_DFL", "SIG_ERR", "SIG_IGN", "SIG_SETMASK", "SIG_UNBLOCK", "SIZE_MAX", "SSIZE_MAX", "STDERR_FILENO", "STDIN_FILENO", "STDOUT_FILENO", "TIME_UTC", "TMP_MAX", "UCHAR_MAX", "UINT16_MAX", "UINT32_MAX", "UINT64_MAX", "UINT8_MAX", "UINTMAX_MAX", "UINTPTR_MAX", "UINT_MAX", "ULLONG_MAX", "ULONG_MAX", "USHRT_MAX", "WCHAR_MAX", "WCHAR_MIN", "WINT_MAX", "WINT_MIN", "W_OK", "X_OK" };
+
+// is s a macro of C's headers with a value?
+fn c_macro(s: str) -> bool {
+    return has_word(C_VALUES, s) || has_word(C_LIMITS, s) || has_word(C_ERRNOS, s) || has_word(C_SIGNALS, s);
+}
+
+// macros they (and POSIX's: macOS has major, minor and makedev in sys/types.h) define as functions:
+// a name followed by a ( is then the macro's. A C++ fn or method gets a _ after such a name; C, where
+// it's the symbol itself, declares it as (major)(...), which is no macro's call
+val C_CALLED: str[] = { "alloca", "assert", "bcopy", "bzero", "fpclassify", "howmany", "htonl", "htonll", "htons", "isascii", "isfinite", "isinf", "isnan", "isnormal", "makedev", "major", "minor", "ntohl", "ntohll", "ntohs", "offsetof", "setjmp", "signbit", "sigsetjmp", "toascii", "unreachable", "va_arg", "va_copy", "va_end", "va_start" };
+
+// an export fn's symbol where a header declares it
+fn c_callee(name: str) -> std::string {
+    if (has_word(C_CALLED, name)) {
+        return fmt("({})", S(name));
+    }
+    return S(name);
+}
+
+// a name C or C++ can't declare: reserved (__x, _X), a keyword of either (C23's too), or a macro of
+// the standard headers
 fn c_taken(s: str) -> bool {
     return starts_with(s, "__") || (s.len > 1 && s[0] == '_' && s[1] >= 'A' && s[1] <= 'Z') || c_word(s);
 }
 
-// a keyword of C or C++, or a value macro by name (c_taken without the reserved names, which a
-// symbol can have: the runtime's own __adddf3)
+// a keyword of C or C++, or a macro (c_taken without the reserved names, which a symbol can have: the
+// runtime's own __adddf3)
 fn c_word(s: str) -> bool {
-    val words: str[] = { "typeof", "typeof_unqual", "errno", "unix", "linux", "i386", "NULL", "EOF", "BUFSIZ", "WEOF" };
     // (final, override, import and module are names C++ only reads specially in some places)
     val ctx: str[] = { "final", "override", "import", "module" };
-    return is_c_keyword(s) || (cpp_keyword(s) && !has_word(ctx, s)) || has_word(words, s);
+    return is_c_keyword(s) || (cpp_keyword(s) && !has_word(ctx, s)) || s == "typeof" || s == "typeof_unqual" || c_macro(s);
 }
 
 // a name C keeps for itself (c_taken), or one like the limits' macros (INT32_MAX, SIZE_MAX,
@@ -2313,6 +2337,15 @@ fn c_kept(s: str) -> bool {
         caps = caps || c == '_';
     }
     return caps && s.len > 2;
+}
+
+// a field's or parameter's name in C (or C++): one it can't be gets a _
+fn c_field(name: str, cpp: bool) -> std::string {
+    var n = c_ident(name, cpp);
+    if (n.as_str() == name && c_kept(name)) {
+        n.push('_');
+    }
+    return n;
 }
 
 // trait t's fn called name as one of a language's methods (or a table's members): ident's spelling,
@@ -2350,14 +2383,10 @@ attach fn trait_member(this: bind&, t: u32, name: str, ident: fn(str) -> std::st
 
 val NO_WORDS: str[] = {};
 
-// macros the standard headers define as functions: a table member so named can't be called as
-// t.vt->assert(...)
-val C_CALLED: str[] = { "assert", "unreachable", "offsetof", "va_arg", "va_start", "va_end", "va_copy", "setjmp" };
-
 // a trait fn as a member of the C table: a name C keeps or a standard function-like macro gets a _
 fn c_vt_name(name: str) -> std::string {
-    var n = c_ident(name, false);
-    if (c_kept(n.as_str()) || has_word(C_CALLED, n.as_str())) {
+    var n = c_field(name, false);
+    if (has_word(C_CALLED, n.as_str())) {
         n.push('_');
     }
     return n;
@@ -2365,8 +2394,8 @@ fn c_vt_name(name: str) -> std::string {
 
 // and of C++'s copy of it, which is the trait class's method too
 fn cpp_vt_name(name: str) -> std::string {
-    var n = c_ident(name, true);
-    if (c_kept(n.as_str()) || has_word(C_CALLED, n.as_str())) {
+    var n = c_field(name, true);
+    if (has_word(C_CALLED, n.as_str())) {
         n.push('_');
     }
     return n;
@@ -2404,11 +2433,7 @@ attach fn c_callees(this: bind&, prefix: str) -> std::string {
 attach fn c_fields(this: bind&, s: u32, cpp: bool) -> std::vec<std::string> {
     var ns: std::vec<std::string> = {};
     for (f&) in this.c.si(s).fields.items() {
-        var n = c_ident(f.name, cpp);
-        if (c_kept(n.as_str())) {
-            n.push('_');
-        }
-        put(&ns, move n);
+        put(&ns, c_field(f.name, cpp));
     }
     unique_names(&ns);
     return ns;
@@ -2555,11 +2580,7 @@ attach fn c_params(this: bind&, e: entry&, cpp: bool) -> std::string {
     val f = this.c.fi(e.f);
     var ns: std::vec<std::string> = {};
     for (p&) in f.params.items() {
-        var n = c_ident(p.name, cpp);
-        if (c_kept(n.as_str())) {
-            n.push('_');
-        }
-        put(&ns, move n);
+        put(&ns, c_field(p.name, cpp));
     }
     val none: str[] = {};
     val derived: str[] = { "_user" };
@@ -2846,7 +2867,7 @@ attach fn c_text(this: bind&) -> std::string {
     this.c_types(false, &out);
     out.append("\n");
     for (e&) in ents.items() {
-        out.append(fmt3("{}{}({});\n", spaced(this.c_ret(e, false)), copy e.name, this.c_params(e, false)).as_str());
+        out.append(fmt3("{}{}({});\n", spaced(this.c_ret(e, false)), c_callee(e.name.as_str()), this.c_params(e, false)).as_str());
     }
     if (this.texts.len > 0) {
         out.append(fmt("// the same as volt_text_free, as a function of the library\nvoid {}_text_free(volt_text t);\n", S(this.pkg)).as_str());
@@ -2879,9 +2900,10 @@ fn cpp_enumerator(s: str) -> std::string {
     return S(s);
 }
 
+// a name as C++ takes it: a keyword, or a macro of C's headers, gets a _
 fn cpp_ident(s: str) -> std::string {
     var n = S(s);
-    if (cpp_keyword(s)) {
+    if (cpp_keyword(s) || c_macro(s)) {
         n.push('_');
     }
     return n;
@@ -2924,11 +2946,7 @@ attach fn cpp_pnames(this: bind&, f: u32, first: usize) -> std::vec<std::string>
     var ns: std::vec<std::string> = {};
     val info = this.c.fi(f);
     for (k) in first..info.params.len {
-        var n = cpp_ident(info.params.at(k).name);
-        if (c_kept(n.as_str())) {
-            n.push('_');
-        }
-        put(&ns, move n);
+        put(&ns, c_field(info.params.at(k).name, true));
     }
     val words: str[] = { "r", "p_", "own_", "str", "text", "error", "error_name", "hold", "take_text", "give_text", "take_list", "volt_bits", "raw" };
     val none: str[] = {};
@@ -3274,10 +3292,18 @@ attach fn cpp_value(this: bind&, t: u32, r: str) -> std::string {
     }
 }
 
+// an export fn's C function as C++ calls it
+fn cpp_raw(name: str) -> std::string {
+    if (has_word(C_CALLED, name)) {
+        return fmt("(raw::{})", S(name));
+    }
+    return fmt("raw::{}", S(name));
+}
+
 // a wrapper's body: call the C function with args, throw its error, return its value
 attach fn cpp_body(this: bind&, f: u32, args: std::string) -> std::string {
     val info = this.c.fi(f);
-    val call = fmt2("raw::{}({})", S(info.c_name), move args);
+    val call = fmt2("{}({})", cpp_raw(info.c_name), move args);
     if (info.ret == VOID) {
         return fmt("    {};\n", move call);
     }
@@ -3352,6 +3378,9 @@ attach fn method_name(this: bind&, f: u32, m: str, cls: str) -> std::string {
     if (l == "cpp" || l == "dart" || l == "swift" || l == "kotlin") {
         // (inside the class a method hides the type of its name: server.client() gives a client)
         taken = taken || this.declares(n.as_str());
+    }
+    if (l == "cpp") {
+        taken = taken || has_word(C_CALLED, n.as_str());
     }
     // (a toString giving text and Java's hashCode giving an int are the class's own, overridden)
     if (this.c.fi(f).params.len == 1 && this.class_of(f) != null) {
@@ -3484,7 +3513,7 @@ attach fn cpp_text(this: bind&) -> std::string {
     out.append("#if defined(__clang__)\n#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wreturn-type-c-linkage\"\n#endif\n");
     out.append("extern \"C\" {\n");
     for (e&) in ents.items() {
-        out.append(fmt3("{}{}({});\n", spaced(this.c_ret(e, true)), copy e.name, this.c_params(e, true)).as_str());
+        out.append(fmt3("{}{}({});\n", spaced(this.c_ret(e, true)), c_callee(e.name.as_str()), this.c_params(e, true)).as_str());
     }
     out.append("}\n#if defined(__clang__)\n#pragma clang diagnostic pop\n#endif\n}  // namespace raw\n");
     // the traits' and the handles' classes, declared for the handles' methods (one can give a list
@@ -3570,7 +3599,7 @@ attach fn cpp_text(this: bind&) -> std::string {
             val m = this.member_of(e.f, cls_id) ?? "";
             if (first == 0 && m == "new") {
                 // the constructor takes the handle the C function makes
-                out.append(fmt4("\ninline {}::{}({}) : p_(nullptr) {{\n    auto r = raw::{}(", copy cls, copy cls, move ps, S(info.c_name)).as_str());
+                out.append(fmt4("\ninline {}::{}({}) : p_(nullptr) {{\n    auto r = {}(", copy cls, copy cls, move ps, cpp_raw(info.c_name)).as_str());
                 out.append(fmt("{});\n", move args).as_str());
                 match (this.shape_of(info.ret) ?? shape::VOID) {
                     .RESULT(er, x) => { out.append("    if (r.error != 0) {\n        throw error(r.error);\n    }\n    p_ = r.value;\n}\n"); },
@@ -3611,10 +3640,10 @@ attach fn cpp_fn_name(this: bind&, f: u32) -> std::string {
 val CPP_OWN: str[] = { "std", "raw", "str", "text", "error", "error_name", "hold", "take_text", "give_text", "take_list", "volt_bits" };
 
 // a wrapper's name in the C++ namespace: one the header declares itself (raw, str, hold, a type of
-// the package's) gets a _
+// the package's), or a macro called like a function, gets a _
 attach fn cpp_free_name(this: bind&, name: str) -> std::string {
     var n = cpp_ident(name);
-    while (has_word(CPP_OWN, n.as_str()) || this.declares(n.as_str())) {
+    while (has_word(CPP_OWN, n.as_str()) || has_word(C_CALLED, n.as_str()) || this.declares(n.as_str())) {
         n.push('_');
     }
     return n;
@@ -3768,7 +3797,17 @@ attach fn rust_pnames(this: bind&, f: u32, first: usize) -> std::vec<std::string
     val info = this.c.fi(f);
     for (k) in first..info.params.len {
         var n = S(info.params.at(k).name);
-        if (n.as_str() == "self" || n.as_str() == "Self" || n.as_str() == "super" || n.as_str() == "crate") {
+        var keep = n.as_str() == "self" || n.as_str() == "Self" || n.as_str() == "super" || n.as_str() == "crate";
+        // (nor one named like a member of its own enum: a pattern rustc takes for a mistake)
+        match (*this.c.t.get(info.params.at(k).ty)) {
+            .ENUM(e) => {
+                for (m) in this.c.ei(e).names.items() {
+                    keep = keep || m == n.as_str();
+                }
+            },
+            default => {},
+        }
+        if (keep) {
             n.push('_');
         }
         put(&ns, move n);
@@ -17171,6 +17210,15 @@ fn kt_keyword(s: str) -> bool {
     return false;
 }
 
+// an enum's member in Kotlin: as kt_ident, but init(1L) in an enum is its initializer, and
+// constructor(1L) and context(1L) begin declarations too
+fn kt_entry(s: str) -> std::string {
+    if (s == "init" || s == "constructor" || s == "context") {
+        return fmt("`{}`", S(s));
+    }
+    return kt_ident(s);
+}
+
 fn kt_ident(s: str) -> std::string {
     if (kt_keyword(s)) {
         return fmt("`{}`", S(s));
@@ -18199,7 +18247,7 @@ attach fn kt_text(this: bind&) -> std::string {
         val tag = S(kt_int(info.tag));
         out.append(fmt2("\nenum class {}(val value: {}) {{\n", copy n, copy tag).as_str());
         val own: str[] = { "name", "ordinal", "entries", "value", "Companion" };
-        val ms = this.members(info, kt_ident, own);
+        val ms = this.members(info, kt_entry, own);
         for (i) in 0..ms.len {
             var sep = ",";
             if (i + 1 == ms.len) {
@@ -19726,6 +19774,9 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
 
 // ---------- the command ----------
 
+// what --lang takes
+val BINDING_LANGS: str[] = { "c", "cpp", "rust", "zig", "python", "pyi", "csharp", "java", "go", "lua", "dart", "swift", "kotlin", "ruby", "node", "js", "ts", "json" };
+
 // the bindings of package pkg in lang (see the top of the file; node, js and ts are a Node-API
 // addon, its loader and its types; json is the model itself)
 attach fn bindings(this: checker&, pkg: str, lang: str) -> compile_error!std::string {
@@ -19798,5 +19849,5 @@ attach fn bindings(this: checker&, pkg: str, lang: str) -> compile_error!std::st
     if (lang == "ts") {
         return b.ts_text();
     }
-    return fail(NO_SPAN, fmt("--lang takes c, cpp, rust, zig, python, pyi, csharp, java, go, lua, dart, swift, kotlin, ruby, node, js, ts or json, not '{}'", S(lang)));
+    return fail(NO_SPAN, fmt("no bindings for '{}'", S(lang))); // (parse_cli takes only BINDING_LANGS)
 }

@@ -43,6 +43,12 @@ namespace platform {
         }
     }
 
+    // 32-bit Linux: the C libraries' stat, readdir, clock_gettime and socket timeouts there fill structs
+    // of their own, each library's different, and with a clock that ends in 2038. The kernel's calls
+    // (Linux 5.1 on) have one form for them all, the 64-bit systems', so std makes those itself. -1 and
+    // errno when one fails
+    extern "C" fn syscall(number: isize, ...) -> isize;
+
     // errno says a call stopped only because a signal handler ran (EINTR, 4 everywhere): try again
     fn interrupted() -> bool {
         return errno() == 4;

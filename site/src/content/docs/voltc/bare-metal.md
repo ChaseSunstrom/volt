@@ -63,12 +63,13 @@ doesn't define, and every function in it is either the compiler's own (the start
 compiled Volt function) or one that std or the program defines under a C name (`memcpy`,
 `__adddf3`, `to_console` and the like, each written in Volt).
 
-Printing a float with a precision (`{:.3}`, `{:.5e}`) works out its exact digits on the stack, about 2
-KB while it runs (about 5 KB in a debug build for a Cortex-M0), and reading one (`parse_float`, a JSON
-number) about 1 KB; leave room for that in the stack the linker script sets aside. Reading floats also
-brings an 11 KB table of powers of ten into flash; a program that never parses one doesn't have it.
-Tables like that stay out of RAM: a `val` global whose value is a constant is read-only data, in
-flash; a `var` takes RAM.
+Printing a float with a precision (`{:.3}`, `{:.5e}`) works out its exact digits on the stack, about
+2 KB while it runs (about 5 KB in a debug build for a Cortex-M0), and reading one (`parse_float`, a
+JSON number) about 1 KB; leave room for that in the stack the linker script sets aside. Printing an
+`f128`, with a precision or without, takes about 7 KB; a program that prints none doesn't have that
+code. Reading floats also brings an 11 KB table of powers of ten into flash; a program that never
+parses one doesn't have it. Tables like that stay out of RAM: a `val` global whose value is a
+constant is read-only data, in flash; a `var` takes RAM.
 
 ## The board
 
@@ -178,7 +179,7 @@ SECTIONS {
   . = ALIGN(16);
   __heap_start = .;
   __stack_top = ORIGIN(RAM) + LENGTH(RAM);
-  __heap_end = __stack_top - 0x2000;
+  __heap_end = __stack_top - 0x4000;
 }
 ```
 

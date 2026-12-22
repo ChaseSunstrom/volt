@@ -354,12 +354,20 @@ attach fn spec_code(this: checker&, code: std::vec<u32>&, sink: u32, c: u32, t: 
             if (for_ints) {
                 return fail(span, fmt2("{:{}} formats integers, not {}", move k1, this.ty_name(t)));
             }
-            put(&pad, this.ir.conv(c, F64));
-            var small = 0;
-            if (b == 32) {
-                small = 1;
+            if (b == 128 && this.runtime_impls.get("volt_fmt_f128") != null) {
+                put(&pad, c);
+                this.spec_args(&pad, &sp, true);
+                put(code, try this.rt_any("volt_fmt_f128", move pad, VOID));
+                return;
             }
-            put(&pad, this.ir.int(@cast<i128>(small), I32));
+            put(&pad, this.ir.conv(c, F64));
+            var narrow = 0;
+            if (b == 32) {
+                narrow = 1;
+            } else if (b == 16) {
+                narrow = 2;
+            }
+            put(&pad, this.ir.int(@cast<i128>(narrow), I32));
             this.spec_args(&pad, &sp, true);
             put(code, try this.rt_any("volt_fmt_f", move pad, VOID));
             return;
@@ -587,13 +595,18 @@ attach fn print_code(this: checker&, code: std::vec<u32>&, sink: u32, c: u32, t:
             }
         },
         .FLOAT(b) => {
+            var name = "volt_print_f64";
+            var as_ty = F64;
             if (b == 32) {
-                val v = this.ir.conv(c, F32);
-                put(code, (try this.rt_print("volt_print_f32", sink, v)) ?? this.out_rt(sink, "volt_print_f32", v));
-            } else {
-                val v = this.ir.conv(c, F64);
-                put(code, (try this.rt_print("volt_print_f64", sink, v)) ?? this.out_rt(sink, "volt_print_f64", v));
+                name = "volt_print_f32";
+                as_ty = F32;
+            } else if (b == 16 && this.runtime_impls.get("volt_print_f16") != null) {
+                name = "volt_print_f16"; // (takes the f64 that holds it)
+            } else if (b == 128 && this.runtime_impls.get("volt_print_f128") != null) {
+                name = "volt_print_f128";
+                as_ty = F128;
             }
+            put(code, try this.rt_any(name, nodes2(sink, this.ir.conv(c, as_ty)), VOID));
         },
         .BOOL => { put(code, this.ir.if_(c, this.ir.block(nodes(this.out_s(sink, "true"))), this.ir.block(nodes(this.out_s(sink, "false"))))); },
         .STR => { put(code, this.out_rt(sink, "volt_print_str", c)); },
