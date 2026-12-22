@@ -289,4 +289,10 @@ error: expected ';', found '?'
     │
     = help: try f() passes an error up, and x ?? y is y when x is null (or when it's an error)
 
-error: aborting due to 37 errors
+error: expected ';' after '1'
+    ┌─ tests/diag/habits_statements.volt:176:33
+    │
+176 │ fn same_line() -> i32 { return 1 }
+    │                                 ^
+
+error: aborting due to 38 errors

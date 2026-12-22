@@ -173,5 +173,7 @@ fn question() -> void {
     f()?;
 }
 
+fn same_line() -> i32 { return 1 }
+
 fn main() -> void {
 }

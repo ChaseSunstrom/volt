@@ -117,3 +117,89 @@ struct tagged {
 
 fn ok19() -> void {
 }
+
+struct square extends shape {
+}
+
+fn ok20() -> void {
+}
+
+enum tree {
+    LEAF(i32),
+    NONE,
+}
+
+fn ok21() -> void {
+}
+
+fn (r: shape) width() -> f64 {
+    return r.w;
+}
+
+fn ok22() -> void {
+}
+
+attach fn +(this: shape, o: shape) -> shape {
+    return this;
+}
+
+fn ok23() -> void {
+}
+
+attach shape {
+    fn height(this: shape&) -> f64 {
+        return 1.0;
+    }
+}
+
+fn ok24() -> void {
+}
+
+fn nothing() -> {
+}
+
+fn ok25() -> void {
+}
+
+struct<T: type> list {
+    x: T;
+}
+
+fn ok26() -> void {
+}
+
+type id u32;
+
+fn ok27() -> void {
+}
+
+test adds {
+}
+
+fn ok28() -> void {
+}
+
+inline fn quick() -> void {
+}
+
+fn ok29() -> void {
+}
+
+use { "stdio.h" };
+
+fn ok30() -> void {
+}
+
+extern "C" {
+    fn puts(s: cstr) -> i32;
+}
+
+fn ok31() -> void {
+}
+
+area(w: f64) -> f64 {
+    return w;
+}
+
+fn ok32() -> void {
+}

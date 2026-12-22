@@ -618,13 +618,7 @@ attach fn item(this: parser&) -> compile_error!item {
             is_attach = true;
         } else if (this.eat_kw("extern")) {
             is_extern = true;
-            match (*this.tok()) {
-                .STR(s) => {
-                    abi = s.as_str(); // the tokens outlive the tree
-                    this.bump();
-                },
-                default => {},
-            }
+            abi = try this.abi();
         } else {
             break;
         }
@@ -667,6 +661,7 @@ attach fn item(this: parser&) -> compile_error!item {
             spec = try this.generic_args();
         }
         var fields: std::vec<field> = {};
+        var names: std::map<str, span> = {};
         if (!this.eat(";")) {
             val open = try this.expect("{");
             while (!this.eat("}")) {
@@ -687,7 +682,9 @@ attach fn item(this: parser&) -> compile_error!item {
                 } else {
                     this.eat_kw("public");
                 }
-                val fname = (try this.ident()).name;
+                val fid = try this.ident();
+                val fname = fid.name;
+                try once(&names, "field of this struct", fname, fid.span);
                 try this.expect(":");
                 val t = try this.parse_type();
                 var fallback: expr? = null;
@@ -711,9 +708,11 @@ attach fn item(this: parser&) -> compile_error!item {
         }
         val open = try this.expect("{");
         var variants: std::vec<variant> = {};
+        var names: std::map<str, span> = {};
         while (!this.eat("}")) {
             val vstart = this.span();
             val vname = (try this.ident()).name;
+            try once(&names, "variant of this enum", vname, vstart);
             var payload: ty? = null;
             if (this.eat(":")) {
                 payload = try this.parse_type();
@@ -723,6 +722,7 @@ attach fn item(this: parser&) -> compile_error!item {
                 value = try this.expr();
             }
             put(&variants, { name: vname, payload: move payload, value: move value, span: vstart.to(this.prev_span()) });
+            try this.foreign_payload();
             try this.next_elem(open, "}");
         }
         kind = item_kind::ENUM({ name: name, backing: move backing, variants: move variants, is_error: is_error });
@@ -812,6 +812,30 @@ attach fn item(this: parser&) -> compile_error!item {
     return { kind: move kind, span: start.to(this.prev_span()), attrs: move attrs, vis: v, generics: move generics };
 }
 
+// the "C" after extern, or none
+attach fn abi(this: parser&) -> compile_error!(str?) {
+    match (*this.tok()) {
+        .STR(s) => {
+            if (s.as_str() != "C") {
+                return fails(this.span(), "C's is the only ABI extern takes: extern \"C\"");
+            }
+            this.bump();
+            return "C";
+        },
+        default => { return null; },
+    }
+}
+
+// a struct's fields and an enum's variants are each declared once: names are the ones so far
+fn once(names: std::map<str, span>&, what: str, name: str, at: span) -> compile_error!void {
+    val first = names.get(name);
+    if (first) {
+        return with_label(fail(at, fmt2("'{}' is already a {}", S(name), S(what))), *first, S("the first is here"));
+    }
+    names.put(name, at);
+}
+
+// { items }
 attach fn item_block(this: parser&) -> compile_error!std::vec<item> {
     val open = try this.expect("{");
     val before = this.errors.len;
@@ -839,6 +863,15 @@ attach fn attributes(this: parser&) -> compile_error!std::vec<expr> {
         if (is_b) {
             put(&out, try this.builtin());
         } else {
+            // (inline would name a value called so)
+            val w = ident_of(this.tok()) ?? "";
+            if (w != "" && (this.is_at(1, "]") || this.is_at(1, ",") || this.is_at(1, "("))) {
+                for (a&) in attr_defs().items() {
+                    if (a.name == w) {
+                        return with_help(fail(this.span(), fmt("an attribute of Volt's own is written @{}", S(w))), S(ATTRIBUTES_HELP));
+                    }
+                }
+            }
             put(&out, try this.expr());
         }
         try this.next_elem(open, "]");
@@ -1294,7 +1327,7 @@ attach fn type_atom(this: parser&) -> compile_error!ty {
     } else if (this.is_kw("fn") || (this.is_kw("extern") && this.is_kw_at(2, "fn"))) {
         val extern_c = this.eat_kw("extern");
         if (extern_c) {
-            this.bump(); // "C"
+            try this.abi() ?? return this.unexpected("\"C\"");
         }
         this.bump();
         val open = try this.expect("(");
@@ -1403,6 +1436,9 @@ attach fn use_path(this: parser&) -> compile_error!path {
     }
     if (this.is("::")) {
         return with_help(this.unexpected("';'"), S("use takes one namespace, and brings in all of its names: use std::io; use std::fs;"));
+    }
+    if (this.is_kw("as")) {
+        return with_help(this.unexpected("';'"), S("a namespace is used under its own name; another name for a type is type id = u32;"));
     }
     return p;
 }

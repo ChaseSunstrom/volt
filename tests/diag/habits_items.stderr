@@ -148,4 +148,108 @@ error: expected an item (fn, struct, enum, error, trait, type, attach, namespace
     │
     = help: attributes go in a list in front of a declaration: @attributes([@derive(json)])
 
-error: aborting due to 19 errors
+error: expected '{', found 'extends'
+    ┌─ tests/diag/habits_items.volt:121:15
+    │
+121 │ struct square extends shape {
+    │               ^^^^^^^
+    │
+    = help: a struct has no base: it holds one in a field, and has a trait attached: attach shape -> rect { ... }
+
+error: expected ',' or '}', found '('
+    ┌─ tests/diag/habits_items.volt:128:9
+    │
+128 │     LEAF(i32),
+    │         ^
+    │
+    = help: what a variant holds goes after a ':', as a type: CIRCLE: f64; several values are a tuple, (f64, str), or a struct
+
+error: expected ')', found ':'
+    ┌─ tests/diag/habits_items.volt:135:6
+    │
+135 │ fn (r: shape) width() -> f64 {
+    │      ^
+    │
+    = help: a method's value is its first parameter, this: attach fn area(this: rect&) -> f64 { ... }
+
+error: expected a name, found '+'
+    ┌─ tests/diag/habits_items.volt:142:11
+    │
+142 │ attach fn +(this: shape, o: shape) -> shape {
+    │           ^
+    │
+    = help: an operator is attached, without fn: attach operator +(this: vec2, o: vec2) -> vec2 { ... }
+
+error: expected '->', found '{'
+    ┌─ tests/diag/habits_items.volt:149:14
+    │
+149 │ attach shape {
+    │              ^
+    │
+    = help: an attach block gives a type a trait: attach shape -> rect { ... }; a method of its own is attach fn area(this: rect&) -> f64 { ... }
+
+error: expected a type, found '{'
+    ┌─ tests/diag/habits_items.volt:158:17
+    │
+158 │ fn nothing() -> {
+    │                 ^
+    │
+    = help: a fn that returns nothing returns void: -> void
+
+error: expected a name, found '<'
+    ┌─ tests/diag/habits_items.volt:164:7
+    │
+164 │ struct<T: type> list {
+    │       ^
+    │
+    = help: generic parameters go in front of the declaration: <T: type> struct list { ... }
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'type'
+    ┌─ tests/diag/habits_items.volt:171:1
+    │
+171 │ type id u32;
+    │ ^^^^
+    │
+    = help: another name for a type is type id = u32;
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'test'
+    ┌─ tests/diag/habits_items.volt:176:1
+    │
+176 │ test adds {
+    │ ^^^^
+    │
+    = help: a test's name is a string: test "adds" { ... }
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'inline'
+    ┌─ tests/diag/habits_items.volt:182:1
+    │
+182 │ inline fn quick() -> void {
+    │ ^^^^^^
+    │
+    = help: it's an attribute: @attributes([@inline]) fn f() -> void { ... }
+
+error: expected 'as', found ';'
+    ┌─ tests/diag/habits_items.volt:188:18
+    │
+188 │ use { "stdio.h" };
+    │                  ^
+    │
+    = help: a header's names are reached through one you give it: use { "stdio.h" } as c; then c::printf
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found '{'
+    ┌─ tests/diag/habits_items.volt:193:12
+    │
+193 │ extern "C" {
+    │            ^
+    │
+    = help: each fn says it: extern "C" fn puts(s: cstr) -> i32;
+
+error: a function starts with fn
+    ┌─ tests/diag/habits_items.volt:200:1
+    │
+200 │ area(w: f64) -> f64 {
+    │ ^^^^
+    │
+    = help: fn area() -> void { ... }
+
+error: aborting due to 32 errors

@@ -95,15 +95,15 @@ attach fn on_new_line(this: parser&) -> bool {
     return false;
 }
 
-// `expected ';' after 'x'` at the end of the line above, when the current token starts a new line
-// (none otherwise): what's missing goes there, not here
+// `expected ';' after 'x'` at the end of the line above, when the current token starts a new line or
+// is a '}' (none otherwise): what's missing goes there, not here
 attach fn missing_at_line_end(this: parser&, what: str) -> compile_error? {
-    if (this.pos == 0 || !this.on_new_line()) {
+    if (this.pos == 0 || (!this.on_new_line() && !this.is("}"))) {
         return null;
     }
     val prev = this.toks.at(this.pos - 1).span;
     val after = this.source_of(prev);
-    var msg = fmt("expected {} at the end of this line", S(what));
+    var msg = fmt(if (this.on_new_line()) "expected {} at the end of this line" else "expected {} before the '}'", S(what));
     if (after.len <= 20) {
         msg = fmt2("expected {} after '{}'", S(what), S(after));
     }
@@ -236,6 +236,15 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
         if (p == "." && one_of(this.word_before(1), "val var")) {
             return S("match takes an enum apart: match (x) { .CIRCLE(r) => f(r), default => {} }");
         }
+        if (p == "<" && this.word_before(1) == "use") {
+            return S("a C header is used with use { \"stdio.h\" } as c;");
+        }
+        if (p == "<" && one_of(this.word_before(1), "struct enum trait type fn")) {
+            return S("generic parameters go in front of the declaration: <T: type> struct list { ... }");
+        }
+        if (this.word_before(1) == "fn" && p != "" && p != "(" && p != "{") {
+            return S(OPERATOR_HELP);
+        }
         if (is_keyword(w)) {
             return fmt("'{}' is a keyword, so it can't be a name", S(w));
         }
@@ -253,6 +262,12 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
         }
         if (p == "=" && last == ":") {
             return S("without a type there's no ':' either: val x = 5;");
+        }
+        if (p == "{" && last == "->") {
+            return S("a fn that returns nothing returns void: -> void");
+        }
+        if (p == "{" && last == "!") {
+            return S("the errors go in front of the !, and what's returned after it: parse_error!i32");
         }
         return null;
     }
@@ -282,6 +297,38 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
             return S("a range is 0..10, or 0..=10 with its end");
         }
         return null;
+    }
+    if (what == "'['") {
+        return S(ATTRIBUTES_HELP);
+    }
+    if (what == "'as'") {
+        return S("a header's names are reached through one you give it: use { \"stdio.h\" } as c; then c::printf");
+    }
+    if (what == "a header name string") {
+        return S("a header's name is in quotes: use { \"stdio.h\" } as c;");
+    }
+    if (what == "'->'" && p == "{") {
+        return S("an attach block gives a type a trait: attach shape -> rect { ... }; a method of its own is attach fn area(this: rect&) -> f64 { ... }");
+    }
+    if (what == "'('" && p == "." && this.word_before(2) == "fn") {
+        return S(METHOD_HELP);
+    }
+    if (what == "'('" && this.word_before(1) == "operator") {
+        return S(OPERATOR_HELP);
+    }
+    if (what == "'{'") {
+        if (this.word_before(2) == "struct" && (p == ":" || p == "(" || w == "extends" || w == "implements")) {
+            return S("a struct has no base: it holds one in a field, and has a trait attached: attach shape -> rect { ... }");
+        }
+        if (p == "=>" || p == "=") {
+            return S("a fn's body goes in braces: { return x; }");
+        }
+        if (p == "." && this.word_before(2) == "namespace") {
+            return S("a namespace in another is a::b");
+        }
+        if (p == ";" && this.word_before(2) == "namespace") {
+            return S("what's in it goes in braces: namespace geo { ... }");
+        }
     }
     if (what == "'=>'" && p == "." && this.word_before(1) != "case") {
         return S("a variant's pattern is .CIRCLE(r), or shape::CIRCLE(r)");
@@ -338,6 +385,9 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
     if (p == ":" && what == "']'") {
         return S("a part of it is s[a..b]");
     }
+    if (p == ":" && this.before(2) == "(" && this.word_before(3) == "fn") {
+        return S(METHOD_HELP); // Go's fn (r: rect) area()
+    }
     if (p == ":" && this.before(2) == "(") {
         if (what == "',' or ')'") {
             return S("a call's arguments go by their place, without the parameters' names: f(1, 2)");
@@ -361,6 +411,8 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
 }
 
 val ATTRIBUTES_HELP: str = "attributes go in a list in front of a declaration: @attributes([@derive(json)])";
+val METHOD_HELP: str = "a method's value is its first parameter, this: attach fn area(this: rect&) -> f64 { ... }";
+val OPERATOR_HELP: str = "an operator is attached, without fn: attach operator +(this: vec2, o: vec2) -> vec2 { ... }";
 val NEW_HELP: str = "a literal makes a value (val p: point = { x: 1 };), and a std::box<point> holds one on the heap";
 val CLOSURE_HELP: str = "a closure says what it captures, then its parameters: |a, b| (x: i32) -> i32 { return x + a; }";
 
@@ -564,8 +616,18 @@ attach fn foreign_item(this: parser&) -> compile_error {
     if (w == "") {
         match (*this.tok()) {
             .BUILTIN(b) => { return with_help(base, S(ATTRIBUTES_HELP)); },
-            default => { return base; },
+            .STR(s) => {
+                if (this.word_before(1) == "export") {
+                    return with_help(base, S("what's exported is C's already: export fn f() -> void { ... }"));
+                }
+                return base;
+            },
+            default => {},
         }
+        if (this.is("{") && this.word_before(2) == "extern") {
+            return with_help(base, S("each fn says it: extern \"C\" fn puts(s: cstr) -> i32;"));
+        }
+        return base;
     }
     var help = "";
     if (one_of(w, "import include require from")) {
@@ -588,6 +650,14 @@ attach fn foreign_item(this: parser&) -> compile_error {
         help = "generic parameters go in front: <T: type> fn max(a: T, b: T) -> T { ... }";
     } else if (one_of(w, "mod module package")) {
         help = "names are grouped in a namespace: namespace geo { ... }";
+    } else if (w == "type" && this.is_ident_at(1)) {
+        help = "another name for a type is type id = u32;";
+    } else if (w == "test") {
+        help = "a test's name is a string: test \"adds\" { ... }";
+    } else if (w == "const" && this.is_kw_at(1, "fn")) {
+        help = "a fn that runs at compile time is a comptime fn";
+    } else if (one_of(w, "inline __inline") && ident_of(this.tok_at(1)) != null) {
+        help = "it's an attribute: @attributes([@inline]) fn f() -> void { ... }";
     } else if (w == "static" && this.is_kw_at(1, "fn")) {
         help = "a fn is static only in its receiver (static this); one its package keeps to itself is internal fn";
     }
@@ -604,6 +674,10 @@ attach fn foreign_item(this: parser&) -> compile_error {
             }
         }
     }
+    val after = if (!is_keyword(w) && this.is_at(1, "(")) this.group_end(2) + 1 else 0;
+    if (after > 0 && (this.is_at(after, "->") || this.is_at(after, "{"))) {
+        return with_help(fails(sp, "a function starts with fn"), fmt("fn {}() -> void { ... }", S(w)));
+    }
     val called = !is_keyword(w) && (this.is_at(1, "(") || this.is_at(1, "::") || this.is_at(1, ".") || this.is_at(1, "="));
     if (called || one_of(w, "if for while loop match return break continue defer")) {
         return with_help(fails(sp, "a statement goes in a function, and this one is outside"), S("a program starts at fn main() -> void { ... }; if this is meant to be in one, a '}' above closes it too early"));
@@ -615,6 +689,13 @@ attach fn foreign_item(this: parser&) -> compile_error {
     }
     val c = closest(w, &cands) ?? return base;
     return with_help(base, fmt("did you mean '{}'?", S(c)));
+}
+
+// after an enum's variant: Rust's A(i32) and A { x: i32 }
+attach fn foreign_payload(this: parser&) -> compile_error!void {
+    if (this.is("(") || this.is("{")) {
+        return with_help(this.expected_found("',' or '}'"), S("what a variant holds goes after a ':', as a type: CIRCLE: f64; several values are a tuple, (f64, str), or a struct"));
+    }
 }
 
 // generic parameters after the name (fn max<T: type>(...)): they go in front of the declaration.
