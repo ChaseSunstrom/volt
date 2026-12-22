@@ -86,9 +86,9 @@ struct cpp_gen {
     c: checker&;
     out: std::string = {};
     // the functions declared in the scope last asked about (a header's own try_f wins over the
-    // try_ form made for f): which scope, and their names
+    // try_ form made for f): which scope, and their names with how many have each
     sib_of: clang::CXCursor? = null;
-    sib_names: std::map<str, bool> = {};
+    sib_names: std::map<str, u32> = {};
     // the functions each namespace declares, all its blocks together, as "USR name" (read once)
     ns_read: bool = false;
     ns_names: std::map<str, bool> = {};
@@ -183,6 +183,7 @@ struct cpp_gen {
     volt_maps: bool = false;
     // the Volt fns reading an override's argument (virt_reader), by its C++ type
     readers: std::map<str, str> = {};
+    with_modules: bool = false; // the headers import a C++20 module (import std;), or are one
     // a C++20 module's interface, read as its importers see it (kids): its file, and where its
     // export blocks are in it ([from, to) offsets)
     module_file: std::string = {};
@@ -324,8 +325,97 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     return false;
 }
 
+// the namespace, class or file c is declared in: an extern "C" block's declarations are the ones of
+// where the block is
+fn scope_of(c: clang::CXCursor) -> clang::CXCursor {
+    var up = clang::clang_getCursorSemanticParent(c);
+    while (clang::clang_getCursorKind(up) == clang::CXCursor_LinkageSpec) {
+        up = clang::clang_getCursorSemanticParent(up);
+    }
+    return up;
+}
+
+// is c a struct, class, union or enum?
+fn is_tag(c: clang::CXCursor) -> bool {
+    val k = clang::clang_getCursorKind(c);
+    return k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassDecl || k == clang::CXCursor_UnionDecl || k == clang::CXCursor_EnumDecl;
+}
+
+// a struct, class, union or enum something else in its scope has the name of (struct stat and stat();
+// struct foo { struct bar { int x; } bar; };), which is what C++ means by the plain name: what the
+// import writes calls the type by an alias, declared after the headers (volt_tag_stat)
+struct hidden_tag {
+    name: std::string; // qualified: foo::bar
+    alias: std::string;
+}
+
+// those of the program's imports so far (they share a C++ unit)
+var hidden_tags: std::vec<hidden_tag> = {};
+
+fn hidden_as(name: str) -> str? {
+    for (h&) in hidden_tags.items() {
+        if (h.name.as_str() == name) {
+            return h.alias.as_str();
+        }
+    }
+    return null;
+}
+
+// a C++ type for what the import writes: as clang spells it, with a hidden tag by its alias
+fn cpp_type(t: clang::CXType) -> std::string {
+    val said = type_spelling(t);
+    var any = false;
+    for (h&) in hidden_tags.items() {
+        any = any || contains(said.as_str(), h.name.as_str());
+    }
+    if (!any) {
+        return said;
+    }
+    val s = said.as_str();
+    var out: std::string = {};
+    var i: usize = 0;
+    while (i < s.len) {
+        if (!ident_char(s[i])) {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        var j = i;
+        while (j < s.len && (ident_char(s[j]) || (s[j] == ':' && j + 2 < s.len && s[j + 1] == ':' && ident_char(s[j + 2])) || (s[j] == ':' && s[j - 1] == ':'))) {
+            j += 1;
+        }
+        // (not a part of a file's path: an unnamed type's spelling has where it is)
+        val path = i > 0 && (s[i - 1] == '/' || s[i - 1] == '\\' || s[i - 1] == '.' || s[i - 1] == '-' || s[i - 1] == ':');
+        val alias: str? = if (path || (j < s.len && (s[j] == '/' || s[j] == '\\'))) null else hidden_as(s[i..j]);
+        if (alias) {
+            val words: str[4] = { "struct ", "class ", "union ", "enum " };
+            for (word) in words {
+                if (ends_with(out.as_str(), word)) {
+                    out.bytes.len -= word.len;
+                }
+            }
+            out.append(alias);
+        } else {
+            out.append(s[i..j]);
+        }
+        i = j;
+    }
+    return out;
+}
+
+// text the import wrote as a person reads it: C++'s own names for the hidden tags
+fn as_shown(text: str) -> std::string {
+    var out = S(text);
+    for (h&) in hidden_tags.items() {
+        if (contains(out.as_str(), h.alias.as_str())) {
+            out = replace_all(out.as_str(), h.alias.as_str(), h.name.as_str());
+        }
+    }
+    return out;
+}
+
 // the C++ qualified name of a declaration: geo::Shape; none for an unnamed class or enum, or what's in
-// one (but an anonymous union's or struct's members are its class's)
+// one (but an anonymous union's or struct's members are its class's). A hidden tag's is its alias
 fn cpp_qual(c: clang::CXCursor) -> std::string {
     var parts: std::vec<std::string> = {};
     var cur = c;
@@ -335,8 +425,7 @@ fn cpp_qual(c: clang::CXCursor) -> std::string {
             break;
         }
         val name = cursor_name(cur);
-        val type = k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassDecl || k == clang::CXCursor_UnionDecl || k == clang::CXCursor_EnumDecl;
-        if (type && name.len() == 0 && (parts.len == 0 || clang::clang_Cursor_isAnonymousRecordDecl(cur) == 0)) {
+        if (name.len() == 0 && is_tag(cur) && (parts.len == 0 || clang::clang_Cursor_isAnonymousRecordDecl(cur) == 0)) {
             return S("");
         }
         put(&parts, move name);
@@ -354,6 +443,12 @@ fn cpp_qual(c: clang::CXCursor) -> std::string {
         }
         out.append(parts.at(i).as_str());
     }
+    if (hidden_tags.len > 0 && is_tag(c)) {
+        val alias = hidden_as(out.as_str());
+        if (alias) {
+            return S(alias);
+        }
+    }
     return out;
 }
 
@@ -368,14 +463,14 @@ fn std_template(t: clang::CXType) -> std::string? {
     if (clang::clang_Cursor_isNull(tmpl) != 0) {
         return null;
     }
-    var ns = clang::clang_getCursorSemanticParent(tmpl);
+    var ns = scope_of(tmpl);
     while (clang::clang_getCursorKind(ns) == clang::CXCursor_Namespace && clang::clang_Cursor_isInlineNamespace(ns) != 0) {
-        ns = clang::clang_getCursorSemanticParent(ns);
+        ns = scope_of(ns);
     }
     if (clang::clang_getCursorKind(ns) != clang::CXCursor_Namespace || cursor_name(ns).as_str() != "std") {
         return null;
     }
-    if (clang::clang_getCursorKind(clang::clang_getCursorSemanticParent(ns)) != clang::CXCursor_TranslationUnit) {
+    if (clang::clang_getCursorKind(scope_of(ns)) != clang::CXCursor_TranslationUnit) {
         return null;
     }
     return cursor_name(tmpl);
@@ -402,7 +497,11 @@ fn vname(n: str) -> std::string {
 
 attach fn line(this: cpp_gen&, text: str) -> void {
     push_n(&this.out, ' ', this.depth * 4);
-    this.out.append(text);
+    if (starts_with(text, "//")) {
+        this.out.append(as_shown(text).as_str());
+    } else {
+        this.out.append(text);
+    }
     this.out.push('\n');
 }
 
@@ -417,7 +516,7 @@ fn strip_const(s: str) -> str {
 
 // the Volt type of a C++ type, or none; tparams are the enclosing template's type parameters
 attach fn vtype(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&) -> std::string? {
-    val sp = type_spelling(t);
+    val sp = cpp_type(t);
     for (p&) in tparams.items() {
         if (strip_const(sp.as_str()) == *p) {
             return S(*p);
@@ -638,14 +737,14 @@ attach fn handle_of(this: cpp_gen&, t: clang::CXType) -> std::string? {
         // complete there, so clang hasn't picked: the probe asks
         val pq = cpp_qual(primary_of(tc));
         if (this.specialized.get(pq.as_str()) != null && this.templates.get(pq.as_str()) != null) {
-            if (is_specialization(clang::clang_getTypeDeclaration(ct)) || this.special_instance(type_spelling(clang::clang_getUnqualifiedType(ct)).as_str())) {
-                return type_spelling(ct);
+            if (is_specialization(clang::clang_getTypeDeclaration(ct)) || this.special_instance(cpp_type(clang::clang_getUnqualifiedType(ct)).as_str())) {
+                return cpp_type(ct);
             }
         }
     }
     if (tr == null && clang::clang_Cursor_isNull(tc) == 0 && this.foreign_instance(t) && this.tmpl_handles.get(cpp_qual(tc).as_str()) != null) {
         // an instance of a class template held by handle (template_handle)
-        return type_spelling(ct);
+        return cpp_type(ct);
     }
     if (tr == null) {
         // a type with no Volt form of its own: an instance handle
@@ -657,7 +756,7 @@ attach fn handle_of(this: cpp_gen&, t: clang::CXType) -> std::string? {
             return null;
         }
         val vn = this.instance(ct) ?? return null;
-        return S(*(this.inst_cpp.get(type_spelling(clang::clang_getUnqualifiedType(ct)).as_str()) ?? return null));
+        return S(*(this.inst_cpp.get(cpp_type(clang::clang_getUnqualifiedType(ct)).as_str()) ?? return null));
     }
     if (tr->trivial) {
         return null;
@@ -692,7 +791,7 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
     if (!this.instancing || ct.kind != clang::CXType_Record) {
         return null;
     }
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     if (starts_with(sp.as_str(), "volt_m_") && hole_index(sp.as_str()[7..sp.len()]) != null) {
         // a mirror of a Volt type (cpp_mirror): that type, a generic of the mirror's name, not a handle
         return null;
@@ -852,7 +951,7 @@ attach fn pre_walk(this: cpp_gen&, c: clang::CXCursor, found: std::vec<std::stri
     if (depth > 64) {
         return;
     }
-    for (ch&) in children(c).items() {
+    for (ch&) in decls_in(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (probe_decl(*ch)) {
             continue;
@@ -888,7 +987,7 @@ attach fn pre_type(this: cpp_gen&, t: clang::CXType, found: std::vec<std::string
     if (ct.kind != clang::CXType_Record) {
         return;
     }
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     if (seen.get(sp.as_str()) != null || contains(sp.as_str(), "(lambda at") || contains(sp.as_str(), "(unnamed") || contains(sp.as_str(), "(anonymous")) {
         return;
     }
@@ -910,7 +1009,7 @@ attach fn pre_type(this: cpp_gen&, t: clang::CXType, found: std::vec<std::string
     if (this.record_form(ct, &none) != null) {
         return;
     }
-    put(found, type_spelling(clang::clang_getUnqualifiedType(ct))); // (instance()'s key: const X is X)
+    put(found, cpp_type(clang::clang_getUnqualifiedType(ct))); // (instance()'s key: const X is X)
 }
 
 // a handle class's traits by its C++ spelling, asked of clang the first time (a generic handle's
@@ -934,7 +1033,7 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
     if (n <= 0 || clang::clang_Type_getTemplateArgumentAsType(ct, 0).kind == clang::CXType_Invalid) {
         return none;
     }
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     if (contains(sp.as_str(), "(lambda at") || contains(sp.as_str(), "(unnamed") || contains(sp.as_str(), "(anonymous") || contains(sp.as_str(), "type-parameter")) {
         return none;
     }
@@ -959,7 +1058,7 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         val a = clang::clang_Type_getTemplateArgumentAsType(ct, j);
         put(&types, a.kind != clang::CXType_Invalid);
         if (a.kind != clang::CXType_Invalid) {
-            text.append(fmt2("typedef {} a{};\n", type_spelling(clang::clang_getCanonicalType(a)), unum(@cast<u64>(j))).as_str());
+            text.append(fmt2("typedef {} a{};\n", cpp_type(clang::clang_getCanonicalType(a)), unum(@cast<u64>(j))).as_str());
         }
     }
     text.append(CPP_FORM_PROBE);
@@ -1125,7 +1224,7 @@ attach fn form_result(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
 // the enum a variant-like reads as: one variant each alternative, named after its type
 // (I32, F64, a class's name), declared with the instances
 attach fn variant_enum(this: cpp_gen&, ct: clang::CXType, elems: std::vec<std::string>&) -> str {
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     val have = this.variants.get(sp.as_str());
     if (have) {
         return *have;
@@ -1182,9 +1281,9 @@ attach fn form_param(this: cpp_gen&, base: clang::CXType, name: str, slot: str, 
         return null;
     }
     val ct = clang::clang_getUnqualifiedType(clang::clang_getCanonicalType(base));
-    val x = S(strip_const(type_spelling(ct).as_str()));
+    val x = S(strip_const(cpp_type(ct).as_str()));
     val a0 = clang::clang_Type_getTemplateArgumentAsType(ct, 0);
-    val a0s = type_spelling(clang::clang_getCanonicalType(a0));
+    val a0s = cpp_type(clang::clang_getCanonicalType(a0));
     if (f.kind == form_kind::VIEW || f.kind == form_kind::OWNED) {
         var vty = S("str");
         if (!is_char(a0)) {
@@ -1212,7 +1311,7 @@ attach fn form_param(this: cpp_gen&, base: clang::CXType, name: str, slot: str, 
             val a = clang::clang_Type_getTemplateArgumentAsType(ct, j);
             put(&elems, this.plain(a, tparams) ?? return null);
             types.append(", ");
-            types.append(strip_const(type_spelling(clang::clang_getCanonicalType(a)).as_str()));
+            types.append(strip_const(cpp_type(clang::clang_getCanonicalType(a)).as_str()));
         }
         if (f.kind == form_kind::VARIANT) {
             val vn = this.variant_enum(ct, &elems);
@@ -1301,13 +1400,13 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
             return false;
         }
         key.push('|');
-        key.append(type_spelling(clang::clang_getCanonicalType(a)).as_str());
+        key.append(cpp_type(clang::clang_getCanonicalType(a)).as_str());
     }
     if (clang::clang_Type_getNumTemplateArguments(ct) <= n) {
         return true;
     }
     // (as written: a template-id's own arguments, through typedefs; a canonical type's are all)
-    val full = type_spelling(ct);
+    val full = cpp_type(ct);
     if (clang::clang_Type_getNumTemplateArguments(t) <= n) {
         this.defaulted.put(this.c.intern(copy key), this.c.intern(copy full));
         return true;
@@ -1330,9 +1429,9 @@ attach fn rest_defaults(this: cpp_gen&, t: clang::CXType, count: u32) -> bool {
         if (i > 0) {
             said.append(", ");
         }
-        said.append(type_spelling(clang::clang_getCanonicalType(clang::clang_Type_getTemplateArgumentAsType(ct, i))).as_str());
+        said.append(cpp_type(clang::clang_getCanonicalType(clang::clang_Type_getTemplateArgumentAsType(ct, i))).as_str());
     }
-    return this.clang_says(fmt2("__is_same({} >, {})", move said, type_spelling(ct)).as_str());
+    return this.clang_says(fmt2("__is_same({} >, {})", move said, cpp_type(ct)).as_str());
 }
 
 // what C++ condition cond is, with the import's headers read; asked of clang once
@@ -1454,7 +1553,7 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
     while (clang::clang_getCursorKind(p) != clang::CXCursor_TranslationUnit) {
         val k = clang::clang_getCursorKind(p);
         if (k == clang::CXCursor_Namespace && clang::clang_Cursor_isInlineNamespace(p) != 0) {
-            p = clang::clang_getCursorSemanticParent(p);
+            p = scope_of(p);
             continue;
         }
         if (k != clang::CXCursor_Namespace && parts.len > 0) {
@@ -1465,7 +1564,7 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
             return false;
         }
         put(&parts, vname(n.as_str()));
-        p = clang::clang_getCursorSemanticParent(p);
+        p = scope_of(p);
     }
     val name = parts.at(0).as_str();
     if (name == "unique_ptr" || name == "shared_ptr" || name == "function") {
@@ -1764,7 +1863,7 @@ attach fn flush_instances(this: cpp_gen&) -> void {
         if (tr.defaults && tr.destructible) {
             this.line(fmt("    cpp: void* = @cpp<void*>(\"{}\");", this.new_text(escape_str(cpp).as_str(), "")).as_str());
         } else {
-            this.line(fmt("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing\");", escape_str(key)).as_str());
+            this.line(fmt("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing\");", escape_str(as_shown(key).as_str())).as_str());
         }
         this.line("    borrowed: bool = false;");
         this.line("}");
@@ -2198,7 +2297,7 @@ fn tparam_ref(t: clang::CXType, name: str, i: usize, tparams: std::vec<str>&, ow
     if (t.kind != clang::CXType_LValueReference || (!own && clang::clang_isConstQualifiedType(clang::clang_getPointeeType(t)) != 0)) {
         return null;
     }
-    val pointee = type_spelling(clang::clang_getPointeeType(t));
+    val pointee = cpp_type(clang::clang_getPointeeType(t));
     val bare = strip_const(pointee.as_str());
     for (p&) in tparams.items() {
         if (bare == *p) {
@@ -2236,7 +2335,7 @@ fn tparam_form(t: clang::CXType) -> i32 {
 fn ref_sibling(c: clang::CXCursor) -> bool {
     val mine = params_of(c);
     val name = cursor_name(c);
-    for (o&) in children(clang::clang_getCursorSemanticParent(c)).items() {
+    for (o&) in decls_in(scope_of(c)).items() {
         if (clang::clang_getCursorKind(*o) != clang::CXCursor_FunctionTemplate || clang::clang_equalCursors(*o, c) != 0 || cursor_name(*o).as_str() != name.as_str()) {
             continue;
         }
@@ -2267,7 +2366,7 @@ fn ref_sibling(c: clang::CXCursor) -> bool {
 fn value_twin(c: clang::CXCursor) -> bool {
     val mine = params_of(c);
     val name = cursor_name(c);
-    for (o&) in children(clang::clang_getCursorSemanticParent(c)).items() {
+    for (o&) in decls_in(scope_of(c)).items() {
         if (clang::clang_getCursorKind(*o) != clang::CXCursor_FunctionTemplate || clang::clang_equalCursors(*o, c) != 0 || cursor_name(*o).as_str() != name.as_str()) {
             continue;
         }
@@ -2399,7 +2498,7 @@ fn param_words(parms: std::vec<clang::CXCursor>&, count: usize) -> std::string {
         } else if (contains(c.as_str(), "type-parameter")) {
             sfx.append(name_words(type_spelling(t).as_str()).as_str());
         } else {
-            sfx.append(name_words(c.as_str()).as_str());
+            sfx.append(name_words(as_shown(c.as_str()).as_str()).as_str());
         }
     }
     return sfx;
@@ -2409,7 +2508,7 @@ attach fn param(this: cpp_gen&, t: clang::CXType, name: str, i: usize, tparams: 
     var slot = S("{");
     slot.append_uint(@cast<u64>(i));
     slot.push('}');
-    val sp = type_spelling(t);
+    val sp = cpp_type(t);
     for (p&) in tparams.items() {
         // T, and a class template's const T& (a method's T& is tparam_ref's; a field setter's reaches
         // here): a value, passed by its place so a class argument works too
@@ -2575,7 +2674,7 @@ attach fn param(this: cpp_gen&, t: clang::CXType, name: str, i: usize, tparams: 
         if (st.as_str() == "vector") {
             val ct = clang::clang_getCanonicalType(base);
             val et = clang::clang_Type_getTemplateArgumentAsType(ct, 0);
-            var vec = type_spelling(ct);
+            var vec = cpp_type(ct);
             if (starts_with(vec.as_str(), "const ")) {
                 vec = S(vec.as_str()[6..vec.len()]);
             }
@@ -2745,7 +2844,7 @@ attach fn param(this: cpp_gen&, t: clang::CXType, name: str, i: usize, tparams: 
         // T&&: Volt hands the value over (a class by its place), C++ moves from it
         val pt = clang::clang_getPointeeType(t);
         for (p&) in tparams.items() {
-            if (strip_const(type_spelling(pt).as_str()) == *p) {
+            if (strip_const(cpp_type(pt).as_str()) == *p) {
                 // a var: C++ moves from it (a std::string's copy written back into it). S deduced as
                 // a reference (&x, or a reference parameter passed on) would let C++ move from the
                 // caller's value: an error
@@ -2964,7 +3063,7 @@ fn written_c_type(t: clang::CXType) -> std::string? {
         } else {
             // libc++'s std::size_t is `using ::size_t`: clang's UsingType, which libclang shows as
             // no kind it names, so by its spelling
-            val sp = type_spelling(x);
+            val sp = cpp_type(x);
             var n = sp.as_str();
             if (starts_with(n, "const ")) {
                 n = n[6..n.len]; // (a const std::size_t * parameter's pointee)
@@ -3955,7 +4054,7 @@ attach fn cpp_can_default(this: checker&, sid: u32, span: span) -> compile_error
         return fail(span, fmt("clang couldn't read the headers to work out what C++'s {} can do", replace_all(q, " >", ">")));
     }
     if (!tr->defaults || !tr->destructible) {
-        return fail(span, fmt("C++'s {} can't be made from nothing: make one with T::new(...)", replace_all(q, " >", ">")));
+        return fail(span, fmt("C++'s {} can't be made from nothing: make one with T::new(...)", replace_all(as_shown(q).as_str(), " >", ">")));
     }
 }
 
@@ -4027,17 +4126,35 @@ fn cpp_decl_text(c: clang::CXCursor) -> std::string {
 
 // whether function (or method) c has another of its name in its scope's declaration (a template
 // or not), as C++ overloads them
-fn overloaded(c: clang::CXCursor) -> bool {
-    val parent = clang::clang_getCursorSemanticParent(c);
-    val name = cursor_name(c);
-    var n = 0;
-    for (ch&) in children(parent).items() {
-        val k = clang::clang_getCursorKind(*ch);
-        if ((k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_FunctionTemplate || k == clang::CXCursor_Constructor) && cursor_name(*ch).as_str() == name.as_str()) {
-            n += 1;
+attach fn overloaded(this: cpp_gen&, c: clang::CXCursor) -> bool {
+    this.read_siblings(scope_of(c));
+    val n = this.sib_names.get(cursor_name(c).as_str()) ?? return false;
+    return *n > 1;
+}
+
+// the functions, methods and constructors scope declares, into sib_names (kept while the same scope
+// is asked about: a C header's can be thousands, each asking)
+attach fn read_siblings(this: cpp_gen&, scope: clang::CXCursor) -> void {
+    val had = this.sib_of;
+    if (had) {
+        if (clang::clang_equalCursors(had, scope) != 0) {
+            return;
         }
     }
-    return n > 1;
+    this.sib_names = {};
+    for (ch&) in decls_in(scope).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_FunctionTemplate || k == clang::CXCursor_Constructor) {
+            val name = this.c.intern(cursor_name(*ch));
+            val n = this.sib_names.get(name);
+            if (n) {
+                *n += 1;
+            } else {
+                this.sib_names.put(name, 1);
+            }
+        }
+    }
+    this.sib_of = scope;
 }
 
 attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool, fn_cursor: clang::CXCursor, ret: cpp_ret?, call: str, self_arg: str?, extra: str, tparams: std::vec<str>&, what: str, suffix: str?) -> void {
@@ -4084,7 +4201,7 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
     val first = args_in(self_arg ?? "");
     // (a by-value std::function parameter's generic would make overloads differing only in its
     // signature one Volt function: only with none beside)
-    this.kept_ok = !overloaded(fn_cursor);
+    this.kept_ok = !this.overloaded(fn_cursor);
     for (i) in 0..parms.len {
         val p = *parms.at(i);
         var pn = cursor_name(p);
@@ -4828,7 +4945,7 @@ attach fn text_out(this: cpp_gen&, r: str) -> void {
 // (each block of a namespace C++ opens again is a cursor of its own: a namespace is asked about all
 // of them, by its USR)
 attach fn declares_beside(this: cpp_gen&, c: clang::CXCursor, name: str) -> bool {
-    val parent = clang::clang_getCursorSemanticParent(c);
+    val parent = scope_of(c);
     if (clang::clang_getCursorKind(parent) == clang::CXCursor_Namespace) {
         if (!this.ns_read) {
             this.ns_read = true;
@@ -4836,32 +4953,16 @@ attach fn declares_beside(this: cpp_gen&, c: clang::CXCursor, name: str) -> bool
         }
         return this.ns_names.get(fmt2("{} {}", cursor_usr(parent), S(name)).as_str()) != null;
     }
-    var same = false;
-    val had = this.sib_of;
-    if (had) {
-        same = clang::clang_equalCursors(had, parent) != 0;
-    }
-    if (!same) {
-        this.sib_names = {};
-        for (ch&) in children(parent).items() {
-            val k = clang::clang_getCursorKind(*ch);
-            if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_FunctionTemplate) {
-                this.sib_names.put(this.c.intern(cursor_name(*ch)), true);
-            }
-        }
-        this.sib_of = parent;
-    }
+    this.read_siblings(parent);
     return this.sib_names.get(name) != null;
 }
 
 // the functions declared in the namespaces under c (usr: c's, when it's one), into ns_names
 attach fn read_ns(this: cpp_gen&, c: clang::CXCursor, usr: str) -> void {
-    for (ch&) in children(c).items() {
+    for (ch&) in decls_in(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (k == clang::CXCursor_Namespace) {
             this.read_ns(*ch, this.c.intern(cursor_usr(*ch)));
-        } else if (k == clang::CXCursor_LinkageSpec) {
-            this.read_ns(*ch, usr);
         } else if (usr.len > 0 && (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate)) {
             this.ns_names.put(this.c.intern(fmt2("{} {}", S(usr), cursor_name(*ch))), true);
         }
@@ -5064,12 +5165,10 @@ fn default_here(c: clang::CXCursor) -> usize? {
 // scope: the namespaces in path (innermost first, `depth` of them still to go into) hold them
 fn default_among(scope: clang::CXCursor, canon: clang::CXCursor, path: std::vec<clang::CXCursor>&, depth: usize) -> usize? {
     var least: usize? = null;
-    for (ch&) in children(scope).items() {
+    for (ch&) in decls_in(scope).items() {
         val k = clang::clang_getCursorKind(*ch);
         var got: usize? = null;
-        if (k == clang::CXCursor_LinkageSpec) {
-            got = default_among(*ch, canon, path, depth);
-        } else if (depth > 0) {
+        if (depth > 0) {
             if (k == clang::CXCursor_Namespace && clang::clang_equalCursors(clang::clang_getCanonicalCursor(*ch), *path.at(depth - 1)) != 0) {
                 got = default_among(*ch, canon, path, depth - 1);
             }
@@ -5110,10 +5209,10 @@ attach fn first_default(this: cpp_gen&, c: clang::CXCursor) -> usize? {
     }
     var found = default_here(def);
     var path: std::vec<clang::CXCursor> = {};
-    var p = clang::clang_getCursorSemanticParent(canon);
+    var p = scope_of(canon);
     while (clang::clang_getCursorKind(p) == clang::CXCursor_Namespace) {
         put(&path, clang::clang_getCanonicalCursor(p));
-        p = clang::clang_getCursorSemanticParent(p);
+        p = scope_of(p);
     }
     if (found == null && clang::clang_getCursorKind(p) == clang::CXCursor_TranslationUnit) {
         found = default_among(p, canon, &path, path.len);
@@ -5163,7 +5262,7 @@ attach fn template_params(this: cpp_gen&, c: clang::CXCursor, values: bool) -> s
 // a value template parameter's Volt type: int (glm's length_t), unsigned, long, std::size_t and
 // bool; none for the rest (an enum, a pointer, a char, a float)
 fn value_param_type(t: clang::CXType) -> str? {
-    val sp = type_spelling(t);
+    val sp = cpp_type(t);
     if (strip_const(sp.as_str()) == "size_t" || strip_const(sp.as_str()) == "std::size_t") {
         return "usize";
     }
@@ -5688,7 +5787,7 @@ attach fn handle_class(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str) -> v
     } else if (!tr.destructible) {
         this.line(fmt("    cpp: void* = @compile_error(\"C++'s {} can't be made by Volt (its destructor isn't public): get one from a function that gives it out\"); // the C++ object", S(qs)).as_str());
     } else {
-        this.line(fmt2("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing: make one with {}::new(...)\"); // the C++ object", S(qs), S(vn)).as_str());
+        this.line(fmt2("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing: make one with {}::new(...)\"); // the C++ object", as_shown(qs), S(vn)).as_str());
     }
     this.line("    borrowed: bool = false; // the object is something else's (as_Base made it): not deleted");
     if (maps) {
@@ -6107,7 +6206,7 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
                 continue;
             }
             if (gen.len > 0) {
-                callee = fmt("operator {}", tp_holes(type_spelling(clang::clang_getCursorResultType(*ch)).as_str(), tp));
+                callee = fmt("operator {}", tp_holes(cpp_type(clang::clang_getCursorResultType(*ch)).as_str(), tp));
             } else {
                 callee = fmt("operator {}", canon(clang::clang_getCursorResultType(*ch)));
             }
@@ -6692,7 +6791,7 @@ struct virt {
 
 // a C++ type as C++ spells it anywhere (qualified)
 fn canon(t: clang::CXType) -> std::string {
-    return type_spelling(clang::clang_getCanonicalType(t));
+    return cpp_type(clang::clang_getCanonicalType(t));
 }
 
 // what tells two virtual methods apart: the name, the parameters' types, const and the
@@ -7624,7 +7723,7 @@ attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
     this.line("}");
     // an unscoped enum's names are in the enclosing namespace too (one inside a class: the class's,
     // so only through the enum here: Outer_Mode::Low)
-    val scope = clang::clang_getCursorSemanticParent(c);
+    val scope = scope_of(c);
     val parent = clang::clang_getCursorKind(scope);
     val beside = clang::clang_EnumDecl_isScoped(c) == 0 && parent != clang::CXCursor_ClassDecl && parent != clang::CXCursor_StructDecl;
     if (beside) {
@@ -7656,7 +7755,7 @@ struct unnamed_const {
 
 // an unnamed enum's names, kept for add_enumerators
 attach fn unnamed_enum(this: cpp_gen&, c: clang::CXCursor) -> void {
-    val scope = clang::clang_getCursorSemanticParent(c);
+    val scope = scope_of(c);
     var at: std::string = {};
     var up = scope;
     loop {
@@ -7671,7 +7770,7 @@ attach fn unnamed_enum(this: cpp_gen&, c: clang::CXCursor) -> void {
             break;
         }
         val name = cursor_name(up);
-        // (extern "C" and export blocks have no name, and an inline namespace is its parent's)
+        // (an export block has no name, and an inline namespace is its parent's)
         if (k == clang::CXCursor_Namespace && name.len() > 0 && clang::clang_Cursor_isInlineNamespace(up) == 0) {
             at = fmt2("{}::{}", if (name.as_str() == "std") S("stdcxx") else vname(name.as_str()), move at);
         }
@@ -7685,18 +7784,6 @@ attach fn unnamed_enum(this: cpp_gen&, c: clang::CXCursor) -> void {
         if (clang::clang_getCursorKind(*e) == clang::CXCursor_EnumConstantDecl) {
             val n = cursor_name(*e);
             put(&this.enumerators, { at: copy at, name: vname(n.as_str()), value: enum_value(*e), cpp: fmt2("{}{}", copy cpp, copy n) });
-        }
-    }
-}
-
-// those in an extern "C" block (the rest of one isn't imported)
-attach fn linked_enums(this: cpp_gen&, c: clang::CXCursor) -> void {
-    for (ch&) in children(c).items() {
-        val k = clang::clang_getCursorKind(*ch);
-        if (k == clang::CXCursor_LinkageSpec) {
-            this.linked_enums(*ch);
-        } else if (k == clang::CXCursor_EnumDecl && !this.skip(*ch) && cursor_name(*ch).len() == 0) {
-            this.unnamed_enum(*ch);
         }
     }
 }
@@ -7761,7 +7848,7 @@ fn has_child(c: clang::CXCursor, n: str) -> bool {
 // a namespace's (or the file's) declarations; a module interface's as an importer sees them: the
 // namespaces, and what's in an export block (export namespace geo { ... }, export int f();)
 attach fn kids(this: cpp_gen&, c: clang::CXCursor) -> std::vec<clang::CXCursor> {
-    val all = children(c);
+    val all = decls_in(c);
     if (this.module_file.len() == 0) {
         return all;
     }
@@ -7916,6 +8003,115 @@ attach fn scan(this: cpp_gen&, c: clang::CXCursor, vpath: str) -> void {
     }
 }
 
+// can C++ name what c (a namespace, struct or union) declares: by c's name, or (an anonymous union's or
+// struct's) by its class's?
+fn names_scope(c: clang::CXCursor) -> bool {
+    return cursor_name(c).len() > 0 || clang::clang_Cursor_isAnonymousRecordDecl(c) != 0;
+}
+
+// the tags c declares (prefix: c's own name, "foo::"), each by its qualified name with its keyword; a
+// system header's only at C's own scope, where its struct stat is (none with a module imported: clang has
+// what the module only includes itself among them, which the unit can't name)
+attach fn read_tags(this: cpp_gen&, c: clang::CXCursor, prefix: str, tags: std::map<str, str>&) -> void {
+    for (ch&) in this.kids(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k == clang::CXCursor_Namespace) {
+            if (names_scope(*ch) && !this.skip(*ch)) {
+                this.read_tags(*ch, fmt2("{}{}::", S(prefix), cursor_name(*ch)).as_str(), tags);
+            }
+            continue;
+        }
+        // (a template's specialization, struct less<void>, isn't one of the plain name)
+        val acc = clang::clang_getCXXAccessSpecifier(*ch);
+        if (!is_tag(*ch) || (this.with_modules && this.skip(*ch)) || acc == clang::CX_CXXPrivate || acc == clang::CX_CXXProtected || clang::clang_Cursor_isNull(clang::clang_getSpecializedCursorTemplate(*ch)) == 0) {
+            continue;
+        }
+        var inner = S(prefix); // (an anonymous union's members are its class's)
+        val name = cursor_name(*ch);
+        if (name.len() > 0) {
+            inner.append(name.as_str());
+            val word = if (k == clang::CXCursor_EnumDecl) "enum" else if (k == clang::CXCursor_UnionDecl) "union" else "struct";
+            tags.put(this.c.intern(copy inner), word);
+            inner.append("::");
+        }
+        if (k != clang::CXCursor_EnumDecl && names_scope(*ch) && clang::clang_isCursorDefinition(*ch) != 0 && !this.skip(*ch)) {
+            this.read_tags(*ch, inner.as_str(), tags);
+        }
+    }
+}
+
+// notes the tags a function, variable, field, enumerator or function-like macro that c declares hides
+attach fn read_hidden(this: cpp_gen&, c: clang::CXCursor, prefix: str, tags: std::map<str, str>&) -> void {
+    for (ch&) in decls_in(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k == clang::CXCursor_Namespace || is_tag(*ch)) {
+            if (this.skip(*ch)) {
+                continue;
+            }
+            val name = cursor_name(*ch);
+            if (k != clang::CXCursor_EnumDecl) {
+                if (!names_scope(*ch)) {
+                    continue;
+                }
+                val inner = if (name.len() > 0) fmt2("{}{}::", S(prefix), move name) else S(prefix);
+                this.read_hidden(*ch, inner.as_str(), tags);
+            } else if (clang::clang_EnumDecl_isScoped(*ch) == 0) {
+                for (e&) in children(*ch).items() {
+                    hide(prefix, *e, tags);
+                }
+            }
+        } else if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_VarDecl || k == clang::CXCursor_FieldDecl || (k == clang::CXCursor_MacroDefinition && clang::clang_Cursor_isMacroFunctionLike(*ch) != 0)) {
+            // (a class's member defined out here has the class's scope: partial_ordering::less)
+            if (clang::clang_equalCursors(clang::clang_getCursorSemanticParent(*ch), clang::clang_getCursorLexicalParent(*ch)) != 0) {
+                hide(prefix, *ch, tags);
+            }
+        }
+    }
+}
+
+// by, declared in the scope prefix names, hides the tag of its name there, if there's one
+fn hide(prefix: str, by: clang::CXCursor, tags: std::map<str, str>&) -> void {
+    val name = cursor_name(by);
+    hide_name(if (prefix.len > 0) fmt2("{}{}", S(prefix), move name) else move name, tags);
+}
+
+fn hide_name(name: std::string, tags: std::map<str, str>&) -> void {
+    if (tags.get(name.as_str()) != null && hidden_as(name.as_str()) == null) {
+        val alias = fmt("volt_tag_{}", replace_all(name.as_str(), "::", "__"));
+        put(&hidden_tags, { name: move name, alias: move alias });
+    }
+}
+
+// C library functions and variables a header may name a type of its own like. The unit has the C library
+// through the C++ library's headers, however little of it the import's own header includes, and how
+// much depends on the platform: such a type is always named by its alias
+val C_LIBRARY: str[66] = {
+    "abort", "abs", "access", "alarm", "atof", "atoi", "basename", "brk", "ceil", "clock", "clone",
+    "close", "cos", "daemon", "daylight", "div", "dup", "environ", "exec", "exit", "exp", "floor",
+    "fork", "free", "gamma", "getopt", "index", "kill", "link", "log", "malloc", "nice", "open",
+    "optarg", "pause", "pipe", "poll", "pow", "profil", "raise", "rand", "random", "read", "remove",
+    "rename", "revoke", "rewind", "round", "select", "signal", "sin", "sleep", "sqrt", "stat", "swab",
+    "sync", "syscall", "system", "tan", "time", "timezone", "trunc", "truncate", "unlink", "wait",
+    "write",
+};
+
+// the lines declaring the aliases of the hidden tags among the headers' (root), one an earlier import
+// found hidden with them
+attach fn hide_tags(this: cpp_gen&, root: clang::CXCursor) -> std::vec<std::string> {
+    var tags: std::map<str, str> = {};
+    this.read_tags(root, "", &tags);
+    this.read_hidden(root, "", &tags);
+    for (w) in C_LIBRARY {
+        hide_name(S(w), &tags);
+    }
+    var out: std::vec<std::string> = {};
+    for (h&) in hidden_tags.items() {
+        val word = tags.get(h.name.as_str()) ?? continue;
+        put(&out, fmt3("typedef {} ::{} {};", S(*word), copy h.name, copy h.alias));
+    }
+    return out;
+}
+
 // a function or function template (once, however often it's declared)
 attach fn function(this: cpp_gen&, c: clang::CXCursor) -> void {
     if (!this.first_decl(c) || clang::clang_getCursorAvailability(c) == clang::CXAvailability_NotAvailable) {
@@ -8058,8 +8254,6 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
             }
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enum_decl(*ch);
-        } else if (k == clang::CXCursor_LinkageSpec) {
-            this.linked_enums(*ch);
         } else if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) {
             this.function(*ch);
         } else if (k == clang::CXCursor_MacroDefinition && clang::clang_Cursor_isMacroFunctionLike(*ch) != 0 && clang::clang_Cursor_isMacroBuiltin(*ch) == 0 && this.scope.len() == 0 && !this.skip(*ch)) {
@@ -8674,6 +8868,17 @@ attach fn cpp_args(this: checker&, s: str) -> std::vec<str> {
     return args;
 }
 
+// a line at the top of C++ unit `unit` (an #include, a hidden tag's alias), once
+attach fn cpp_include(this: checker&, line: std::string, unit: u32) -> void {
+    for (i) in 0..this.cpp_includes.len {
+        if (*this.cpp_includes.at(i) == line.as_str() && *this.cpp_include_unit.at(i) == unit) {
+            return;
+        }
+    }
+    put(&this.cpp_includes, this.intern(move line));
+    put(&this.cpp_include_unit, unit);
+}
+
 attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str, ns: u32, standard: str, span: span) -> compile_error!void {
     var std_name = standard;
     if (std_name.len == 0) {
@@ -8739,16 +8944,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         }
         src.append(line.as_str());
         src.push('\n');
-        var have = false;
-        for (i) in 0..this.cpp_includes.len {
-            if (*this.cpp_includes.at(i) == line.as_str() && *this.cpp_include_unit.at(i) == unit) {
-                have = true;
-            }
-        }
-        if (!have) {
-            put(&this.cpp_includes, this.intern(move line));
-            put(&this.cpp_include_unit, unit);
-        }
+        this.cpp_include(move line, unit);
     }
     // CXTranslationUnit_DetailedPreprocessingRecord (the macros) | PrecompiledPreamble |
     // SkipFunctionBodies | CreatePreambleOnFirstParse: the headers' declarations are read once, and
@@ -8797,9 +8993,22 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     g.below17 = below_cpp17(std_name);
     g.below11 = ends_with(std_name, "++98") || ends_with(std_name, "++03");
     g.module_file = move mod_path;
+    for (a&) in args.items() {
+        g.with_modules = g.with_modules || starts_with(*a, "-fmodule-file=");
+    }
     g.export_from = move exp_from;
     g.export_to = move exp_to;
     g.library_roots(headers, &tu);
+    if (this.cpp_ctxs.len == 0) {
+        hidden_tags = {}; // (another program's, in voltc lsp)
+    }
+    for (line&) in g.hide_tags(tu.root()).items() {
+        src.append(line.as_str());
+        src.push('\n');
+        base.append(line.as_str());
+        base.push('\n');
+        this.cpp_include(copy *line, unit);
+    }
     g.inst_src = copy src;
     g.inst_args = copy args;
     g.inst_files = tu.read_files();
@@ -8864,7 +9073,10 @@ attach fn cpp_side(this: checker&, side: std::string, ns: u32, name: str) -> com
     // (kept as long as the items: their string literals point into the tokens)
     put(&this.import_toks, move toks);
     put(&this.cpp_items, bx(move items));
-    return this.collect(*this.cpp_items.at(this.cpp_items.len - 1), ns);
+    this.importing_cpp = true;
+    val r = this.collect(*this.cpp_items.at(this.cpp_items.len - 1), ns);
+    this.importing_cpp = false;
+    return r;
 }
 
 // ---------- C++20 modules ----------
@@ -9941,7 +10153,7 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     for (p&) in ptys.items() {
         mirror_names(p.as_str(), &mnames);
     }
-    mirror_names(type_spelling(rt).as_str(), &mnames);
+    mirror_names(cpp_type(rt).as_str(), &mnames);
     val none = str_views(&mnames);
     val generics = generics_text(&mnames);
     val fname = fmt("volt_cpp_call_{}", unum(n));

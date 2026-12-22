@@ -3919,6 +3919,32 @@ fn cpp_unnamed_enum() {
 }
 
 #[test]
+fn cpp_same_name() {
+    // a struct, class, enum or union and a function, variable, macro or field of one name: both are
+    // imported, the plain name the type's or the function's by where it's used, as C's import has it
+    let e = Env::new("cpp-same-name");
+    let want = "101 7 205\n2 3 true\n4 4 3\n16\n10 5 6 3\n3 6\n1.5 3\n3 5 3\n4 6\n1 4 1\n12\n5 4 1\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_same_name.volt", "--backend", backend]), "voltc run cpp_same_name.volt"), want, "{backend}");
+        if !cfg!(windows) {
+            // (the system's own struct stat and stat())
+            assert_eq!(ok(e.voltc(&["run", "cpp_same_name_unix.volt", "--backend", backend]), "voltc run cpp_same_name_unix.volt"), "5\n", "{backend}");
+        }
+    }
+}
+
+#[test]
+fn cpp_extern_c() {
+    // what's in extern "C" (a block, one in another, in a namespace, on one declaration) is imported as
+    // what's outside is, a C library's own header compiled as C beside it
+    let e = Env::new("cpp-extern-c");
+    let want = "3 12 8\n3 11 12\n4 3 | 2 8 6 | 1.5 1099511627776 122\n4 40 24\n6 9\ntrue true\ntrue true\n12 16\n9\n3 4\n180\n6 0\n0 3\n9 40 70 8\n6 13\n3 1003\n10 1 2 41\n4 6 true\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_extern_c.volt", "--backend", backend]), "voltc run cpp_extern_c.volt"), want, "{backend}");
+    }
+}
+
+#[test]
 fn cpp_variadic() {
     // a function with C's ... takes more than the parameters it names, as C reads each argument; what C
     // would misread is an error, not garbage

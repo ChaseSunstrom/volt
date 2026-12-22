@@ -64,6 +64,8 @@ fn main() -> void {
 | methods, static methods | attached functions: `x.m()`, `T::m()` |
 | functions, function templates | functions, generic functions: `ns::biggest<i32>(a, b)` ([more](#function-templates)) |
 | a function with C's `...` | called with what C takes there: numbers, enums, a string literal or `cstr`, a `T*` or `&x` (an object's address too), a trivially copyable struct (`ns::log(2, "%s: %d", "n", 3)`). A `str`, or a class held by handle passed by value, is an error there |
+| what's in `extern "C" { ... }`, or declared `extern "C"` | the same as what's outside: a C library's own header reads as any other |
+| a type and a function of one name (`struct stat` and `stat()`), or a variable, macro or field | both, as from [C](/volt/interop/c/): `ns::stat` is the type where a type goes and the function where a call does |
 | overloads | the same name, or one named after its parameters when Volt can't tell them apart ([more](#overloads)) |
 | class templates | generic structs (`ns::Box<f64>`) or generic handles (`ns::box<i32>`) ([more](#class-templates)) |
 | a method template | a generic method: `c.cast_to<f64>()`; a class template's (`Bag<T>::one<U>`) is worked out per use |

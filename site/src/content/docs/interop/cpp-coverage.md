@@ -16,6 +16,8 @@ with the way around each.
 | namespaces (an inline one, a library's ABI version, is its parent's) | namespaces |
 | functions, overloads, default arguments | functions, overloads, one overload per default left out |
 | C variadic functions and methods (`int log(int level, const char *f, ...)`) | functions and methods taking more arguments, passed as C passes them |
+| `extern "C"`, around a header, in a namespace, nested, or on one declaration | what it declares, as if it were outside |
+| a struct, class, union or enum with the name of a function, variable, macro or field beside it (`struct stat` and `stat()`) | both, by the one name |
 | overloads Volt can't tell apart (`long` / `long long`, `char` / `signed char`, `get()` / `get() const`) | the first declared by its name, the others named for their parameter types (`which_long_long`, `get_const`) |
 | function templates | generic functions (a defaulted type parameter the arguments don't say is written at the call; an unnamed one is C++'s to fill in) |
 | a trivially copyable class | a struct with C++'s layout |
