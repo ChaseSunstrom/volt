@@ -61,6 +61,22 @@ under compiler-rt's names): the C writes every `f128` operation as a `volt_q_*` 
 operator or cast where the type is native. `--cc -DVOLT_SOFT_F128` takes the soft path anywhere.
 `%` on an `f128` is `std::softfloat`'s, exact, in both backends.
 
+### 32-bit programs
+
+The hosts are 64-bit, but a program for 32-bit Linux builds through C, with a C compiler that makes
+32-bit programs and the settings that tell voltc about it:
+
+```sh
+voltc build app.volt --backend c --cc -m32 --cfg arch=x86 --cfg pointer_bits=32
+CC=arm-linux-gnueabihf-gcc voltc build app.volt --backend c --cfg arch=arm --cfg pointer_bits=32
+```
+
+One without the other is refused: the C says which pointer width it's for. `std` works there with
+glibc or musl, on Linux 5.1 or newer (it makes the kernel's calls with 64-bit times itself), for files
+up to 2 GB. The test suite runs a few programs that way for i386, on a machine whose `cc -m32` works;
+nothing tests ARM or C++ imports there, and C headers that use `__int128` don't compile. Bare metal's
+32-bit CPUs are [`--target`s](/volt/voltc/bare-metal/), through LLVM.
+
 ## LLVM
 
 The LLVM backend generates native code through LLVM's C API, with no C compiler in between (`cc`

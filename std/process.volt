@@ -660,7 +660,11 @@ namespace process {
                 sigemptyset(@cast<void*>(&set));
                 sigaddset(@cast<void*>(&set), 13);
                 var now: std::time::timespec = { sec: 0, nsec: 0 };
-                while (sigtimedwait(@cast<void*>(&set), @cast<void*>(0), &now) < 0 && interrupted()) {}
+                comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+                    while (platform::syscall(421, @cast<void*>(&set), @cast<void*>(0), @cast<void*>(&now), 8) < 0 && interrupted()) {} // rt_sigtimedwait_time64
+                } else {
+                    while (sigtimedwait(@cast<void*>(&set), @cast<void*>(0), &now) < 0 && interrupted()) {}
+                }
             }
             sigprocmask(platform::by_os(2, 3, 3, 0), @cast<void*>(&h.old), @cast<void*>(0)); // SIG_SETMASK
         }

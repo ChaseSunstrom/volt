@@ -2912,6 +2912,12 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     g.type_defs();
     var files: std::vec<c_file> = {};
     var h = S("// volt.h: what every part of the program needs: the runtime prelude, C headers, the types,\n// and the declarations of every function and global\n");
+    // the layouts folded at compile time are only right for a C compiler with the same pointers
+    if (usize_bits == 32) {
+        h.append("#if __SIZEOF_POINTER__ != 4\n#error \"this C is for 32-bit pointers (--cfg pointer_bits=32)\"\n#endif\n");
+    } else {
+        h.append("#if __SIZEOF_POINTER__ != 8\n#error \"this C is for 64-bit pointers (voltc's --cfg pointer_bits=32 makes C for 32-bit ones)\"\n#endif\n");
+    }
     h.append(this.c_first);
     if (!this.opts.release) {
         h.append("#define VOLT_DEBUG_ALLOC 1\n");

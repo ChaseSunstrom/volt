@@ -2072,6 +2072,10 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
         if (msg.contains("ld returned") || msg.contains("linker command failed")) {
             die(fmt("linking {} failed (the linker's errors are above): a C library or extern function may be missing; if not, this is a voltc bug", S(out)));
         }
+        // (the second: the LLVM backend's object, for this machine, and a linker for another)
+        if (msg.contains("\"this C is for ") || msg.contains(" is incompatible with ")) {
+            die(S("the C compiler builds for another CPU or pointer width than voltc does (its error is above): a 32-bit program takes --backend c, a 32-bit C compiler (--cc -m32, or $CC), --cfg arch=x86 (or arm) and --cfg pointer_bits=32"));
+        }
         // (one in the body of a header's inline function, which the import reads past)
         val (place, what) = first_error(msg).split_once(": ") ?? ("", "");
         if (place.contains(".h:")) {

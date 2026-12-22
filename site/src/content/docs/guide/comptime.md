@@ -728,7 +728,8 @@ build still runs on the host, and `std::process::os()` still reports the host. `
 `pointer_bits` also set the compile-time layout (`@sizeof` and `@alignof` at compile time: `x86`
 aligns 8-byte integers and floats to 4), and the LLVM backend, building for the host, refuses a
 type whose layout there differs from the host's: build that arch's code with its `--target`, or
-through C (`--backend c`), whose compiler takes the arch's flags (`--cc -m32`).
+through C (`--backend c`) with a compiler for it (see
+[32-bit programs](/volt/voltc/backends/#32-bit-programs)).
 
 ```volt
 use std::io;

@@ -1,7 +1,7 @@
 // std::net: the network: names (resolve), TCP (listen, connect, streams) and UDP, with timeouts.
 // One file for every system: the socket calls, constants, struct layouts and error numbers that
-// differ are picked with @cfg("os") (Linux, macOS, FreeBSD and Windows, 64-bit), so a program builds
-// unchanged on each.
+// differ are picked with @cfg("os") (Linux, 32-bit too, and 64-bit macOS, FreeBSD and Windows), so a
+// program builds unchanged on each.
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
 namespace net {
@@ -492,9 +492,6 @@ namespace net {
     // resolver (getaddrinfo: the hosts file, DNS, ...)
     <A: std::mem::allocator = std::mem::default_allocator>
     public fn resolve(host: str, port: u16, allocator: A = {}) -> net_error!std::vec<address, A> {
-        comptime if (@cfg("hosted") && !@cfg("pointer_bits", "64")) {
-            @compile_error("std::net: only 64-bit targets for now (addrinfo's layout)");
-        }
         start();
         var hb: u8[256];
         val name = std::fs::c_text(host, hb[..]) catch return net_error::NOT_FOUND;
@@ -512,9 +509,10 @@ namespace net {
             return net_error::NOT_FOUND;
         }
         var out: std::vec<address, A> = { allocator: move allocator };
-        // walk the list: ai_family at 4, ai_addr at 24 (Linux) or 32 (the others, after
-        // ai_canonname), ai_next at 40
-        val at_addr = @cast<usize>(platform::by_os(24, 32, 32, 32));
+        // walk the list: after five 4-byte fields (and padding to a pointer), ai_addr and
+        // ai_canonname (the other way round but on Linux), then ai_next
+        val first = (20 + @sizeof(usize) - 1) / @sizeof(usize) * @sizeof(usize);
+        val at_addr = first + @cast<usize>(platform::by_os(0, 1, 1, 1)) * @sizeof(usize);
         var p = @cast<usize>(list);
         while (p != 0) {
             val sa = *@cast<u8**>(p + at_addr);
@@ -523,7 +521,7 @@ namespace net {
                 a.port = port;
                 out.push(a) catch @panic("out of memory");
             }
-            p = *@cast<usize*>(p + 40);
+            p = *@cast<usize*>(p + first + 2 * @sizeof(usize));
         }
         comptime if (@cfg("os", "windows")) {
             win::freeaddrinfo(list);
@@ -731,7 +729,11 @@ namespace net {
                 tv[0] = us / 1000000;
                 tv[1] = us % 1000000;
             }
-            sys_setsockopt(fd, sol_socket(), platform::by_os(name_posix_linux, name_other, name_other, name_other), @cast<void*>(&tv), 16);
+            var name = platform::by_os(name_posix_linux, name_other, name_other, name_other);
+            comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+                name += 46; // SO_RCVTIMEO_NEW and SO_SNDTIMEO_NEW, whose timeval has 64-bit fields there too
+            }
+            sys_setsockopt(fd, sol_socket(), name, @cast<void*>(&tv), 16);
         }
     }
 }
