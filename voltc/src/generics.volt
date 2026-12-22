@@ -1803,7 +1803,7 @@ attach fn pick_call(this: checker&, name: str, cands: std::vec<u32>&, rp: tval*,
                 }
             }
             if (kept.len == 0 && reasons.len > 0) {
-                put(&kept, copy *reasons.at(0));
+                return this.no_method(span, r.ty, name); // (other types have one of this name)
             }
             reasons = move kept;
         }
