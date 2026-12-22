@@ -78,6 +78,24 @@ pub(crate) fn lex(src: &str) -> Vec<Tok> {
                     i += 1;
                 }
             }
+        } else if b[i..].starts_with(b"@\"") {
+            // Zig's @"a name": whole, as it's written (@"error" isn't the keyword)
+            let s = i;
+            i += 2;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(b.len());
+            out.push(Tok::Id(src[s..i].to_string()));
+        } else if c == b'`' {
+            // Kotlin's and Swift's `a name`: whole too
+            let s = i;
+            i += 1;
+            while i < b.len() && b[i] != b'`' && b[i] != b'\n' {
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            out.push(Tok::Id(src[s..i].to_string()));
         } else if c.is_ascii_alphabetic() || c == b'_' || c == b'@' || c >= 0x80 {
             // a name; one in letters past ASCII (π, naïve, a byte order mark) whole
             let s = i;

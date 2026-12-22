@@ -73,7 +73,15 @@ pub fn import(r: &Req) -> Result<(), String> {
     }
     let lib = r.out.join(format!("lib{name}.a"));
     let mut flags = vec![lib.display().to_string()];
-    flags.extend(["-lpthread", "-ldl", "-lm", "-lstdc++"].map(String::from));
+    // what the runtime needs, as konan.properties' linkerKonanFlags say for each system
+    let libs: &[&str] = if cfg!(target_os = "macos") {
+        &["-lc++", "-lobjc", "-framework", "Foundation"]
+    } else if cfg!(windows) {
+        &["-lstdc++", "-lbcrypt", "-lwinpthread"]
+    } else {
+        &["-lpthread", "-ldl", "-lm", "-lstdc++"]
+    };
+    flags.extend(libs.iter().map(|l| l.to_string()));
     save(r, &Made { volt, flags, deps: files }, &st)
 }
 
@@ -338,6 +346,7 @@ impl Parser {
             return false;
         }
         match c.peek() {
+            Some(Tok::P(p)) if p == ";" => true,
             Some(Tok::Id(w)) if w.starts_with('@') || KEYWORDS.contains(&w.as_str()) => true,
             Some(Tok::Id(w)) if MODIFIERS.contains(&w.as_str()) => Self::modifier_at(c),
             _ => false,
@@ -460,7 +469,7 @@ impl Parser {
                         _ => String::new(),
                     };
                     // its type (read before the declarations): a Volt alias too
-                    if owner.is_none() && !m.private && spellable(&name) {
+                    if owner.is_none() && !m.private && !name.is_empty() {
                         match self.aliases.get(&name).or(self.shadowed.get(&name)).and_then(|t| parse_ty(t, None, &self.aliases)) {
                             Some(t) => self.m.aliases.push((Vec::new(), name, t)),
                             None => self.m.left_out.push(format!("{name} (a typealias of a type Volt can't name)")),
@@ -486,10 +495,6 @@ impl Parser {
             Some(o) => format!("{o}.{}", s.name),
             None => s.name.clone(),
         };
-        if !spellable(&s.name) {
-            self.m.left_out.push(format!("{who} (its name isn't one Volt can spell)"));
-            return false;
-        }
         if owner.is_some() && (s.name == "drop" || s.name == "clone") {
             self.m.left_out.push(format!("{who} (the glue's own name for the handle)"));
             return false;
@@ -565,8 +570,7 @@ impl Parser {
                 // (a vararg's is an array: not the list Volt passes)
                 props.push((name.clone(), if m.vararg { None } else { t.clone() }, is_val, m.private));
             }
-            let pname = if spellable(&name) { name } else { format!("a{n}") };
-            s.params.push((pname, t));
+            s.params.push((name, t));
         }
         spread
     }
@@ -752,8 +756,8 @@ impl Parser {
             self.m.left_out.push(format!("{} (an inner class: one is made by an object of its outer class)", kt.unwrap_or(shown)));
             return;
         }
-        if !spellable(&name) {
-            self.m.left_out.push(format!("{name} (its name isn't one Volt can spell)"));
+        if name.contains('`') {
+            self.m.left_out.push(format!("{name} (a type named in backticks)"));
             return;
         }
         if kw == "interface" {
@@ -801,7 +805,7 @@ impl Parser {
             }
             for (p, t, _, private) in props {
                 if let Some(fields) = &mut self.m.types[self.at[&name]].fields {
-                    fields.push((p.clone(), !private && spellable(&p), t.clone()));
+                    fields.push((p.clone(), !private, t.clone()));
                 }
                 if !private && !fields_only {
                     self.property_method(&name, p, t, false);
@@ -832,11 +836,7 @@ impl Parser {
                 c.skip_group();
             }
             if let Some(vs) = &mut self.m.types[at].variants {
-                if spellable(&n) {
-                    vs.push((n, k));
-                } else {
-                    self.m.types[at].variants = None;
-                }
+                vs.push((n, k));
             }
             k += 1;
             if !c.eat(",") {
@@ -900,14 +900,18 @@ impl Parser {
         Self::skip_expr(c);
         let getter = c.t[s..c.i].windows(2).any(|w| w[0] == Tok::Id("get".into()) && w[1] == Tok::P("(".into())) || value.windows(2).any(|w| w[0] == Tok::Id("get".into()) && w[1] == Tok::P("(".into()));
         let Some(o) = owner else {
-            if !m.private && !is_var && spellable(&name) {
-                if let Some((t, text)) = literal(&tt, &value, &self.aliases) {
+            if m.private {
+                return;
+            }
+            match literal(&tt, &value, &self.aliases).filter(|_| !is_var) {
+                Some((t, text)) => {
                     let vt = match t {
                         Ty::Prim(p) => p.to_string(),
                         _ => "str".to_string(),
                     };
                     self.m.consts.push((Vec::new(), name, vt, text));
                 }
+                None => self.m.left_out.push(format!("{name} (a top-level {})", if is_var { "var" } else { "val that isn't a literal" })),
             }
             return;
         };
@@ -920,11 +924,6 @@ impl Parser {
         let ty = if tt.is_empty() { literal(&[], &value, &self.aliases).map(|l| l.0) } else { parse_ty(&tt, Some(o), &self.aliases) };
         self.property_method(o, name, ty, statics);
     }
-}
-
-/// whether a Kotlin name is one Volt can spell (ASCII letters, digits and _)
-fn spellable(n: &str) -> bool {
-    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !n.as_bytes()[0].is_ascii_digit()
 }
 
 /// Kotlin's source with each string bolt's lexer can't read whole made one it can: a raw one
@@ -1091,7 +1090,8 @@ fn literal(tt: &[Tok], value: &[Tok], aliases: &BTreeMap<String, Vec<Tok>>) -> O
             (format!("{a}.{d}"), ty)
         }
         [Tok::Id(b)] if neg.is_empty() && (b == "true" || b == "false") => (b.clone(), "bool"),
-        [Tok::Str(s)] if neg.is_empty() && !s.contains('$') => return matches!(t, None | Some(Ty::Str)).then(|| (Ty::Str, format!("\"{s}\""))),
+        // (plain_strings left "$" for one that isn't a constant)
+        [Tok::Str(s)] if neg.is_empty() && s != "$" && matches!(t, None | Some(Ty::Str)) => return Some((Ty::Str, super::volt_text(s, false)?)),
         _ => return None,
     };
     let text = format!("{neg}{text}");
@@ -1554,6 +1554,7 @@ impl Lang for Kotlin {
 
 #[cfg(test)]
 mod tests {
+    use super::super::volt_name;
     use super::*;
 
     fn ty(s: &str) -> Option<Ty> {
@@ -1622,6 +1623,20 @@ fun noType(value: Int) = value + 1
         assert!(info(&m, &k, "", "shout").ext, "an extension of String: an attach fn on str");
         assert!(info(&m, &k, "Counter", "new_label").init && info(&m, &k, "Counter", "count").prop);
         assert_eq!(k.packages.iter().collect::<Vec<_>>(), ["geo"]);
+    }
+
+    /// two declarations on a line, and names in backticks or in letters past ASCII
+    #[test]
+    fn import_kotlin_names() {
+        let src = "val a: Int = 1; val b = \"two\"\nval c = \"\\$x \\u0041\"\nclass Pair(val x: Int) { fun one(): Int = 1; fun two(): Int = 2 }\nfun `match`(`in`: Int): Int = 1\nfun größe(): Int = 1\nenum class Kind { `object`, OPEN; fun n(): Int = 1 }\n";
+        let mut p = Parser::default();
+        p.decls(&lex(&plain_strings(src)), None, false);
+        let (m, _) = p.finish();
+        assert_eq!(m.consts.iter().map(|c| format!("{} {}", c.1, c.3)).collect::<Vec<_>>(), ["a 1", "b \"two\"", "c \"$x A\""]);
+        assert_eq!(m.methods["Pair"].iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["x", "new", "one", "two"]);
+        assert_eq!(m.fns.iter().map(|f| volt_name(&f.1.name)).collect::<Vec<_>>(), ["match_", "gr_u00f6_u00dfe"]);
+        assert_eq!(m.types[1].variants, Some(vec![("`object`".into(), 0), ("OPEN".into(), 1)]));
+        assert!(m.left_out.is_empty(), "{:?}", m.left_out);
     }
 
     /// what review found: `::class` and a modifier word in an expression, a private constructor,

@@ -112,6 +112,17 @@ pub enum FnPass {
     Boxed,
 }
 
+/// a type's or trait's own name: Point, of the model's Point or geo::Point
+pub fn base(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// what the model calls module's type (or trait) `name`: the name, or its path when `taken` says
+/// another module's has the name already
+pub fn key_of(module: &[String], name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) { name.to_string() } else { format!("{}::{name}", module.join("::")) }
+}
+
 pub const PRIMS: &[&str] = &["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize", "f32", "f64", "bool"];
 
 pub fn prim(p: &str) -> Option<&'static str> {
@@ -178,13 +189,28 @@ pub struct Sig {
     pub generics: Vec<String>,
     /// type parameters' Send and Sync bounds (Rust's), as Volt's: ("T", "send + sync")
     pub thread_bounds: Vec<(String, String)>,
-    /// an instance's callee in its own language (largest::<i32>), in place of name
+    /// an instance's callee in its own language (largest::<i32>), in place of name; a field's read
+    /// or write is the whole expression ($r its receiver, $a its value: $r.title = $a)
     pub call: Option<String>,
+}
+
+impl Sig {
+    /// a handle's field read or written (Model::fields), not a call
+    pub fn is_field(&self) -> bool {
+        self.call.as_ref().is_some_and(|c| c.contains("$r"))
+    }
+
+    /// what one of the language's std traits gave the type (Rust's Display: to_string)
+    fn std_impl(&self) -> bool {
+        self.src.strip_prefix(&self.name).is_some_and(|r| r.starts_with(" (impl "))
+    }
 }
 
 #[derive(Clone)]
 pub struct TypeDef {
     pub module: Vec<String>,
+    /// what Ty::Named and the model's maps call it: its name, after its module's (geo::Point) when
+    /// another module has a type of that name (base() is the name alone)
     pub name: String,
     pub generic: bool,
     /// a struct's fields (name, visible from outside, type), None for one without named fields
@@ -206,6 +232,7 @@ pub struct TypeDef {
 #[derive(Clone)]
 pub struct TraitDef {
     pub module: Vec<String>,
+    /// its name, or its path, as a TypeDef's
     pub name: String,
     /// its methods, each with whether it has a body there (a Volt type may leave those out)
     pub methods: Vec<(Sig, bool)>,
@@ -240,6 +267,9 @@ pub struct Model {
     pub consts: Vec<(Vec<String>, String, String, String)>,
     /// methods by type name
     pub methods: BTreeMap<String, Vec<Sig>>,
+    /// a type's fields by its name, as x() and set_x(v), for when it's a handle (a plain struct has
+    /// them as they are); a method of its own of the name wins
+    pub fields: BTreeMap<String, Vec<Sig>>,
     pub traits: Vec<TraitDef>,
     /// (type, trait): the types implementing the traits
     pub impls: Vec<(String, String)>,
@@ -302,6 +332,11 @@ pub trait Lang {
     /// import's types too (a plain struct's copy, a handle the function owns, an enum) and slices
     /// of numbers, and takes them back as results; else numbers, bools, chars and text alone
     fn cb_types(&self) -> bool {
+        false
+    }
+    /// whether the language's null is a value of every handle's type (Go's nil, .NET's null), so
+    /// Volt can ask (is_null())
+    fn nulls(&self) -> bool {
         false
     }
     /// whether its shim hands t to a Volt function it calls (a closure's or a trait method's
@@ -477,7 +512,7 @@ impl<'a> Gen<'a> {
             types.insert(d.name.clone(), TypeInfo { def: d.clone(), kind });
         }
         for n in dup {
-            types.remove(&n); // two types of one name in different modules: neither is used
+            types.remove(&n); // two types a language's reader gave one name: neither is used
         }
         // plain structs: every field visible and plain, until nothing changes
         loop {
@@ -524,10 +559,10 @@ impl<'a> Gen<'a> {
                 continue;
             }
             if value_use(m, &e) {
-                err_sets.insert(e.clone(), format!("{e}_error"));
+                err_sets.insert(e.clone(), format!("{}_error", volt_name(base(&e))));
             } else {
                 types.remove(&e);
-                err_sets.insert(e.clone(), e.clone());
+                err_sets.insert(e.clone(), volt_name(base(&e)));
             }
         }
         Gen { colls: false, m, alias: alias.to_string(), lang, types, vec_elems: BTreeSet::new(), elem_types: BTreeSet::new(), keyed: BTreeSet::new(), strs: false, errors: false, shim: String::new(), ext: String::new(), helpers: String::new(), modules: BTreeMap::new(), left_out: Vec::new(), syms: BTreeSet::new(), sigs: BTreeSet::new(), tramps: Vec::new(), fn_handles: Vec::new(), fn_tys: Vec::new(), traits, made_traits: BTreeSet::new(), made_foreign: BTreeSet::new(), block: None, put_string: false, pushes: BTreeMap::new(), err_sets }
@@ -561,15 +596,17 @@ impl<'a> Gen<'a> {
     pub fn volt_path(&self, def: &TypeDef) -> String {
         let mut p = vec![self.alias.clone()];
         p.extend(def.module.iter().map(|m| volt_name(m)));
-        p.push(def.name.clone());
+        p.push(volt_name(base(&def.name)));
         p.join("::")
     }
 
     /// a name for the glue's helpers of a type (a__b__T: `__` keeps module a_b's T apart)
     pub fn mangle(def: &TypeDef) -> String {
-        let mut p = def.module.clone();
-        p.push(def.name.clone());
-        p.join("__")
+        Self::mangle_path(&def.module, &def.name)
+    }
+
+    fn mangle_path(module: &[String], name: &str) -> String {
+        module.iter().map(String::as_str).chain([base(name)]).map(volt_name).collect::<Vec<_>>().join("__")
     }
 
     /// a parameter's Volt name, kept apart from the glue's own locals (o, e, a0...)
@@ -1172,7 +1209,7 @@ impl<'a> Gen<'a> {
         }
         let mut path: Vec<&str> = module.iter().map(String::as_str).collect();
         if let Some(t) = self_ty {
-            path.push(t);
+            path.push(base(t));
         }
         if let Some(tr) = &block {
             path.push(tr);
@@ -1180,12 +1217,12 @@ impl<'a> Gen<'a> {
         path.push(&s.name);
         // an overload gets a symbol of its own
         let mut sym = self.sym(&path);
-        let base = sym.clone();
+        let first = sym.clone();
         for n in 2.. {
             if !self.syms.contains(&sym) {
                 break;
             }
-            sym = format!("{base}_{n}");
+            sym = format!("{first}_{n}");
         }
         let ns = self.shim_ns();
 
@@ -1243,7 +1280,8 @@ impl<'a> Gen<'a> {
         let types: Vec<&str> = params.iter().filter_map(|p| p.1.as_ref()).map(|v| v.param.split_once(": ").map_or(v.param.as_str(), |x| x.1)).collect();
         // (in its module: two modules' fns of one name are different fns)
         // (an attach fn and a free fn of the same types are both Volt's: x.f() and f(x))
-        let key = format!("{}::{what} {} {} ({})", module.join("::"), self_ty.is_some() && s.recv == Recv::None, self_ty.is_none() && self.lang.attach_first(s), types.join(", "));
+        // (two names Volt spells the same, match and match_, are one there too)
+        let key = format!("{}::{} {} {} {} {} ({})", module.join("::"), self_ty.unwrap_or(""), block.as_deref().unwrap_or(""), volt_name(&s.name), self_ty.is_some() && s.recv == Recv::None, self_ty.is_none() && self.lang.attach_first(s), types.join(", "));
         if self.sigs.contains(&key) {
             return Err(format!("{what} (an overload Volt sees as the same as another)"));
         }
@@ -1470,9 +1508,9 @@ impl<'a> Gen<'a> {
         let head = if asynk { format!("async {head}") } else { head };
         write_fn(&head, &lines, "");
         // try_NAME: a panic as an error (not in an attach block: a trait says its fns)
-        if catches && block.is_none() {
+        if catches && block.is_none() && !s.is_field() {
             let vt_err = if vt.ends_with('?') { format!("({vt})") } else { vt.clone() };
-            let named = head.replacen(&format!("fn {}(", volt_name(&s.name)), &format!("fn try_{}(", s.name), 1);
+            let named = head.replacen(&format!("fn {}(", volt_name(&s.name)), &format!("fn {}(", volt_name(&format!("try_{}", s.name))), 1);
             // an enum error's try_ form gives its variants or PANIC: whichever comes (!T)
             let try_set = if fails.is_some() { String::new() } else { err.clone() };
             let try_head = format!("{}-> {try_set}!{vt_err}", named.strip_suffix(&format!("-> {ret_ty}")).unwrap_or(&named));
@@ -1517,15 +1555,18 @@ impl<'a> Gen<'a> {
                 if self.keyed.contains(name) {
                     v.push_str("@attributes([@derive(eq, hash)])\n");
                 }
-                let _ = write!(v, "struct {} {{\n{fields}}}\n", def.name);
+                let _ = write!(v, "struct {} {{\n{fields}}}\n", volt_name(base(&def.name)));
             }
             Kind::Handle => {
                 let drop = self.sym(&[&mg, "drop"]);
                 let n = self.lang.name();
                 v.push_str(&self.thread_attrs(&def));
-                let _ = write!(v, "// a {n} {} (owned: deleting it frees it; lent: a reference into {n}'s value, never freed here)\nstruct {} {{\n    h: void* = null;\n    lent: bool = false;\n}}\n\nattach fn delete(this: {vp}&) -> void {{\n    if (this.h != null && !this.lent) {{\n        {ns}::{drop}(this.h);\n    }}\n    this.h = null;\n}}\n", def.name, def.name);
+                let _ = write!(v, "// a {n} {} (owned: deleting it frees it; lent: a reference into {n}'s value, never freed here)\nstruct {} {{\n    h: void* = null;\n    lent: bool = false;\n}}\n\nattach fn delete(this: {vp}&) -> void {{\n    if (this.h != null && !this.lent) {{\n        {ns}::{drop}(this.h);\n    }}\n    this.h = null;\n}}\n", base(&def.name), volt_name(base(&def.name)));
                 let decl = self.ext_fn(&drop, &["h: void*".to_string()], "void");
                 self.ext.push_str(&decl);
+                // (a method of its own named drop or clone gets another symbol)
+                self.syms.insert(drop.clone());
+                self.syms.insert(self.sym(&[&mg, "clone"]));
                 if def.clone {
                     let cl = self.sym(&[&mg, "clone"]);
                     let _ = write!(v, "\nattach fn copy(this: {vp}&) -> {vp} {{\n    if (this.h == null) {{\n        return {{}};\n    }}\n    return {{ h: {ns}::{cl}(this.h) }};\n}}\n");
@@ -1533,9 +1574,13 @@ impl<'a> Gen<'a> {
                     self.ext.push_str(&decl);
                 }
                 let _ = write!(self.helpers, "    fn own_{mg}(h: void*) -> {vp} {{\n        return {{ h: h }};\n    }}\n\n    fn lend_{mg}(h: void*) -> {vp} {{\n        return {{ h: h, lent: true }};\n    }}\n");
+                let own = |n: &str| self.m.methods.get(name).is_some_and(|ms| ms.iter().any(|s| volt_name(&s.name) == n));
+                if self.lang.nulls() && !own("is_null") {
+                    let _ = write!(v, "\nattach fn is_null(this: {vp}&) -> bool {{\n    return this.h == null;\n}}\n");
+                }
                 // the other side's values of one of its traits: passed where it takes one as they are
-                if self.lang.cb_types() && def.name.starts_with("dyn_") {
-                    let _ = write!(v, "\n// {n}'s own value, where {n} takes a {}\nattach fn foreign_value(this: {vp}&) -> void* {{\n    return this.h;\n}}\n", &def.name["dyn_".len()..]);
+                if self.lang.cb_types() && base(&def.name).starts_with("dyn_") {
+                    let _ = write!(v, "\n// {n}'s own value, where {n} takes a {}\nattach fn foreign_value(this: {vp}&) -> void* {{\n    return this.h;\n}}\n", &base(&def.name)["dyn_".len()..]);
                 }
             }
             Kind::Enum => {
@@ -1547,7 +1592,7 @@ impl<'a> Gen<'a> {
                 if self.keyed.contains(name) {
                     v.push_str("@attributes([@derive(eq, hash)])\n");
                 }
-                let _ = write!(v, "enum {}: i64 {{\n{body}}}\n", def.name);
+                let _ = write!(v, "enum {}: i64 {{\n{body}}}\n", volt_name(base(&def.name)));
                 let mut tag = format!("    fn tag_{mg}(x: {vp}) -> i64 {{\n        match (x) {{\n");
                 let mut of = format!("    fn of_{mg}(x: i64) -> {vp} {{\n");
                 for (n, x) in &vs {
@@ -1674,15 +1719,13 @@ impl<'a> Gen<'a> {
     pub fn trait_path(&self, t: &TraitDef) -> String {
         let mut p = vec![self.alias.clone()];
         p.extend(t.module.iter().map(|m| volt_name(m)));
-        p.push(t.name.clone());
+        p.push(volt_name(base(&t.name)));
         p.join("::")
     }
 
     /// a name for the glue's helpers of a trait
     pub fn trait_mangle(t: &TraitDef) -> String {
-        let mut p = t.module.clone();
-        p.push(t.name.clone());
-        p.join("__")
+        Self::mangle_path(&t.module, &t.name)
     }
 
     /// a trait method's result, as Volt's trait spells it: numbers, bool, char as u32, text as
@@ -1971,7 +2014,7 @@ impl<'a> Gen<'a> {
         let (vt, mg) = (self.trait_path(&td), Self::trait_mangle(&td));
         let glue = self.lang.trait_glue(self, &td, &ms).ok_or_else(|| format!("trait {name}"))?;
         self.shim.push_str(&glue);
-        let mut decl = format!("// {} trait {}: Volt's types attaching it pass where {} takes one\ntrait {name} {{\n", self.lang.name(), td.name, self.lang.name());
+        let mut decl = format!("// {} trait {}: Volt's types attaching it pass where {} takes one\ntrait {} {{\n", self.lang.name(), base(name), self.lang.name(), volt_name(base(name)));
         let mut fields = "        drop: void* = null;\n".to_string();
         let mut fill = String::new();
         let mut h = String::new();
@@ -2016,9 +2059,9 @@ impl<'a> Gen<'a> {
                 tmpl.replace("$c", &call)
             };
             let body: String = pre.iter().map(|l| format!("{l}\n        ")).collect::<String>() + &body;
-            let _ = write!(h, "\n    <T: {vt}>\n    extern \"C\" fn t_{mg}_{}({}) -> {rt} {{\n        {body}\n    }}\n", s.name, tps.join(", "));
-            let _ = writeln!(fields, "        m_{}: void* = null;", s.name);
-            let set = format!("t.m_{} = @cast<void*>(t_{mg}_{}<T>);", s.name, s.name);
+            let _ = write!(h, "\n    <T: {vt}>\n    extern \"C\" fn t_{mg}_{vn}({}) -> {rt} {{\n        {body}\n    }}\n", tps.join(", "));
+            let _ = writeln!(fields, "        m_{vn}: void* = null;");
+            let set = format!("t.m_{vn} = @cast<void*>(t_{mg}_{vn}<T>);");
             if *provided {
                 // (a trait union's entry is always there: it asks the member it holds)
                 let _ = writeln!(fill, "        comptime match (@typeinfo(T).kind) {{\n            .TRAIT_UNION(u) => {{\n                {set}\n            }},\n            default => {{\n                comptime if (@has_method(T, \"{vn}\")) {{\n                    {set}\n                }}\n            }},\n        }}");
@@ -2043,7 +2086,7 @@ impl<'a> Gen<'a> {
             return Err(format!("trait {name} ({why})"));
         }
         let tps = if td.params.is_empty() { String::new() } else { format!("<{}>\n", td.params.iter().map(|p| format!("{p}: type")).collect::<Vec<_>>().join(", ")) };
-        let mut decl = format!("// {} trait {}: the {}'s types attach it\n{tps}trait {name} {{\n", self.lang.name(), td.name, self.lang.name());
+        let mut decl = format!("// {} trait {}: the {}'s types attach it\n{tps}trait {} {{\n", self.lang.name(), base(name), self.lang.name(), volt_name(base(name)));
         for (s, provided) in &td.methods {
             let callable = s.skip.is_none() && s.generics.is_empty() && matches!(s.recv, Recv::Ref | Recv::Mut);
             // (a parameter of a type parameter: text there is str, not the instance's std::string)
@@ -2270,8 +2313,9 @@ impl<'a> Gen<'a> {
         let mut a = Vec::new();
         // (an instance of a generic type, Stack<i32>, as its type is: its items are numbers, strings
         // and the crate's own types)
-        let base = def.rust_name.as_deref().and_then(|r| r.split('<').next()).unwrap_or(&def.name);
-        if let Some(&[send, sync]) = self.m.threads.get(&def.name).or_else(|| self.m.threads.get(base)) {
+        let own = def.rust_name.as_deref().and_then(|r| r.split('<').next()).unwrap_or(base(&def.name));
+        let generic = def.name.replacen(base(&def.name), own, 1);
+        if let Some(&[send, sync]) = self.m.threads.get(&def.name).or_else(|| self.m.threads.get(&generic)) {
             for (has, yes, no) in [(send, "@send", "@not_send"), (sync, "@sync", "@not_sync")] {
                 match has {
                     Some(true) => a.push(yes),
@@ -2308,7 +2352,7 @@ impl<'a> Gen<'a> {
         let rt = self.generic_ty(&ret, true).ok_or_else(unnamed)?;
         let mut path: Vec<String> = module.to_vec();
         if let Some(t) = self_ty {
-            path.push(t.to_string());
+            path.push(base(t).to_string());
         }
         path.push(s.name.clone());
         let path = path.join("::");
@@ -2328,7 +2372,7 @@ impl<'a> Gen<'a> {
             self.errors = true;
             let err = format!("{}::{}_error", self.alias, self.lang.short());
             let rt_err = if rt.starts_with(&err) { rt.clone() } else { format!("{err}!{}", if rt.ends_with('?') { format!("({rt})") } else { rt.clone() }) };
-            f.push_str(&format!("\n<{}>\n@attributes([@rust_generic(\"{path}\")])\n{kw} try_{}({}) -> {rt_err} {{\n", tps.join(", "), s.name, ps.join(", ")));
+            f.push_str(&format!("\n<{}>\n@attributes([@rust_generic(\"{path}\")])\n{kw} {}({}) -> {rt_err} {{\n", tps.join(", "), volt_name(&format!("try_{}", s.name)), ps.join(", ")));
             f.push_str(&format!("    @panic(\"{}'s instance for these types isn't built\");\n}}\n", path));
         }
         Ok(f)
@@ -2436,7 +2480,14 @@ impl<'a> Gen<'a> {
         }
         for n in &names {
             let module = self.types[n].def.module.clone();
-            for s in self.m.methods.get(n).cloned().unwrap_or_default() {
+            let mut methods = self.m.methods.get(n).cloned().unwrap_or_default();
+            if self.types[n].kind == Kind::Handle {
+                let mut have: BTreeSet<String> = methods.iter().map(|s| s.name.clone()).collect();
+                let mine = self.m.impls.iter().filter(|(ty, _)| ty == n).map(|(_, tr)| tr);
+                have.extend(mine.chain(self.m.trait_insts.iter().filter(|i| i.ty == *n).map(|i| &i.tr)).filter_map(|tr| self.traits.get(tr)).flat_map(|t| &t.methods).map(|(s, _)| s.name.clone()));
+                methods.extend(self.m.fields.get(n).iter().flat_map(|fs| fs.iter()).filter(|s| !have.contains(&s.name)).cloned());
+            }
+            for s in methods {
                 match self.function(&module, &s, Some(n)) {
                     Ok(f) => self.modules.entry(module.clone()).or_default().push_str(&format!("\n{f}")),
                     Err(why) => self.left_out.push(why),
@@ -2473,9 +2524,9 @@ impl<'a> Gen<'a> {
             } else if t.generic {
                 // a type per instance a program names (TYPE__ARGS, made as voltc asks for it)
                 let mut path = t.module.clone();
-                path.push(t.name.clone());
+                path.push(base(&t.name).to_string());
                 let tps: Vec<String> = t.params.iter().map(|g| generic_param(g)).collect();
-                let d = format!("// {}: {} (generic: a type per instance a program names)\n<{}>\n@attributes([@rust_generic(\"{}\")])\nstruct {} {{\n}}\n", self.lang.name(), t.name, tps.join(", "), path.join("::"), volt_name(&t.name));
+                let d = format!("// {}: {} (generic: a type per instance a program names)\n<{}>\n@attributes([@rust_generic(\"{}\")])\nstruct {} {{\n}}\n", self.lang.name(), base(&t.name), tps.join(", "), path.join("::"), volt_name(base(&t.name)));
                 self.modules.entry(t.module.clone()).or_default().push_str(&format!("\n{d}"));
             }
         }
@@ -2619,8 +2670,8 @@ pub fn volt_ty(v: &str, alias: &str, types: &BTreeMap<String, Vec<String>>) -> O
     let local = v.strip_prefix(alias)?.strip_prefix("::")?;
     let segs: Vec<&str> = local.split("::").collect();
     let (name, module) = segs.split_last()?;
-    let tm = types.get(*name)?;
-    (tm.iter().map(|m| volt_name(m)).collect::<Vec<_>>() == module.iter().map(|m| m.to_string()).collect::<Vec<_>>()).then(|| Ty::Named(name.to_string()))
+    let is = |(key, tm): &(&String, &Vec<String>)| volt_name(base(key)) == *name && tm.iter().map(|m| volt_name(m)).eq(module.iter().map(|m| m.to_string()));
+    types.iter().find(is).map(|(key, _)| Ty::Named(key.clone()))
 }
 
 /// t with its type parameters replaced (and a generic type, "type NAME", by its instance)
@@ -2708,7 +2759,8 @@ fn value_use(m: &Model, name: &str) -> bool {
             _ => false,
         }
     }
-    if m.methods.get(name).is_some_and(|ms| !ms.is_empty()) {
+    // (what a std impl gave it doesn't count: every error has Display's to_string)
+    if m.methods.get(name).is_some_and(|ms| ms.iter().any(|s| !s.std_impl())) {
         return true;
     }
     let sigs = m.fns.iter().map(|(_, s)| s).chain(m.methods.values().flatten()).chain(m.traits.iter().flat_map(|t| t.methods.iter().map(|(s, _)| s)));

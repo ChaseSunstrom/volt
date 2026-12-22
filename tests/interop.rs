@@ -785,7 +785,7 @@ fn bindings_shapes() {
             assert_eq!(ok(o, "client_shapes.kt"), format!("checked true OVERDRAWN\nlimit true OVERDRAWN\nsign positive not positive\n{SHAPES_OUT}{tail}"), "client_shapes.kt ({backend})");
         }
     }
-    // the TypeScript types: checked by tsc when it's installed, else parsed (node 23.2+ strips them)
+    // the TypeScript types: checked by tsc when it's installed, else parsed (node 22.13+ strips them)
     if Command::new("tsc").arg("--version").output().is_ok_and(|o| o.status.success()) {
         ok(Command::new("tsc").args(["--noEmit", "--strict", "--target", "es2022", "shapelib.d.ts"]).current_dir(&e.dir).output().unwrap(), "tsc shapelib.d.ts");
     } else if node_include().is_some() {
@@ -1590,7 +1590,7 @@ fn js_direct() {
     let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
     let jsc = Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success());
     if !strips || !jsc {
-        eprintln!("node 23.2+ or JavaScriptCore isn't installed: skipping use js");
+        eprintln!("node 22.13+ or JavaScriptCore isn't installed: skipping use js");
         return;
     }
     let e = Env::new("js_direct");
@@ -3247,4 +3247,107 @@ fn libraries_link_after_archives() {
         ok(o, &format!("{name} build with --as-needed"));
         assert_eq!(ok(Command::new(&exe).output().unwrap(), &format!("{name}'s program")), "42\n");
     }
+}
+
+/// tests/interop/inventory/LANG: a small library of the everyday kind in one of the languages `use`
+/// imports, with what Volt can't take as it is: names that are its keywords or not ASCII (or the
+/// language's own quoted ones), two types of one name in two modules, text past ASCII and with a NUL
+/// in it. Run on both backends, with $VAR set to each tool of `set`
+fn inventory(lang: &str, args: &[&str], set: &[(&str, &Path)]) {
+    let e = Env::new(&format!("inventory-{lang}"));
+    let dir = e.dir.join("inv");
+    copy_dir(&Path::new(ROOT).join("tests/interop/inventory").join(lang), &dir);
+    let src = std::fs::read_to_string(dir.join("main.volt")).unwrap();
+    let want: String = src.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| format!("{l}\n")).collect();
+    for backend in ["c", "llvm"] {
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").args(args).args(["--backend", backend, "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std"));
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        c.envs(set.iter().copied());
+        assert_eq!(ok(c.output().unwrap(), "voltc run"), want, "use {lang} ({backend})");
+    }
+}
+
+#[test]
+fn inventory_rust() {
+    inventory("rust", &["--leak-check"], &[("RUSTUP_TOOLCHAIN", Path::new(&rust_toolchain()))]);
+}
+
+#[test]
+fn inventory_zig() {
+    let Some(zig) = zig() else {
+        eprintln!("zig isn't installed: skipping use zig");
+        return;
+    };
+    inventory("zig", &["--leak-check"], &[("ZIG", &zig)]);
+}
+
+/// (its module replaces another with a directory, and has a package of its own)
+#[test]
+fn inventory_go() {
+    let Some(go) = local_tool("go", "version").filter(|_| !cfg!(all(windows, target_arch = "aarch64"))) else {
+        eprintln!("go isn't installed (or is on Windows arm64, see go_direct): skipping use go");
+        return;
+    };
+    inventory("go", &[], &[("GO", &go)]);
+}
+
+#[test]
+fn inventory_java() {
+    let Some(bin) = jdk_bin() else {
+        eprintln!("there's no JDK 22 or later: skipping use java");
+        return;
+    };
+    // javac on the PATH is found there; else the JDK this found
+    match bin.parent().filter(|h| !h.as_os_str().is_empty()) {
+        Some(home) => inventory("java", &[], &[("JAVA_HOME", home)]),
+        None => inventory("java", &[], &[]),
+    }
+}
+
+#[test]
+fn inventory_dotnet() {
+    let Some(dotnet) = local_tool("dotnet", "--version") else {
+        eprintln!("dotnet isn't installed: skipping use dotnet");
+        return;
+    };
+    inventory("dotnet", &[], &[("DOTNET", &dotnet)]);
+}
+
+#[test]
+fn inventory_python() {
+    if !Command::new("python3-config").arg("--includes").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("Python's development files aren't installed: skipping use python");
+        return;
+    }
+    inventory("python", &[], &[]);
+}
+
+#[test]
+fn inventory_js() {
+    let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
+    let jsc = Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success());
+    if !strips || !jsc {
+        eprintln!("node 22.13+ or JavaScriptCore isn't installed: skipping use js");
+        return;
+    }
+    inventory("js", &[], &[]);
+}
+
+#[test]
+fn inventory_kotlin() {
+    let Some(kotlinc) = local_tool("kotlinc-native", "-version") else {
+        eprintln!("kotlinc-native isn't installed: skipping use kotlin");
+        return;
+    };
+    inventory("kotlin", &[], &[("KOTLINC_NATIVE", &kotlinc)]);
+}
+
+#[test]
+fn inventory_swift() {
+    let Some(swiftc) = local_tool("swiftc", "--version") else {
+        eprintln!("swiftc isn't installed: skipping use swift");
+        return;
+    };
+    inventory("swift", &[], &[("SWIFTC", &swiftc)]);
 }

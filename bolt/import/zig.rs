@@ -14,17 +14,22 @@
 //   <n: usize>; @TypeOf(x) is T_x); fn Name(comptime T: type) type { return struct {..}; } -> a
 //   generic Volt struct. Zig builds an instance per one a program uses (voltc asks for them)
 //   a struct whose fields are all plain -> a Volt struct, by value; any other struct -> an owned
-//   handle (made with Volt's allocator; delete calls its deinit, when it has one, and frees it)
+//   handle (made with Volt's allocator; delete calls its deinit, when it has one, and frees it; a
+//   field f is f() and, a number, set_f(v))
 //   an enum -> a Volt enum with the same values; a packed struct as any struct (u3 fields in a u8)
 //   a union -> an owned handle with a maker per field (U::f(v)); union(enum)'s tag() and as_f()
 //   reads, a bare union's f() reads and set_f(v)
 //   an opaque type -> a handle Volt borrows from pointers to it (never freed by Volt)
+//   pub const T = other.T, pub const f = @import("x.zig").f (a type, fn, const or namespace another
+//   container has, public there or not) -> that one, under this name; a type inside a type ->
+//   Outer_Inner
 //   an extern fn of C's calling convention -> Volt's extern "C" fn when its types are numbers, else
 //   through the shim when they're pointers to opaque types or extern structs, or its convention is
 //   a platform's (Zig's own and uncallable ones are left out)
-use super::glue::{ident, number, prim, substitute, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
+use super::glue::{base, ident, key_of, number, prim, substitute, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use crate::foreign::{int_value, lex, toks_line, Cur, Tok};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -55,11 +60,12 @@ pub fn import(r: &Req) -> Result<(), String> {
     }
 
     let mut w = Walker::default();
-    w.file(&file, &[]);
+    w.file(&file);
     let model = w.model();
     let shim_file = r.out.join("shim.zig");
     let lib_file = r.out.join(format!("libvolt_import_{}.a", r.alias));
     let zig = std::env::var("ZIG").unwrap_or_else(|_| "zig".into());
+    super::runs("zig", &zig, "version", "install Zig, or set $ZIG to the zig to use")?;
     let mode = if r.release { "ReleaseSafe" } else { "Debug" };
     // the shim with these instances, built: its Volt side, or zig's errors
     let build = |lines: &[String], skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
@@ -114,7 +120,16 @@ struct Walker {
     m: Model,
     /// types with a deinit method, and whether it takes an allocator
     deinit: std::collections::BTreeMap<String, bool>,
-    seen: BTreeSet<PathBuf>,
+    /// methods (type, name) whose body frees something: one of those that takes self by value may
+    /// well end it
+    ends: BTreeSet<(String, String)>,
+    /// what each container (a file, a type's body) declares, by its id, read when it's first asked
+    /// for: where a name in a signature leads
+    scopes: RefCell<BTreeMap<String, Scope>>,
+    /// the model's name of each type Volt gets, by its container's id
+    keys: BTreeMap<String, String>,
+    /// the namespaces walked (by their ids)
+    seen: BTreeSet<String>,
     /// opaque types and extern structs, by name
     opaques: BTreeSet<String>,
     extern_structs: BTreeSet<String>,
@@ -125,9 +140,314 @@ struct Walker {
     unions: BTreeMap<String, (bool, Vec<(String, Option<Ty>)>)>,
 }
 
+/// a container's declarations: a file's, or a struct's, enum's, union's or opaque's
+struct Scope {
+    /// the container it's in ("": a file's)
+    up: String,
+    dir: PathBuf,
+    /// the words before its body ([extern] struct, union(enum)); none for a file
+    head: Vec<Tok>,
+    body: Vec<Tok>,
+    consts: BTreeMap<String, (Vec<Tok>, Vec<Tok>)>,
+    fns: BTreeMap<String, (Vec<Tok>, Option<Vec<Tok>>)>,
+    /// a type (it has fields, or is an enum, a union or opaque), not a namespace
+    is_type: bool,
+}
+
+/// what a name leads to: a type or a namespace by its container's id, a fn, or a const of some
+/// other value, by the container that declares it
+enum Found {
+    Type(String),
+    Space(String),
+    Fn(String, String),
+    Val(String, String),
+}
+
+/// one declaration of a container (a field is read elsewhere: fields_in)
+enum Item<'a> {
+    /// quals: what's between pub and fn (export, extern "c")
+    Fn { public: bool, quals: &'a [Tok], head: &'a [Tok], body: Option<&'a [Tok]> },
+    Const { public: bool, is_var: bool, name: String, ty: &'a [Tok], value: &'a [Tok] },
+}
+
+/// how types are read where they're written: the type they're in (its name is Self), the type
+/// parameters in scope, and where other names lead (none: a name is a type of that name)
+#[derive(Clone, Copy, Default)]
+struct Env<'a> {
+    owner: Option<&'a str>,
+    gens: &'a [String],
+    find: Option<&'a dyn Fn(&[&str]) -> Option<Ty>>,
+}
+
+/// a type's place: its Volt name's module, the name and its path inside the module in Zig (Outer.Inner)
+struct Owner {
+    /// what the model calls it
+    key: String,
+    /// Zig's path of it in its module, where that isn't its name
+    zig: String,
+}
+
+/// whether t is a dotted path (geo.Point), and its names
+fn dotted(t: &[Tok]) -> Option<Vec<String>> {
+    if t.is_empty() || t.len() % 2 == 0 {
+        return None;
+    }
+    let names: Vec<String> = t.iter().step_by(2).filter_map(|x| if let Tok::Id(n) = x { Some(n.clone()) } else { None }).collect();
+    (names.len() == t.len() / 2 + 1 && t.iter().skip(1).step_by(2).all(|x| *x == Tok::P(".".into()))).then_some(names)
+}
+
+/// a container's body in a const's value: the words before it, and it
+fn container_of(value: &[Tok]) -> Option<(&[Tok], &[Tok])> {
+    let o = value.iter().position(|x| *x == Tok::P("{".into()))?;
+    let head = &value[..o];
+    if !head.iter().any(|x| matches!(x, Tok::Id(w) if ["struct", "enum", "union", "opaque"].contains(&w.as_str()))) || !matches!(head.first(), Some(Tok::Id(w)) if ["extern", "packed", "struct", "enum", "union", "opaque"].contains(&w.as_str())) {
+        return None;
+    }
+    let mut c = Cur { t: value, i: o };
+    c.skip_group();
+    // (anything after it: a value of the type, struct { .. }{ .. }, not the type)
+    (c.i == value.len()).then(|| (head, &value[o + 1..c.i - 1]))
+}
+
+/// a container's declarations, in order
+fn items(t: &[Tok]) -> Vec<Item<'_>> {
+    let mut out = Vec::new();
+    let mut c = Cur { t, i: 0 };
+    while c.i < t.len() {
+        let start = c.i;
+        let public = c.eat("pub");
+        // past qualifiers
+        let q = c.i;
+        while c.is_id("export") || c.is_id("inline") || c.is_id("noinline") || c.is_id("extern") || matches!(c.peek(), Some(Tok::Str(_))) {
+            c.i += 1;
+        }
+        let quals = &t[q..c.i];
+        if c.is_id("fn") {
+            let s = c.i;
+            // the signature up to its body (an error{...} set in it isn't the body)
+            while c.i < t.len() && !c.is(";") {
+                if c.is("(") || (c.is("{") && c.i > 0 && (t[c.i - 1] == Tok::Id("error".into()) || t[c.i - 1] == Tok::Id("struct".into()))) {
+                    c.skip_group();
+                    continue;
+                }
+                if c.is("{") {
+                    break;
+                }
+                c.i += 1;
+            }
+            let head = &t[s..c.i];
+            let at = c.i;
+            let body = if c.is("{") {
+                c.skip_group();
+                Some(&t[at + 1..(c.i - 1).max(at + 1)])
+            } else {
+                c.i += 1;
+                None
+            };
+            out.push(Item::Fn { public, quals, head, body });
+            continue;
+        }
+        if c.is_id("const") || c.is_id("var") {
+            let is_var = c.is_id("var");
+            c.i += 1;
+            let Some(name) = c.id() else {
+                skip_decl(&mut c);
+                continue;
+            };
+            let ts = c.i;
+            while c.i < t.len() && !c.is("=") && !c.is(";") {
+                c.i += 1;
+            }
+            let ty = if c.i > ts && t[ts] == Tok::P(":".into()) { &t[ts + 1..c.i] } else { &t[ts..ts] };
+            if !c.eat("=") {
+                skip_decl(&mut c);
+                continue;
+            }
+            let vs = c.i;
+            skip_decl(&mut c);
+            out.push(Item::Const { public, is_var, name, ty, value: &t[vs..c.i.saturating_sub(1).max(vs)] });
+            continue;
+        }
+        if c.is_id("test") || c.is_id("comptime") || c.is_id("usingnamespace") {
+            skip_decl(&mut c);
+            continue;
+        }
+        // a field (name: Type [= default],)
+        if c.i == start {
+            c.i += 1;
+        }
+        while c.i < t.len() && !c.is(",") && !c.is(";") {
+            if c.is("(") || c.is("{") || c.is("[") {
+                c.skip_group();
+                continue;
+            }
+            c.i += 1;
+        }
+        c.i += 1;
+    }
+    out
+}
+
+/// t with the types it names (by their containers' ids) as the model calls them, or none when one
+/// isn't public
+fn renamed(t: &Ty, keys: &BTreeMap<String, String>) -> Option<Ty> {
+    let go = |t: &Ty| renamed(t, keys).map(Box::new);
+    Some(match t {
+        Ty::Named(n) => Ty::Named(keys.get(n)?.clone()),
+        Ty::Opt(x) => Ty::Opt(go(x)?),
+        Ty::Res(x) => Ty::Res(go(x)?),
+        Ty::Vec(x) => Ty::Vec(go(x)?),
+        Ty::Slice(x, m) => Ty::Slice(go(x)?, *m),
+        Ty::Ref(x, m) => Ty::Ref(go(x)?, *m),
+        Ty::Ptr(x, m) => Ty::Ptr(go(x)?, *m),
+        Ty::Array(x, n) => Ty::Array(go(x)?, *n),
+        Ty::Map(k, v) => Ty::Map(go(k)?, go(v)?),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(|(n, e)| renamed(e, keys).map(|e| (n.clone(), e))).collect::<Option<_>>()?),
+        x => x.clone(),
+    })
+}
+
 impl Walker {
-    fn model(&self) -> Model {
-        let mut m = Model { fns: self.m.fns.clone(), types: self.m.types.clone(), consts: self.m.consts.clone(), methods: self.m.methods.clone(), left_out: self.m.left_out.clone(), ..Model::default() };
+    /// container `id`'s declarations, read from its tokens
+    fn open(&self, id: &str, up: &str, dir: &Path, head: &[Tok], body: &[Tok]) {
+        if self.scopes.borrow().contains_key(id) {
+            return;
+        }
+        let kind = |w: &str| head.iter().any(|x| *x == Tok::Id(w.into()));
+        let mut s = Scope { up: up.to_string(), dir: dir.to_path_buf(), head: head.to_vec(), body: body.to_vec(), consts: BTreeMap::new(), fns: BTreeMap::new(), is_type: kind("enum") || kind("union") || kind("opaque") || !fields_in(body, Env::default(), false).is_empty() };
+        for it in items(body) {
+            match it {
+                Item::Fn { head, body, .. } => {
+                    if let Some(Tok::Id(n)) = head.get(1) {
+                        s.fns.insert(n.clone(), (head.to_vec(), body.map(<[Tok]>::to_vec)));
+                    }
+                }
+                Item::Const { name, ty, value, is_var: false, .. } => {
+                    s.consts.insert(name, (ty.to_vec(), value.to_vec()));
+                }
+                Item::Const { .. } => {}
+            }
+        }
+        self.scopes.borrow_mut().insert(id.to_string(), s);
+    }
+
+    /// a file's id, its declarations read; none when there's no such file
+    fn open_file(&self, path: &Path) -> Option<String> {
+        let path = super::canonicalize(path).unwrap_or(path.to_path_buf());
+        let id = path.display().to_string();
+        if !self.scopes.borrow().contains_key(&id) {
+            let text = std::fs::read_to_string(&path).ok()?;
+            self.open(&id, "", path.parent().unwrap_or(Path::new(".")), &[], &lex(&text));
+        }
+        Some(id)
+    }
+
+    /// where a dotted name written in container `scope` leads: looked up there, then in the
+    /// containers around it
+    fn find(&self, scope: &str, segs: &[String], depth: usize) -> Option<Found> {
+        let first = segs.first()?;
+        let mut at = scope.to_string();
+        while !at.is_empty() {
+            let (has, up) = {
+                let all = self.scopes.borrow();
+                let s = all.get(&at)?;
+                (s.consts.contains_key(first) || s.fns.contains_key(first), s.up.clone())
+            };
+            if has {
+                return self.member(&at, segs, depth);
+            }
+            at = up;
+        }
+        None
+    }
+
+    /// the same, its first name one of container `scope`'s own
+    fn member(&self, scope: &str, segs: &[String], depth: usize) -> Option<Found> {
+        // (a const naming itself, in a ring)
+        if depth > 64 {
+            return None;
+        }
+        let (name, rest) = segs.split_first()?;
+        let (value, dir) = {
+            let all = self.scopes.borrow();
+            let s = all.get(scope)?;
+            if s.fns.contains_key(name) {
+                return rest.is_empty().then(|| Found::Fn(scope.to_string(), name.clone()));
+            }
+            (s.consts.get(name)?.1.clone(), s.dir.clone())
+        };
+        // the container itself, or what the rest of the path names in it
+        let inside = |id: String, rest: &[String]| {
+            if !rest.is_empty() {
+                return self.member(&id, rest, depth + 1);
+            }
+            let is_type = self.scopes.borrow().get(&id)?.is_type;
+            Some(if is_type { Found::Type(id) } else { Found::Space(id) })
+        };
+        match &value[..] {
+            // @import("x.zig"), and .A.B after it
+            [Tok::Id(i), Tok::P(o), Tok::Str(f), Tok::P(c), more @ ..] if i == "@import" && o == "(" && c == ")" && f.ends_with(".zig") => {
+                let mut path = match more {
+                    [] => Vec::new(),
+                    [Tok::P(d), more @ ..] if d == "." => dotted(more)?,
+                    _ => return None,
+                };
+                path.extend(rest.iter().cloned());
+                return inside(self.open_file(&dir.join(f))?, &path);
+            }
+            [Tok::Id(t), Tok::P(o), Tok::P(c)] if t == "@This" && o == "(" && c == ")" => return inside(scope.to_string(), rest),
+            _ => {}
+        }
+        if let Some((head, body)) = container_of(&value) {
+            let id = format!("{scope}#{name}");
+            self.open(&id, scope, &dir, head, body);
+            return inside(id, rest);
+        }
+        if let Some(mut path) = dotted(&value) {
+            path.extend(rest.iter().cloned());
+            if let Some(f) = self.find(scope, &path, depth + 1) {
+                return Some(f);
+            }
+        }
+        rest.is_empty().then(|| Found::Val(scope.to_string(), name.clone()))
+    }
+
+    /// the type a dotted name in container `scope` leads to, by its container's id: Self for the
+    /// type `own`, and a const naming a type Volt has (const Id = u32) that one
+    fn named(&self, scope: &str, own: Option<&str>, segs: &[&str]) -> Option<Ty> {
+        let segs: Vec<String> = segs.iter().map(|x| x.to_string()).collect();
+        match self.find(scope, &segs, 0)? {
+            Found::Type(id) if own == Some(id.as_str()) => Some(Ty::SelfTy),
+            Found::Type(id) => Some(Ty::Named(id)),
+            Found::Val(at, name) => {
+                let value = self.scopes.borrow().get(&at)?.consts.get(&name)?.1.clone();
+                // (its own name in it would come back here)
+                if value.contains(&Tok::Id(name)) {
+                    return None;
+                }
+                parse_ty(&value, Env { find: Some(&|n| self.named(&at, own, n)), ..Env::default() })
+            }
+            _ => None,
+        }
+    }
+
+    /// the model, once the files are walked: its types under the names Volt gives them
+    fn model(&mut self) -> Model {
+        let keys = std::mem::take(&mut self.keys);
+        let fix = |t: &mut Option<Ty>| *t = t.as_ref().and_then(|t| renamed(t, &keys));
+        let sig = |s: &mut Sig| {
+            s.params.iter_mut().for_each(|p| fix(&mut p.1));
+            fix(&mut s.ret);
+        };
+        self.m.fns.iter_mut().for_each(|(_, s)| sig(s));
+        self.m.methods.values_mut().flatten().for_each(&sig);
+        self.m.fields.values_mut().flatten().for_each(&sig);
+        self.externs.iter_mut().for_each(|(_, _, s, _)| sig(s));
+        self.m.types.iter_mut().flat_map(|t| t.fields.iter_mut().flatten()).for_each(|f| fix(&mut f.2));
+        self.unions.values_mut().flat_map(|u| u.1.iter_mut()).for_each(|f| fix(&mut f.1));
+        self.m.aliases = std::mem::take(&mut self.m.aliases).into_iter().filter_map(|(m, n, t)| renamed(&t, &keys).map(|t| (m, n, t))).collect();
+        self.keys = keys;
+        let mut m = self.m.clone();
         for t in &mut m.types {
             // a type that frees what it holds can't be copied (or held by value) safely, nor can
             // an opaque one (Volt only ever borrows those)
@@ -147,6 +467,18 @@ impl Walker {
             if self.unions.get(&t.name).is_some_and(|(_, ps)| ps.iter().any(|p| frees(&p.1))) {
                 t.clone = false;
                 t.opaque = true;
+            }
+        }
+        // self by value is how Zig spells a method that only reads (fn len(self: List) usize), of a
+        // type with a deinit too: such a one is lent its value. One that might end it or hand on
+        // what it holds (it frees something, gives nothing back, or has something that frees in or
+        // out) takes the value
+        let owns: BTreeSet<String> = m.types.iter().filter(|t| t.opaque).map(|t| t.name.clone()).collect();
+        for (u, ms) in &mut m.methods {
+            for s in ms.iter_mut().filter(|s| s.recv == Recv::Value && owns.contains(u) && !self.ends.contains(&(u.clone(), s.name.clone()))) {
+                if s.ret.as_ref().is_some_and(|r| reads(r, &owns)) && s.params.iter().flat_map(|p| &p.1).all(|t| !matches!(t, Ty::Ref(_, true)) && !holds(t, &owns)) {
+                    s.recv = Recv::Ref;
+                }
             }
         }
         // a union's reads copy its payload out: not one that frees what it holds (twice, then):
@@ -234,267 +566,250 @@ impl Walker {
         m
     }
 
-    fn file(&mut self, path: &Path, module: &[String]) {
-        let path = super::canonicalize(path).unwrap_or(path.to_path_buf());
-        if !self.seen.insert(path.clone()) {
-            return;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else { return };
-        let t = lex(&text);
-        self.container(&t, module, None, path.parent().unwrap_or(Path::new(".")), &[]);
+    fn file(&mut self, path: &Path) {
+        let Some(id) = self.open_file(path) else { return };
+        self.seen.insert(id.clone());
+        self.container(&id, &[], None, &[]);
     }
 
-    /// a container's declarations (a file's, or a struct's or enum's body); `owner` is the type
-    /// whose methods its fns are, `gens` the type parameters in scope (a generic type's)
-    fn container(&mut self, t: &[Tok], module: &[String], owner: Option<&str>, dir: &Path, gens: &[String]) {
-        let mut c = Cur { t, i: 0 };
-        while c.i < t.len() {
-            let start = c.i;
-            let public = c.eat("pub");
-            // past qualifiers
-            while c.is_id("export") || c.is_id("inline") || c.is_id("noinline") || c.is_id("extern") || matches!(c.peek(), Some(Tok::Str(_))) {
-                c.i += 1;
-            }
-            let qualified = c.i > start + usize::from(public);
-            if c.is_id("fn") {
-                let s = c.i;
-                // the signature up to its body (an error{...} set in it isn't the body)
-                while c.i < t.len() && !c.is(";") {
-                    if c.is("(") || (c.is("{") && c.i > 0 && (t[c.i - 1] == Tok::Id("error".into()) || t[c.i - 1] == Tok::Id("struct".into()))) {
-                        c.skip_group();
-                        continue;
-                    }
-                    if c.is("{") {
-                        break;
-                    }
-                    c.i += 1;
-                }
-                let head = &t[s..c.i];
-                let has_body = c.is("{");
-                let body_at = c.i;
-                if has_body {
-                    c.skip_group();
-                } else {
-                    c.i += 1;
-                }
-                if public && !has_body {
-                    let name = match head.get(1) {
-                        Some(Tok::Id(n)) => n.clone(),
-                        _ => String::new(),
-                    };
-                    // an extern fn: C's calling convention unless it says another (.name, or an
-                    // expression: a platform's, which the shim calls)
-                    let cc = head.iter().position(|x| *x == Tok::Id("callconv".into())).map(|i| &head[(i + 2).min(head.len())..]);
-                    let cc_name = cc.map(|r| match r {
-                        [Tok::P(d), Tok::Id(c), Tok::P(e), ..] if d == "." && e == ")" => c.trim_start_matches('@').trim_matches('"').to_string(),
-                        _ => String::new(),
-                    });
-                    let c_cc = cc_name.as_deref().is_none_or(|c| c == "c" || c == "C");
-                    // Zig's own can't be exported for the symbol to exist; these can't be called
-                    let uncallable = cc_name.as_deref().is_some_and(|c| matches!(c, "naked" | "Naked" | "inline" | "Inline" | "async" | "Async") || c.contains("interrupt") || c.contains("signal"));
-                    if !t[start..s].contains(&Tok::Id("extern".into())) {
-                        self.m.left_out.push(format!("{name} (a declaration without a body{})", if qualified { ", defined elsewhere" } else { "" }));
-                    } else if matches!(cc_name.as_deref(), Some("auto" | "Unspecified")) {
-                        self.m.left_out.push(format!("{name} (an extern fn with Zig's own calling convention: nothing can export one for it to link)"));
-                    } else if uncallable {
-                        self.m.left_out.push(format!("{name} (an extern fn with a calling convention a call can't use)"));
+    /// container `scope`'s public declarations; `owner` is the type whose methods its fns are (its
+    /// id is scope), `gens` the type parameters in scope (a generic type's)
+    fn container(&mut self, scope: &str, module: &[String], owner: Option<&Owner>, gens: &[String]) {
+        let Some(body) = self.scopes.borrow().get(scope).map(|s| s.body.clone()) else { return };
+        for it in items(&body) {
+            match it {
+                Item::Fn { public: true, quals, head, body } => self.func(scope, module, owner, gens, None, quals, head, body),
+                Item::Const { public: true, is_var, name, ty, value } => {
+                    if is_var {
+                        self.m.left_out.push(format!("var {name} (a fn that reads or sets it can be called)"));
                     } else {
-                        let mut sig = sig_in(head, owner, gens);
-                        sig.src = format!("pub extern {}", toks_line(head));
-                        self.externs.push((module.to_vec(), owner.map(String::from), sig, c_cc));
-                    }
-                } else if public && owner.is_none() && matches!(head.last(), Some(Tok::Id(x)) if x == "type") {
-                    // fn Name(comptime T: type) type { ... return struct { ... }; }: a generic type
-                    self.type_fn(head, &t[body_at + 1..c.i - 1], module, dir);
-                } else if public {
-                    let sig = sig_in(head, owner, gens);
-                    match owner {
-                        Some(o) if sig.name == "deinit" => {
-                            self.deinit.insert(o.to_string(), sig.params.iter().any(|p| p.1 == Some(Ty::Alloc)));
-                        }
-                        Some(o) => self.m.methods.entry(o.to_string()).or_default().push(sig),
-                        None => self.m.fns.push((module.to_vec(), sig)),
+                        self.decl(scope, &name, ty, value, module, owner, gens);
                     }
                 }
-                continue;
+                _ => {}
             }
-            if c.is_id("const") || c.is_id("var") {
-                let is_var = c.is_id("var");
-                c.i += 1;
-                let Some(name) = c.id() else {
-                    skip_decl(&mut c);
-                    continue;
-                };
-                let mut ty: Vec<Tok> = Vec::new();
-                if c.eat(":") {
-                    while c.i < t.len() && !c.is("=") && !c.is(";") {
-                        ty.push(t[c.i].clone());
-                        c.i += 1;
-                    }
-                }
-                if !c.eat("=") {
-                    skip_decl(&mut c);
-                    continue;
-                }
-                let vs = c.i;
-                skip_decl(&mut c);
-                let value = &t[vs..c.i.saturating_sub(1)];
-                if public && !is_var {
-                    self.decl(&name, &ty, value, module, dir);
-                }
-                continue;
-            }
-            if c.is_id("test") || c.is_id("comptime") || c.is_id("usingnamespace") {
-                skip_decl(&mut c);
-                continue;
-            }
-            // a field (name: Type [= default],) belongs to the container's struct, read elsewhere
-            if c.i == start {
-                c.i += 1;
-            }
-            while c.i < t.len() && !c.is(",") && !c.is(";") {
-                if c.is("(") || c.is("{") || c.is("[") {
-                    c.skip_group();
-                    continue;
-                }
-                c.i += 1;
-            }
-            c.i += 1;
         }
     }
 
-    /// pub const NAME [: T] = value
-    fn decl(&mut self, name: &str, ty: &[Tok], value: &[Tok], module: &[String], dir: &Path) {
-        let words: Vec<&str> = value.iter().take(3).filter_map(|x| if let Tok::Id(w) = x { Some(w.as_str()) } else { None }).collect();
-        let open = value.iter().position(|x| *x == Tok::P("{".into()));
-        let body = || -> Option<&[Tok]> {
-            let o = open?;
-            let mut c = Cur { t: value, i: o };
-            c.skip_group();
-            Some(&value[o + 1..c.i - 1])
-        };
-        // the words before its body: [extern|packed] struct, union(enum), opaque
-        let head = &value[..open.unwrap_or(value.len())];
-        let kw = |w: &str| head.iter().any(|x| *x == Tok::Id(w.into()));
-        if kw("opaque") {
-            // known only by pointer: a borrowed handle, never freed by Volt
-            self.opaques.insert(name.to_string());
-            self.m.types.push(TypeDef { module: module.to_vec(), name: name.to_string(), generic: false, fields: None, variants: None, is_enum: false, clone: false, opaque: true, params: Vec::new(), rust_name: None });
-            if let Some(b) = body() {
-                self.container(b, module, Some(name), dir, &[]);
+    /// a pub fn of container `scope`, or of another it's named from (as `named`)
+    #[allow(clippy::too_many_arguments)]
+    fn func(&mut self, scope: &str, module: &[String], owner: Option<&Owner>, gens: &[String], named: Option<&str>, quals: &[Tok], head: &[Tok], body: Option<&[Tok]>) {
+        let own = owner.map(|_| scope);
+        if let (Some(b), None, Some(Tok::Id(x))) = (body, owner, head.last()) {
+            // fn Name(comptime T: type) type { ... return struct { ... }; }: a generic type
+            if x == "type" {
+                self.type_fn(scope, named, head, b, module);
+                return;
+            }
+        }
+        let mut sig = sig_in(head, Env { owner: own.and_then(|o| o.rsplit('#').next()), gens, find: Some(&|n| self.named(scope, own, n)) });
+        if let Some(n) = named {
+            sig.name = n.to_string();
+        }
+        let name = sig.name.clone();
+        if body.is_none() {
+            // an extern fn: C's calling convention unless it says another (.name, or an
+            // expression: a platform's, which the shim calls)
+            let cc = head.iter().position(|x| *x == Tok::Id("callconv".into())).map(|i| &head[(i + 2).min(head.len())..]);
+            let cc_name = cc.map(|r| match r {
+                [Tok::P(d), Tok::Id(c), Tok::P(e), ..] if d == "." && e == ")" => c.trim_start_matches('@').trim_matches('"').to_string(),
+                _ => String::new(),
+            });
+            let c_cc = cc_name.as_deref().is_none_or(|c| c == "c" || c == "C");
+            // Zig's own can't be exported for the symbol to exist; these can't be called
+            let uncallable = cc_name.as_deref().is_some_and(|c| matches!(c, "naked" | "Naked" | "inline" | "Inline" | "async" | "Async") || c.contains("interrupt") || c.contains("signal"));
+            if !quals.contains(&Tok::Id("extern".into())) {
+                self.m.left_out.push(format!("{name} (a declaration without a body{})", if quals.is_empty() { "" } else { ", defined elsewhere" }));
+            } else if matches!(cc_name.as_deref(), Some("auto" | "Unspecified")) {
+                self.m.left_out.push(format!("{name} (an extern fn with Zig's own calling convention: nothing can export one for it to link)"));
+            } else if uncallable {
+                self.m.left_out.push(format!("{name} (an extern fn with a calling convention a call can't use)"));
+            } else {
+                sig.src = format!("pub extern {}", toks_line(head));
+                self.externs.push((module.to_vec(), owner.map(|o| o.key.clone()), sig, c_cc));
             }
             return;
         }
-        if kw("union") {
-            if let Some(b) = body() {
-                self.union(name, head, b, module, dir);
+        match owner {
+            Some(o) if name == "deinit" => {
+                self.deinit.insert(o.key.clone(), sig.params.iter().any(|p| p.1 == Some(Ty::Alloc)));
             }
-            return;
-        }
-        match words.first().copied() {
-            Some("struct") | Some("extern") | Some("packed") if kw("struct") => {
-                let Some(b) = body() else { return };
-                let fields = fields_in(b, &[], false);
-                if words[0] == "extern" {
-                    self.extern_structs.insert(name.to_string());
+            Some(o) => {
+                if body.is_some_and(|b| b.iter().any(|t| matches!(t, Tok::Id(w) if matches!(w.as_str(), "deinit" | "free" | "destroy" | "toOwnedSlice")))) {
+                    self.ends.insert((o.key.clone(), name));
                 }
-                if fields.is_empty() {
-                    // a struct without fields is a namespace
+                self.m.methods.entry(o.key.clone()).or_default().push(sig);
+            }
+            None => self.m.fns.push((module.to_vec(), sig)),
+        }
+    }
+
+    /// pub const NAME [: T] = value, in container `scope`
+    #[allow(clippy::too_many_arguments)]
+    fn decl(&mut self, scope: &str, name: &str, ty: &[Tok], value: &[Tok], module: &[String], owner: Option<&Owner>, gens: &[String]) {
+        // (error{..}: every error is its name)
+        if matches!(value.first(), Some(Tok::Id(w)) if w == "error") {
+            return;
+        }
+        match self.member(scope, &[name.to_string()], 0) {
+            // const Self = @This()
+            Some(Found::Type(id)) if owner.is_some() && id == scope => {}
+            Some(Found::Type(_) | Found::Space(_)) if !gens.is_empty() => self.m.left_out.push(format!("{name} (a type inside a generic one)")),
+            Some(Found::Type(id)) => match (self.keys.get(&id).cloned(), owner) {
+                // one Volt has already: another name for it
+                (Some(_), None) => self.m.aliases.push((module.to_vec(), name.to_string(), Ty::Named(id))),
+                (Some(_), Some(o)) => self.m.aliases.push((module.to_vec(), format!("{}_{name}", base(&o.key)), Ty::Named(id))),
+                (None, None) => self.typedef(&id, name, name, module),
+                (None, Some(o)) => self.typedef(&id, &format!("{}_{name}", base(&o.key)), &format!("{}.{name}", o.zig), module),
+            },
+            Some(Found::Space(_)) if owner.is_some() => self.m.left_out.push(format!("{name} (a namespace inside a type)")),
+            Some(Found::Space(id)) => {
+                // (one another name reaches too: under the first)
+                if self.seen.insert(id.clone()) {
                     let mut sub = module.to_vec();
                     sub.push(name.to_string());
-                    self.container(b, &sub, None, dir, &[]);
-                    return;
-                }
-                self.m.types.push(TypeDef { module: module.to_vec(), name: name.to_string(), generic: false, fields: Some(fields), variants: None, is_enum: false, clone: false, opaque: false, params: Vec::new(), rust_name: None });
-                self.container(b, module, Some(name), dir, &[]);
-            }
-            Some("enum") => {
-                let Some(b) = body() else { return };
-                let mut c = Cur { t: b, i: 0 };
-                let mut vs = Vec::new();
-                let mut next: i128 = 0;
-                // the variants come first: names up to the first declaration
-                while c.i < b.len() && !c.is_id("pub") && !c.is_id("fn") && !c.is_id("const") {
-                    let Some(n) = c.id() else { break };
-                    if c.eat("=") {
-                        let s = c.i;
-                        while c.i < b.len() && !c.is(",") {
-                            c.i += 1;
-                        }
-                        next = int_value(&b[s..c.i]).unwrap_or(next);
-                    }
-                    vs.push((n, next));
-                    next += 1;
-                    if !c.eat(",") {
-                        break;
-                    }
-                }
-                self.m.types.push(TypeDef { module: module.to_vec(), name: name.to_string(), generic: false, fields: None, variants: Some(vs), is_enum: true, clone: true, opaque: false, params: Vec::new(), rust_name: None });
-                self.container(&b[c.i..], module, Some(name), dir, &[]);
-            }
-            Some("@import") => {
-                // pub const shapes = @import("shapes.zig"): a namespace
-                if let Some(Tok::Str(f)) = value.get(2) {
-                    if f.ends_with(".zig") {
-                        let mut sub = module.to_vec();
-                        sub.push(name.to_string());
-                        self.file(&dir.join(f), &sub);
-                    }
+                    self.container(&id, &sub, None, &[]);
                 }
             }
-            _ => {
-                // a literal: an integer, a float, a bool or a string
-                let t = parse_ty(ty, None);
-                let lit = match (t, value) {
-                    (Some(Ty::Prim(x)), v) if x != "bool" && number(v).is_some_and(|n| x.starts_with('f') || !n.1) => Some((x.to_string(), number(v).unwrap().0)),
-                    (None, v) if ty.is_empty() && number(v).is_some() => {
-                        let (n, float) = number(v).unwrap();
-                        Some((if float { "f64" } else { "i64" }.to_string(), n))
-                    }
-                    (Some(Ty::Prim("bool")) | None, [Tok::Id(b)]) if b == "true" || b == "false" => Some(("bool".into(), b.clone())),
-                    (Some(Ty::Str) | None, [Tok::Str(s)]) => Some(("str".into(), format!("\"{s}\""))),
-                    _ => None,
+            Some(Found::Fn(at, f)) => {
+                // (a method of the type itself, under a second name, or another container's fn)
+                let Some((head, body)) = self.scopes.borrow().get(&at).and_then(|s| s.fns.get(&f).cloned()) else { return };
+                if body.is_none() {
+                    self.m.left_out.push(format!("{name} (another name for the extern fn {f})"));
+                } else if owner.is_none() || at == scope {
+                    self.func(&at, module, owner, gens, Some(name), &[], &head, body.as_deref());
+                } else {
+                    self.m.left_out.push(format!("{name} (another container's fn, as a type's)"));
+                }
+            }
+            found => {
+                let (ty, value) = match found {
+                    Some(Found::Val(at, n)) => self.scopes.borrow().get(&at).and_then(|s| s.consts.get(&n).cloned()).unwrap_or_default(),
+                    _ => (ty.to_vec(), value.to_vec()),
                 };
-                if let Some((ty, lit)) = lit {
-                    self.m.consts.push((module.to_vec(), name.to_string(), ty, lit));
+                self.constant(name, &ty, &value, module, owner);
+            }
+        }
+    }
+
+    /// the type whose container is `id`, as Volt's `name` (zig: its path in its module there)
+    fn typedef(&mut self, id: &str, name: &str, zig: &str, module: &[String]) {
+        let Some((head, b)) = self.scopes.borrow().get(id).map(|s| (s.head.clone(), s.body.clone())) else { return };
+        let kw = |w: &str| head.iter().any(|x| *x == Tok::Id(w.into()));
+        let key = self.key(module, name);
+        let own = Owner { key: key.clone(), zig: zig.to_string() };
+        let find = |w: &Self, segs: &[&str]| w.named(id, Some(id), segs);
+        let def = TypeDef { module: module.to_vec(), name: key.clone(), generic: false, fields: None, variants: None, is_enum: false, clone: false, opaque: false, params: Vec::new(), rust_name: (zig != name).then(|| zig.to_string()) };
+        self.keys.insert(id.to_string(), key.clone());
+        if kw("opaque") {
+            // known only by pointer: a borrowed handle, never freed by Volt
+            self.opaques.insert(key);
+            self.m.types.push(TypeDef { opaque: true, ..def });
+        } else if kw("union") {
+            let fields = fields_in(&b, Env { find: Some(&|n| find(self, n)), ..Env::default() }, true);
+            if !self.union(id, def, &own, &head, fields) {
+                self.keys.remove(id);
+                return;
+            }
+        } else if kw("enum") {
+            let mut c = Cur { t: &b, i: 0 };
+            let mut vs = Vec::new();
+            let mut next: i128 = 0;
+            // the variants come first: names up to the first declaration
+            while c.i < b.len() && !c.is_id("pub") && !c.is_id("fn") && !c.is_id("const") {
+                let Some(n) = c.id() else { break };
+                if c.eat("=") {
+                    let s = c.i;
+                    while c.i < b.len() && !c.is(",") {
+                        c.i += 1;
+                    }
+                    let Some(x) = int_value(&b[s..c.i]) else {
+                        self.m.left_out.push(format!("{name} (an enum whose {n} has a value bolt can't work out)"));
+                        self.keys.remove(id);
+                        return;
+                    };
+                    next = x;
+                }
+                // (_: other values may come, which have no name)
+                if n != "_" {
+                    vs.push((n, next));
+                }
+                next += 1;
+                if !c.eat(",") {
+                    break;
                 }
             }
+            self.m.types.push(TypeDef { variants: Some(vs), is_enum: true, clone: true, ..def });
+        } else {
+            let fields = fields_in(&b, Env { find: Some(&|n| find(self, n)), ..Env::default() }, false);
+            if kw("extern") {
+                self.extern_structs.insert(key.clone());
+            }
+            self.m.fields.insert(key, fields.iter().flat_map(|(f, _, t)| field_fns(name, f, t.as_ref())).collect());
+            self.m.types.push(TypeDef { fields: Some(fields), ..def });
+        }
+        self.container(id, module, Some(&own), &[]);
+    }
+
+    /// what the model calls module's type `name` (its path, when another has the name)
+    fn key(&self, module: &[String], name: &str) -> String {
+        key_of(module, name, |n| self.m.types.iter().any(|t| t.name == n))
+    }
+
+    /// a const that isn't a type or a namespace: a literal is a val (Outer_NAME, a type's)
+    fn constant(&mut self, name: &str, ty: &[Tok], value: &[Tok], module: &[String], owner: Option<&Owner>) {
+        // a literal: an integer, a float, a bool or a string
+        let t = parse_ty(ty, Env::default());
+        let lit = match (t, value) {
+            (Some(Ty::Prim(x)), v) if x != "bool" && number(v).is_some_and(|n| x.starts_with('f') || !n.1) => Some((x.to_string(), number(v).unwrap().0)),
+            (None, v) if ty.is_empty() && number(v).is_some() => {
+                let (n, float) = number(v).unwrap();
+                Some((if float { "f64" } else { "i64" }.to_string(), n))
+            }
+            (Some(Ty::Prim("bool")) | None, [Tok::Id(b)]) if b == "true" || b == "false" => Some(("bool".into(), b.clone())),
+            (Some(Ty::Str) | None, [Tok::Str(s)]) => Some(("str".into(), format!("\"{s}\""))),
+            _ => None,
+        };
+        let name = owner.map_or(name.to_string(), |o| format!("{}_{name}", base(&o.key)));
+        match lit {
+            Some((ty, lit)) => self.m.consts.push((module.to_vec(), name, ty, lit)),
+            None => self.m.left_out.push(format!("const {name} (its value isn't a number, bool or string)")),
         }
     }
 
     /// pub const NAME = union [(enum)] { .. }: an owned handle with a maker per field
     /// (NAME::f(v)); a tagged one's tag() (an enum of its tags) and as_f() -> payload? reads, a bare
     /// one's f() reads and set_f(v) (which makes f the active field)
-    fn union(&mut self, name: &str, head: &[Tok], b: &[Tok], module: &[String], dir: &Path) {
+    /// (false: one Volt can't have, its container's id `id`)
+    fn union(&mut self, id: &str, def: TypeDef, own: &Owner, head: &[Tok], fields: Vec<(String, bool, Option<Ty>)>) -> bool {
         let u = head.iter().position(|x| *x == Tok::Id("union".into())).unwrap_or(0);
-        let fields = fields_in(b, &[], true);
-        let mut zp = vec!["m".to_string()];
-        zp.extend(module.iter().cloned());
-        zp.push(name.to_string());
+        let name = base(&own.key);
         let tag = match &head[u + 1..] {
             [] => None,
             // union(enum), union(enum(u8)): an enum of its fields' names, Zig's std.meta.Tag(NAME)
             [Tok::P(o), Tok::Id(e), .., Tok::P(c)] if o == "(" && e == "enum" && c == ")" => {
                 let vs = fields.iter().enumerate().map(|(i, f)| (f.0.clone(), i as i128)).collect();
-                let t = format!("{name}_tag");
-                self.m.types.push(TypeDef { module: module.to_vec(), name: t.clone(), generic: false, fields: None, variants: Some(vs), is_enum: true, clone: true, opaque: false, params: Vec::new(), rust_name: Some(format!("std.meta.Tag({})", zp.join("."))) });
+                let t = format!("{id}#(tag)");
+                let key = self.key(&def.module, &format!("{name}_tag"));
+                self.keys.insert(t.clone(), key.clone());
+                self.m.types.push(TypeDef { name: key, variants: Some(vs), is_enum: true, clone: true, rust_name: Some(format!("std.meta.Tag({})", Zig::path(&def))), ..def.clone() });
                 Some(Ty::Named(t))
             }
             // union(Tag): the file's enum
-            [Tok::P(o), t @ .., Tok::P(c)] if o == "(" && c == ")" => match parse_ty(t, None) {
+            [Tok::P(o), t @ .., Tok::P(c)] if o == "(" && c == ")" => match parse_ty(t, Env { find: Some(&|n| self.named(id, None, n)), ..Env::default() }) {
                 Some(t @ Ty::Named(_)) => Some(t),
                 _ => {
                     self.m.left_out.push(format!("{name} (a union whose tag type Volt can't name)"));
-                    return;
+                    return false;
                 }
             },
             _ => {
                 self.m.left_out.push(format!("{name} (a union bolt can't read)"));
-                return;
+                return false;
             }
         };
-        self.m.types.push(TypeDef { module: module.to_vec(), name: name.to_string(), generic: false, fields: None, variants: None, is_enum: false, clone: false, opaque: false, params: Vec::new(), rust_name: None });
-        self.unions.insert(name.to_string(), (tag.is_some(), fields.iter().map(|f| (f.0.clone(), f.2.clone())).collect()));
+        self.m.types.push(def);
+        self.unions.insert(own.key.clone(), (tag.is_some(), fields.iter().map(|f| (f.0.clone(), f.2.clone())).collect()));
         // text, a slice or a pointer Volt passes is only lent for the call: the union would keep it
         let borrows = |t: &Ty| matches!(t, Ty::Str | Ty::String | Ty::Slice(..) | Ty::Ref(..));
         let borrows = |t: &Option<Ty>| matches!(t, Some(Ty::Opt(x)) if borrows(x)) || t.as_ref().is_some_and(borrows);
@@ -513,9 +828,10 @@ impl Walker {
             None => false,
         };
         let sig = |n: String, recv: Recv, params: Vec<(String, Option<Ty>)>, ret: Option<Ty>, call: String, src: String| Sig { name: n, recv, params, ret, skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), call: Some(call) };
-        let ms = self.m.methods.entry(name.to_string()).or_default();
+        let ms = self.m.methods.entry(own.key.clone()).or_default();
         for (k, (f, _, t)) in fields.iter().enumerate() {
             let unit = *t == Some(Ty::Unit);
+            let plain = unquoted(f);
             let (arg, params) = if unit { ("{}", Vec::new()) } else { ("$0", vec![("v".to_string(), t.clone())]) };
             let lent = borrows(t);
             // the union Volt makes is marked the owner of its payload when it's a copy (or, in a bare
@@ -525,15 +841,15 @@ impl Walker {
             if lent && !copies(t) {
                 self.m.left_out.push(format!("{name}::{f} (its payload would borrow what Volt passes)"));
             } else if mark {
-                ms.push(sig(f.clone(), Recv::None, params.clone(), Some(Ty::SelfTy), format!("=vu_pend({}, @unionInit($T, \"{f}\", {val}))", k + 1), format!("{name}{{ .{f} = v }}{}", if lent { " (a copy of v, which the union frees)" } else { "" })));
+                ms.push(sig(f.clone(), Recv::None, params.clone(), Some(Ty::SelfTy), format!("=vu_pend({}, @unionInit($T, \"{plain}\", {val}))", k + 1), format!("{name}{{ .{f} = v }}{}", if lent { " (a copy of v, which the union frees)" } else { "" })));
             } else {
-                ms.push(sig(f.clone(), Recv::None, params.clone(), Some(Ty::SelfTy), format!("=@unionInit($T, \"{f}\", {arg})"), format!("{name}{{ .{f} = v }}")));
+                ms.push(sig(f.clone(), Recv::None, params.clone(), Some(Ty::SelfTy), format!("=@unionInit($T, \"{plain}\", {arg})"), format!("{name}{{ .{f} = v }}")));
             }
             if unit && tag.is_some() {
                 continue;
             }
             if tag.is_some() {
-                ms.push(sig(format!("as_{f}"), Recv::Ref, Vec::new(), t.clone().map(|t| Ty::Opt(Box::new(t))), format!("=if ($r.* == .{f}) $r.{f} else null"), format!("{name}.{f}, when it's the active field")));
+                ms.push(sig(format!("as_{plain}"), Recv::Ref, Vec::new(), t.clone().map(|t| Ty::Opt(Box::new(t))), format!("=if ($r.* == .{f}) $r.{f} else null"), format!("{name}.{f}, when it's the active field")));
             } else {
                 if !unit {
                     ms.push(sig(f.clone(), Recv::Ref, Vec::new(), t.clone(), format!("=$r.{f}"), format!("{name}.{f} (reading a field that isn't the active one is a Zig safety check)")));
@@ -543,19 +859,22 @@ impl Walker {
                     continue;
                 }
                 // (the payload Volt set before freed first)
-                ms.push(sig(format!("set_{f}"), Recv::Mut, params, Some(Ty::Unit), format!("=vu_set($T, $r, {}, @unionInit($T, \"{f}\", {val}))", k + 1), format!("{name}{{ .{f} = v }}, the active field from now on")));
+                ms.push(sig(format!("set_{plain}"), Recv::Mut, params, Some(Ty::Unit), format!("=vu_set($T, $r, {}, @unionInit($T, \"{plain}\", {val}))", k + 1), format!("{name}{{ .{f} = v }}, the active field from now on")));
             }
         }
         if let Some(t) = tag {
             ms.push(sig("tag".into(), Recv::Ref, Vec::new(), Some(t), "=std.meta.activeTag($r.*)".into(), format!("std.meta.activeTag({name})")));
         }
-        self.container(b, module, Some(name), dir, &[]);
+        true
     }
 
     /// pub fn Name(comptime T: type, ..) type { .. return struct { .. }; }: a generic type (its
     /// parameters all comptime), Zig's Name(args) per instance
-    fn type_fn(&mut self, head: &[Tok], body: &[Tok], module: &[String], dir: &Path) {
-        let s = sig_in(head, None, &[]);
+    fn type_fn(&mut self, scope: &str, named: Option<&str>, head: &[Tok], body: &[Tok], module: &[String]) {
+        let mut s = sig_in(head, Env::default());
+        if let Some(n) = named {
+            s.name = n.to_string();
+        }
         if s.skip.is_some() || s.params.iter().any(|(_, t)| !matches!(t, Some(Ty::Comptime(_)))) {
             self.m.left_out.push(format!("{} (a fn making a type, with a parameter that isn't comptime)", s.name));
             return;
@@ -586,8 +905,22 @@ impl Walker {
             return;
         };
         let gens: Vec<String> = s.generics.iter().filter(|g| !g.contains(':')).cloned().collect();
-        self.m.types.push(TypeDef { module: module.to_vec(), name: s.name.clone(), generic: true, fields: Some(fields_in(b, &gens, false)), variants: None, is_enum: false, clone: false, opaque: false, params: s.generics.clone(), rust_name: None });
-        self.container(b, module, Some(&s.name), dir, &gens);
+        let dir = self.scopes.borrow().get(scope).map(|s| s.dir.clone()).unwrap_or_default();
+        let id = match head.get(1) {
+            Some(Tok::Id(n)) => format!("{scope}#{n}"),
+            _ => return,
+        };
+        self.open(&id, scope, &dir, &[Tok::Id("struct".into())], b);
+        if self.keys.contains_key(&id) {
+            self.m.left_out.push(format!("{} (a generic type Volt has already, as {})", s.name, self.keys[&id]));
+            return;
+        }
+        let key = self.key(module, &s.name);
+        self.keys.insert(id.clone(), key.clone());
+        let fields = fields_in(b, Env { gens: &gens, find: Some(&|n| self.named(&id, Some(&id), n)), ..Env::default() }, false);
+        self.m.fields.insert(key.clone(), fields.iter().flat_map(|(f, _, t)| field_fns(&s.name, f, t.as_ref())).collect());
+        self.m.types.push(TypeDef { module: module.to_vec(), name: key.clone(), generic: true, fields: Some(fields), variants: None, is_enum: false, clone: false, opaque: false, params: s.generics.clone(), rust_name: None });
+        self.container(&id, module, Some(&Owner { key, zig: s.name }), &gens);
     }
 }
 
@@ -649,7 +982,8 @@ fn instances(m: &mut Model, deinit: &mut BTreeMap<String, bool>, lines: &[String
             Some((subst, zig))
         };
         // a generic type's instance: the type with its arguments in place, and its methods
-        if let Some(gt) = m.types.iter().find(|t| t.module[..] == owner[..] && t.name == *name && t.generic).cloned() {
+        if let Some(gt) = m.types.iter().find(|t| t.module[..] == owner[..] && base(&t.name) == name && t.generic).cloned() {
+            let inst = format!("{}{inst}", &gt.name[..gt.name.len() - name.len()]);
             if types.contains_key(&inst) {
                 continue;
             }
@@ -660,18 +994,23 @@ fn instances(m: &mut Model, deinit: &mut BTreeMap<String, bool>, lines: &[String
             d.params.clear();
             d.rust_name = Some(format!("{name}({})", zig.join(", ")));
             d.fields = d.fields.map(|fs| fs.into_iter().map(|(n, p, t)| (n, p, t.map(|t| substitute(&t, &subst)))).collect());
-            subst.insert(format!("type {name}"), Ty::Named(inst.clone()));
+            subst.insert(format!("type {}", gt.name), Ty::Named(inst.clone()));
+            let put = |mut s: Sig| {
+                s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| substitute(t, &subst)))).collect();
+                s.ret = s.ret.as_ref().map(|t| substitute(t, &subst));
+                s
+            };
+            let fields: Vec<Sig> = m.fields.get(&gt.name).cloned().unwrap_or_default().into_iter().map(put).collect();
+            m.fields.insert(inst.clone(), fields);
             let mut ms: Vec<Sig> = Vec::new();
-            for mut s in m.methods.get(name).cloned().unwrap_or_default() {
+            for s in m.methods.get(&gt.name).cloned().unwrap_or_default() {
                 if let Some(w) = skip.get(&format!("{line}::{}", s.name)) {
                     m.left_out.push(format!("{inst}::{} (zig: {w})", s.name));
                     continue;
                 }
-                s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| substitute(t, &subst)))).collect();
-                s.ret = s.ret.as_ref().map(|t| substitute(t, &subst));
-                ms.push(s);
+                ms.push(put(s));
             }
-            if let Some(&a) = deinit.get(name) {
+            if let Some(&a) = deinit.get(&gt.name) {
                 deinit.insert(inst.clone(), a);
             }
             m.methods.insert(inst.clone(), ms);
@@ -681,7 +1020,7 @@ fn instances(m: &mut Model, deinit: &mut BTreeMap<String, bool>, lines: &[String
             continue;
         }
         // a method of a type (the segment before it names one in that module), or a fn
-        let method = owner.last().filter(|t| types.get(*t).is_some_and(|tm| tm[..] == owner[..owner.len() - 1])).cloned();
+        let method = owner.split_last().and_then(|(t, tm)| types.iter().find(|(key, m)| base(key) == t && m[..] == *tm)).map(|(key, _)| key.clone());
         let found = match &method {
             Some(t) => m.methods.get(t).and_then(|ms| ms.iter().find(|s| s.name == *name && !s.generics.is_empty())).cloned(),
             None => m.fns.iter().find(|(md, s)| md[..] == owner[..] && s.name == *name && !s.generics.is_empty()).map(|x| x.1.clone()),
@@ -721,6 +1060,54 @@ fn zig_ty(t: &Ty, m: &Model) -> Option<String> {
         Ty::Named(n) => Zig::path(m.types.iter().find(|t| t.name == *n)?),
         _ => return None,
     })
+}
+
+/// does a value of type t own anything: is it, or does it hold, one of `owns`?
+fn holds(t: &Ty, owns: &BTreeSet<String>) -> bool {
+    match t {
+        Ty::Named(n) => owns.contains(n),
+        Ty::Opt(x) | Ty::Res(x) | Ty::Ref(x, _) | Ty::Slice(x, _) => holds(x, owns),
+        _ => false,
+    }
+}
+
+/// is a result of type t only a look at what the function was given (a number, text, a const
+/// slice, a plain value)?
+fn reads(t: &Ty, owns: &BTreeSet<String>) -> bool {
+    match t {
+        Ty::Prim(_) | Ty::Str => true,
+        Ty::Slice(_, mutable) => !mutable && !holds(t, owns),
+        Ty::Named(_) => !holds(t, owns),
+        Ty::Opt(x) | Ty::Res(x) => reads(x, owns),
+        _ => false,
+    }
+}
+
+/// a name without its @"..."
+fn unquoted(n: &str) -> &str {
+    n.strip_prefix("@\"").and_then(|n| n.strip_suffix('"')).unwrap_or(n)
+}
+
+/// a handle's field f: f(), a copy of it (lent, where a method's pointer result would be), and
+/// set_f(v), for a type the value can be moved into (one that borrows can't: Volt's text is freed)
+fn field_fns(ty: &str, f: &str, t: Option<&Ty>) -> Vec<Sig> {
+    let plain = unquoted(f);
+    let sig = |name: String, recv: Recv, params, ret, call| Sig { name, recv, params, ret, skip: None, src: format!("{ty}'s field {plain}"), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(call) };
+    let (call, ret, set) = match t {
+        Some(Ty::Named(_)) => (format!("=&$r.{f}"), t.cloned().map(|t| Ty::Ref(Box::new(t), true)), false),
+        Some(Ty::Prim(_)) => (format!("=$r.{f}"), t.cloned(), true),
+        Some(Ty::Opt(x)) if matches!(**x, Ty::Prim(_)) => (format!("=$r.{f}"), t.cloned(), true),
+        Some(Ty::Str | Ty::String | Ty::Generic(_)) => (format!("=$r.{f}"), t.cloned(), false),
+        Some(Ty::Slice(e, _)) if **e == Ty::Prim("u8") => (format!("=$r.{f}"), Some(Ty::Str), false),
+        Some(Ty::Slice(e, _)) if matches!(**e, Ty::Prim(_) | Ty::Str | Ty::Named(_)) => (format!("=$r.{f}"), t.cloned(), false),
+        Some(Ty::Opt(x)) if **x == Ty::Str => (format!("=$r.{f}"), t.cloned(), false),
+        _ => return Vec::new(),
+    };
+    let mut out = vec![sig(plain.to_string(), Recv::Ref, Vec::new(), ret, call)];
+    if set {
+        out.push(sig(format!("set_{plain}"), Recv::Mut, vec![("value".to_string(), t.cloned())], Some(Ty::Unit), format!("=$r.{f} = $0")));
+    }
+    out
 }
 
 /// past a declaration: up to and past its `;` (or a block's end), groups included
@@ -776,10 +1163,10 @@ fn odd_inside(t: &Ty) -> bool {
     }
 }
 
-/// a struct body's fields: name: Type [= default], (every Zig field is visible outside); `gens`
-/// are the type parameters in scope; `units`: a bare name is a field of type void (a tagged
+/// a struct body's fields: name: Type [= default], (every Zig field is visible outside), read
+/// in `env`; `units`: a bare name is a field of type void (a tagged
 /// union's variant without a payload)
-fn fields_in(b: &[Tok], gens: &[String], units: bool) -> Vec<(String, bool, Option<Ty>)> {
+fn fields_in(b: &[Tok], env: Env, units: bool) -> Vec<(String, bool, Option<Ty>)> {
     let mut out = Vec::new();
     let mut c = Cur { t: b, i: 0 };
     while c.i < b.len() {
@@ -806,7 +1193,7 @@ fn fields_in(b: &[Tok], gens: &[String], units: bool) -> Vec<(String, bool, Opti
             c.i += 1;
         }
         // (a field's u3 is Volt's u3; the shim's extern struct holds it in a u8)
-        let ty = parse_ty_in(&b[s..c.i], None, gens);
+        let ty = parse_ty(&b[s..c.i], env);
         while c.i < b.len() && !c.is(",") {
             if c.is("(") || c.is("{") || c.is("[") {
                 c.skip_group();
@@ -820,9 +1207,9 @@ fn fields_in(b: &[Tok], gens: &[String], units: bool) -> Vec<(String, bool, Opti
     out
 }
 
-/// a fn's signature: `fn name(params) Ret`; `owner` is the struct it's declared in, `outer` the
-/// type parameters in scope. comptime parameters and anytype ones make it generic
-fn sig_in(head: &[Tok], owner: Option<&str>, outer: &[String]) -> Sig {
+/// a fn's signature: `fn name(params) Ret`, read in `outer`. comptime parameters and anytype ones
+/// make it generic
+fn sig_in(head: &[Tok], outer: Env) -> Sig {
     let name = match head.get(1) {
         Some(Tok::Id(n)) => n.clone(),
         _ => String::new(),
@@ -833,7 +1220,7 @@ fn sig_in(head: &[Tok], owner: Option<&str>, outer: &[String]) -> Sig {
         s.skip = Some("its parameters");
         return s;
     }
-    let mut gens = outer.to_vec();
+    let mut gens = outer.gens.to_vec();
     for (n, p) in c.group_items().into_iter().enumerate() {
         let comptime = matches!(p.first(), Some(Tok::Id(w)) if w == "comptime");
         let p: Vec<Tok> = p.into_iter().filter(|x| *x != Tok::Id("noalias".into()) && *x != Tok::Id("comptime".into())).collect();
@@ -852,7 +1239,7 @@ fn sig_in(head: &[Tok], owner: Option<&str>, outer: &[String]) -> Sig {
                 s.generics.push(pname.clone());
                 gens.push(pname.clone());
             } else {
-                match parse_ty(pt, owner) {
+                match parse_ty(pt, outer) {
                     Some(Ty::Prim(x)) if x != "bool" && !x.starts_with('f') => s.generics.push(format!("{pname}: {x}")),
                     _ if matches!(pt, [Tok::Id(t)] if t == "comptime_int") => s.generics.push(format!("{pname}: i64")),
                     _ => s.skip = Some("a comptime parameter that isn't a type or an integer"),
@@ -869,9 +1256,9 @@ fn sig_in(head: &[Tok], owner: Option<&str>, outer: &[String]) -> Sig {
             s.params.push((pname, Some(Ty::Generic(g))));
             continue;
         }
-        let ty = parse_ty_in(&p[colon + 1..], owner, &gens);
+        let ty = parse_ty(&p[colon + 1..], Env { gens: &gens, ..outer });
         // the first parameter of the owner's own type makes a method
-        if n == 0 && owner.is_some() {
+        if n == 0 && outer.owner.is_some() {
             let recv = match &ty {
                 Some(Ty::SelfTy) => Some(Recv::Value),
                 Some(Ty::Ref(x, m)) if **x == Ty::SelfTy => Some(if *m { Recv::Mut } else { Recv::Ref }),
@@ -891,7 +1278,7 @@ fn sig_in(head: &[Tok], owner: Option<&str>, outer: &[String]) -> Sig {
         rc.i += 1;
         rc.skip_group();
     }
-    s.ret = parse_ty_in(&rest[rc.i..], owner, &gens).map(|t| match t {
+    s.ret = parse_ty(&rest[rc.i..], Env { gens: &gens, ..outer }).map(|t| match t {
         // bytes come back as text
         Ty::Slice(e, _) if *e == Ty::Prim("u8") => Ty::Str,
         Ty::Res(x) if matches!(&*x, Ty::Slice(e, _) if **e == Ty::Prim("u8")) => Ty::Res(Box::new(Ty::Str)),
@@ -921,27 +1308,23 @@ fn split_commas(t: &[Tok]) -> Vec<&[Tok]> {
     parts
 }
 
-/// a Zig type from its tokens, when it's one Volt can name; `owner`'s name is Self
-fn parse_ty(t: &[Tok], owner: Option<&str>) -> Option<Ty> {
-    parse_ty_in(t, owner, &[])
+/// a Zig type from its tokens, when it's one Volt can name (@TypeOf(x) of an anytype x is T_x)
+fn parse_ty(t: &[Tok], env: Env) -> Option<Ty> {
+    parse_ty_raw(t, env).filter(|t| !odd_inside(t))
 }
 
-/// parse_ty, with these type parameters in scope (and @TypeOf(x) of an anytype x, T_x)
-fn parse_ty_in(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
-    parse_ty_raw(t, owner, gens).filter(|t| !odd_inside(t))
-}
-
-fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
+fn parse_ty_raw(t: &[Tok], env: Env) -> Option<Ty> {
     let is = |i: usize, p: &str| matches!(t.get(i), Some(Tok::P(q)) if q == p);
-    let parse_ty = |t: &[Tok], owner: Option<&str>| parse_ty_raw(t, owner, gens);
+    let (owner, gens) = (env.owner, env.gens);
+    let parse_ty = |t: &[Tok]| parse_ty_raw(t, env);
     match t {
         [Tok::Id(n)] if gens.contains(n) => Some(Ty::Generic(n.clone())),
         [Tok::Id(f), Tok::P(a), Tok::Id(x), Tok::P(b)] if f == "@TypeOf" && a == "(" && b == ")" && gens.contains(&format!("T_{x}")) => Some(Ty::Generic(format!("T_{x}"))),
         // Name(T) in its own struct: Self
         [Tok::Id(n), Tok::P(a), .., Tok::P(b)] if owner == Some(n.as_str()) && a == "(" && b == ")" => Some(Ty::SelfTy),
         [Tok::Id(v)] if v == "void" => Some(Ty::Unit),
-        [Tok::P(q), rest @ ..] if q == "?" => Some(Ty::Opt(Box::new(parse_ty(rest, owner)?))),
-        [Tok::P(q), rest @ ..] if q == "!" => Some(Ty::Res(Box::new(parse_ty(rest, owner)?))),
+        [Tok::P(q), rest @ ..] if q == "?" => Some(Ty::Opt(Box::new(parse_ty(rest)?))),
+        [Tok::P(q), rest @ ..] if q == "!" => Some(Ty::Res(Box::new(parse_ty(rest)?))),
         [Tok::P(q), rest @ ..] if q == "*" => {
             let (mutable, rest) = match rest {
                 [Tok::Id(c), rest @ ..] if c == "const" => (false, rest),
@@ -957,24 +1340,24 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
                     }
                     let ps = split_commas(&rest[2..c.i - 1]).into_iter().map(|p| {
                         let p = if p.get(1) == Some(&Tok::P(":".into())) { &p[2..] } else { p };
-                        parse_ty(p, owner).filter(|t| matches!(t, Ty::Prim(_) | Ty::Str))
+                        parse_ty(p).filter(|t| matches!(t, Ty::Prim(_) | Ty::Str))
                     });
                     let ps = ps.collect::<Option<Vec<_>>>()?;
-                    let r = parse_ty(&rest[c.i..], owner).filter(|t| matches!(t, Ty::Prim(_) | Ty::Unit))?;
+                    let r = parse_ty(&rest[c.i..]).filter(|t| matches!(t, Ty::Prim(_) | Ty::Unit))?;
                     return Some(Ty::Fn(ps, Box::new(r), FnPass::Ref, false));
                 }
             }
-            match parse_ty(rest, owner)? {
+            match parse_ty(rest)? {
                 x @ (Ty::Named(_) | Ty::SelfTy | Ty::Prim(_) | Ty::Vec(_) | Ty::Map(..)) => Some(Ty::Ref(Box::new(x), mutable)),
                 _ => None,
             }
         }
         // [N]T and @Vector(N, T): a fixed array of numbers
-        [Tok::P(a), Tok::Num(n), Tok::P(b), rest @ ..] if a == "[" && b == "]" => match parse_ty(rest, owner)? {
+        [Tok::P(a), Tok::Num(n), Tok::P(b), rest @ ..] if a == "[" && b == "]" => match parse_ty(rest)? {
             e @ Ty::Prim(_) => Some(Ty::Array(Box::new(e), n.replace('_', "").parse().ok()?)),
             _ => None,
         },
-        [Tok::Id(f), Tok::P(a), Tok::Num(n), Tok::P(c), rest @ .., Tok::P(b)] if f == "@Vector" && a == "(" && c == "," && b == ")" => match parse_ty(rest, owner)? {
+        [Tok::Id(f), Tok::P(a), Tok::Num(n), Tok::P(c), rest @ .., Tok::P(b)] if f == "@Vector" && a == "(" && c == "," && b == ")" => match parse_ty(rest)? {
             e @ Ty::Prim(_) => Some(Ty::Array(Box::new(e), n.replace('_', "").parse().ok()?)),
             _ => None,
         },
@@ -982,7 +1365,7 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
         // number: Volt's T*
         [Tok::P(a), Tok::P(st), Tok::P(col), Tok::Num(z), Tok::P(b), rest @ ..] if a == "[" && st == "*" && col == ":" && z == "0" && b == "]" => {
             let rest = if matches!(rest.first(), Some(Tok::Id(c)) if c == "const") { &rest[1..] } else { rest };
-            (parse_ty(rest, owner)? == Ty::Prim("u8")).then_some(Ty::String)
+            (parse_ty(rest)? == Ty::Prim("u8")).then_some(Ty::String)
         }
         [Tok::P(a), Tok::P(st), more @ ..] if a == "[" && st == "*" && matches!(more, [Tok::P(b), ..] | [Tok::Id(_), Tok::P(b), ..] if b == "]") => {
             let rest = if matches!(more.first(), Some(Tok::Id(c)) if c == "c") { &more[2..] } else { &more[1..] };
@@ -990,7 +1373,7 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
                 [Tok::Id(c), rest @ ..] if c == "const" => (false, rest),
                 rest => (true, rest),
             };
-            match parse_ty(rest, owner)? {
+            match parse_ty(rest)? {
                 e @ Ty::Prim(_) => Some(Ty::Ptr(Box::new(e), mutable)),
                 _ => None,
             }
@@ -1001,11 +1384,11 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
             if parts.len() < 2 || parts.iter().any(|p| p.get(1) == Some(&Tok::P(":".into()))) {
                 return None;
             }
-            Some(Ty::Tuple(parts.iter().map(|p| parse_ty(p, owner).map(|t| (String::new(), t))).collect::<Option<Vec<_>>>()?))
+            Some(Ty::Tuple(parts.iter().map(|p| parse_ty(p).map(|t| (String::new(), t))).collect::<Option<Vec<_>>>()?))
         }
         // std's containers of numbers: Volt's std::vec and std::map (copies)
         [Tok::Id(sd), Tok::P(d), Tok::Id(c), Tok::P(a), inner @ .., Tok::P(b)] if sd == "std" && d == "." && a == "(" && b == ")" => {
-            let args: Vec<Ty> = split_commas(inner).iter().map(|p| parse_ty(p, owner)).collect::<Option<_>>()?;
+            let args: Vec<Ty> = split_commas(inner).iter().map(|p| parse_ty(p)).collect::<Option<_>>()?;
             match (c.as_str(), &args[..]) {
                 // (of numbers, or of the file's structs: param and out take the plain ones)
                 ("ArrayList", [e @ (Ty::Prim(_) | Ty::Named(_))]) => Some(Ty::Vec(Box::new(e.clone()))),
@@ -1019,7 +1402,7 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
                 [Tok::Id(c), rest @ ..] if c == "const" => (false, rest),
                 rest => (true, rest),
             };
-            match parse_ty(rest, owner)? {
+            match parse_ty(rest)? {
                 Ty::Prim("u8") if !mutable => Some(Ty::Str),
                 e @ (Ty::Prim(_) | Ty::Str | Ty::Generic(_) | Ty::Named(_)) => Some(Ty::Slice(Box::new(e), mutable)),
                 _ => None,
@@ -1028,7 +1411,7 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
         _ => {
             // E!T: an error set before the !
             if let Some(bang) = t.iter().position(|x| *x == Tok::P("!".into())) {
-                return Some(Ty::Res(Box::new(parse_ty(&t[bang + 1..], owner)?)));
+                return Some(Ty::Res(Box::new(parse_ty(&t[bang + 1..])?)));
             }
             if let [Tok::Id(f), Tok::P(a), Tok::P(b)] = t {
                 if f == "@This" && a == "(" && b == ")" {
@@ -1040,6 +1423,12 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
                 return None;
             }
             let Some(Tok::Id(name)) = t.last() else { return None };
+            if let (Some(find), true) = (env.find, name != "Self") {
+                let path = dotted(t)?;
+                if let Some(t) = find(&path.iter().map(String::as_str).collect::<Vec<_>>()) {
+                    return Some(t);
+                }
+            }
             Some(match name.as_str() {
                 "Allocator" => Ty::Alloc,
                 "Self" => Ty::SelfTy,
@@ -1057,6 +1446,8 @@ fn parse_ty_raw(t: &[Tok], owner: Option<&str>, gens: &[String]) -> Option<Ty> {
                 n => match prim(n).or_else(|| odd_exact(n)) {
                     Some(p) => Ty::Prim(p),
                     None if ["type", "comptime_int", "comptime_float", "noreturn", "anyopaque", "anyerror"].contains(&n) => return None,
+                    // (a name that leads nowhere bolt sees: another package's)
+                    None if env.find.is_some() => return None,
                     None => Ty::Named(n.to_string()),
                 },
             })
@@ -1090,7 +1481,7 @@ impl Zig {
         let mut p = vec!["m".to_string()];
         p.extend(def.module.iter().cloned());
         // a generic type's instance: Name(args)
-        p.push(def.rust_name.clone().unwrap_or_else(|| def.name.clone()));
+        p.push(def.rust_name.clone().unwrap_or_else(|| base(&def.name).to_string()));
         p.join(".")
     }
 }
@@ -1687,7 +2078,7 @@ mod tests {
     use super::*;
 
     fn ty(s: &str) -> Option<Ty> {
-        parse_ty(&lex(s), Some("Shape"))
+        parse_ty(&lex(s), Env { owner: Some("Shape"), ..Env::default() })
     }
 
     #[test]
@@ -1728,18 +2119,21 @@ mod tests {
 
     #[test]
     fn import_zig_walk() {
-        let src = "const std = @import(\"std\");\npub const Point = struct {\n    x: f64,\n    y: f64 = 0,\n    pub fn norm(self: Point) f64 { return self.x; }\n    pub fn scale(self: *Point, k: f64) void { self.x *= k; }\n};\npub const Color = enum(u8) { red, green = 5, blue, pub fn name(self: Color) []const u8 { return @tagName(self); } };\npub const util = struct { pub fn twice(x: i32) i32 { return x * 2; } };\npub fn add(a: i32, b: i32) i32 { return a + b; }\nfn hidden() void {}\npub const LIMIT = 10;\ntest \"x\" { }\n";
+        let src = "const std = @import(\"std\");\npub const Point = struct {\n    x: f64,\n    y: f64 = 0,\n    pub fn norm(self: Point) f64 { return self.x; }\n    pub fn scale(self: *Point, k: f64) void { self.x *= k; }\n};\npub const Color = enum(u8) { red, green = 5, blue, pub fn name(self: Color) []const u8 { return @tagName(self); } };\npub const util = struct { pub fn twice(x: i32) i32 { return x * 2; } };\npub fn add(a: i32, b: i32) i32 { return a + b; }\nfn hidden() void {}\npub const LIMIT = 10;\npub const Mode = enum(u16) { read = 1 << 2, write, all = 4 * 1024 };\npub const Odd = enum(u8) { a = LIMIT + 1, b };\ntest \"x\" { }\n";
         let dir = std::env::temp_dir().join(format!("volt-zig-walk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("m.zig");
         std::fs::write(&f, src).unwrap();
         let mut w = Walker::default();
-        w.file(&f, &[]);
+        w.file(&f);
         let m = w.model();
         let _ = std::fs::remove_dir_all(&dir);
         let types: Vec<&str> = m.types.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(types, ["Point", "Color"]);
+        assert_eq!(types, ["Point", "Color", "Mode"]);
         assert_eq!(m.types[1].variants, Some(vec![("red".into(), 0), ("green".into(), 5), ("blue".into(), 6)]));
+        // a value that's an expression is worked out, or its enum is left out, saying so
+        assert_eq!(m.types[2].variants, Some(vec![("read".into(), 4), ("write".into(), 5), ("all".into(), 4096)]));
+        assert_eq!(m.left_out, ["Odd (an enum whose a has a value bolt can't work out)"]);
         let fns: Vec<String> = m.fns.iter().map(|(p, s)| format!("{}{}", p.iter().map(|x| format!("{x}.")).collect::<String>(), s.name)).collect();
         assert_eq!(fns, ["util.twice", "add"]);
         assert_eq!(m.methods["Point"].iter().map(|s| (s.name.as_str(), s.recv)).collect::<Vec<_>>(), [("norm", Recv::Value), ("scale", Recv::Mut)]);
@@ -1755,7 +2149,7 @@ mod tests {
         let f = dir.join("m.zig");
         std::fs::write(&f, src).unwrap();
         let mut w = Walker::default();
-        w.file(&f, &[]);
+        w.file(&f);
         let _ = std::fs::remove_dir_all(&dir);
         let m = w.model();
         assert_eq!(m.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Flags", "U", "S_tag", "S", "Ctx"]);
@@ -1791,7 +2185,7 @@ mod tests {
         let f = dir.join("m.zig");
         std::fs::write(&f, src).unwrap();
         let mut w = Walker::default();
-        w.file(&f, &[]);
+        w.file(&f);
         let _ = std::fs::remove_dir_all(&dir);
         let m = w.model();
         let names = |t: &str| m.methods[t].iter().map(|s| s.name.clone()).collect::<Vec<_>>();

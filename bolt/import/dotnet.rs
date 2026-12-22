@@ -15,7 +15,7 @@
 //   an exception -> the program stops with its text (.NET declares none to make an error of)
 use super::glue::{FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,7 +75,7 @@ pub fn import(r: &Req) -> Result<(), String> {
     let proj = format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>{tfm}</TargetFramework>\n    <Nullable>disable</Nullable>\n  </PropertyGroup>\n</Project>\n");
     crate::build::write_if_changed(&d.join("Describe.cs"), DESCRIBE)?;
     build(&dotnet, &d, "Describe.csproj", &proj, "bolt's assembly reader")?;
-    let o = dotnet_cmd(&dotnet).arg(d.join("bin").join("Describe.dll")).arg(&user).output().map_err(|e| format!("use dotnet: can't run {}: {e}", dotnet.display()))?;
+    let o = dotnet_cmd(&dotnet).arg(d.join("bin").join("Describe.dll")).arg(&user).output().map_err(|e| cant_run(&dotnet, e))?;
     if !o.status.success() {
         return Err(format!("use dotnet: can't read {}:\n{}", user.display(), String::from_utf8_lossy(&o.stderr)));
     }
@@ -111,6 +111,10 @@ pub fn import(r: &Req) -> Result<(), String> {
     save(r, &Made { volt, flags, deps: files }, &st)
 }
 
+fn cant_run(dotnet: &Path, e: std::io::Error) -> String {
+    format!("use dotnet: can't run {}: {e} (set $DOTNET to the dotnet to use)", dotnet.display())
+}
+
 /// the dotnet command: $DOTNET, else $DOTNET_ROOT/dotnet, else dotnet on PATH
 fn dotnet() -> Result<PathBuf, String> {
     if let Some(d) = std::env::var_os("DOTNET") {
@@ -120,7 +124,7 @@ fn dotnet() -> Result<PathBuf, String> {
         return Ok(Path::new(&r).join("dotnet"));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).map(|d| d.join("dotnet")).find(|p| p.is_file()).ok_or_else(|| "use dotnet: there's no dotnet: install .NET, or set $DOTNET to it".to_string())
+    std::env::split_paths(&path).map(|d| d.join(format!("dotnet{}", std::env::consts::EXE_SUFFIX))).find(|p| p.is_file()).ok_or_else(|| "use dotnet: there's no dotnet: install .NET, or set $DOTNET to it".to_string())
 }
 
 fn dotnet_cmd(dotnet: &Path) -> Command {
@@ -131,7 +135,7 @@ fn dotnet_cmd(dotnet: &Path) -> Command {
 
 /// the newest Microsoft.NETCore.App runtime: its version and the install's root
 fn runtime(dotnet: &Path) -> Result<(String, PathBuf), String> {
-    let o = dotnet_cmd(dotnet).arg("--list-runtimes").output().map_err(|e| format!("use dotnet: can't run {}: {e}", dotnet.display()))?;
+    let o = dotnet_cmd(dotnet).arg("--list-runtimes").output().map_err(|e| cant_run(dotnet, e))?;
     // Microsoft.NETCore.App 10.0.12 [/opt/dotnet/shared/Microsoft.NETCore.App]
     String::from_utf8_lossy(&o.stdout)
         .lines()
@@ -161,7 +165,7 @@ fn fxr_dir(root: &Path, version: &str) -> Result<PathBuf, String> {
 fn build(dotnet: &Path, dir: &Path, proj_file: &str, proj: &str, what: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     crate::build::write_if_changed(&dir.join(proj_file), proj)?;
-    let o = dotnet_cmd(dotnet).args(["build", proj_file, "-c", "Release", "--nologo", "-v", "q", "-o", "bin"]).current_dir(dir).output().map_err(|e| format!("use dotnet: can't run {}: {e}", dotnet.display()))?;
+    let o = dotnet_cmd(dotnet).args(["build", proj_file, "-c", "Release", "--nologo", "-v", "q", "-o", "bin"]).current_dir(dir).output().map_err(|e| cant_run(dotnet, e))?;
     if !o.status.success() {
         return Err(format!("use dotnet: dotnet couldn't build {what}:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
     }
@@ -223,7 +227,7 @@ fn instances(m: &mut Model, lang: &mut Dotnet, lines: &[String], alias: &str, sk
                 d.name = inst.clone();
                 d.generic = false;
                 d.params.clear();
-                d.rust_name = Some(format!("{}<{}>", full.split('`').next().unwrap_or(&full).replace('+', "."), cs_args.join(", ")));
+                d.rust_name = Some(format!("{}<{}>", global(full.split('`').next().unwrap_or(&full)), cs_args.join(", ")));
                 d.fields = d.fields.map(|fs| fs.into_iter().map(|(n, p, t)| (n, p, t.map(|t| super::glue::substitute(&t, &subst)))).collect());
                 let mut ms = Vec::new();
                 for mut s in m.methods.get(path).cloned().unwrap_or_default() {
@@ -259,7 +263,7 @@ fn instances(m: &mut Model, lang: &mut Dotnet, lines: &[String], alias: &str, sk
                 s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| super::glue::substitute(t, &subst)))).collect();
                 s.ret = s.ret.as_ref().map(|t| super::glue::substitute(t, &subst));
                 s.generics.clear();
-                s.call = Some(format!("{method}<{}>", cs_args.join(", ")));
+                s.call = Some(format!("{}<{}>", cs_name(method), cs_args.join(", ")));
                 s.src = format!("{} [{}]", s.src, g.generics.iter().zip(&args).map(|(p, a)| format!("{p} = {a}")).collect::<Vec<_>>().join(", "));
                 s.name = inst;
                 m.methods.entry(ty.to_string()).or_default().push(s);
@@ -277,7 +281,7 @@ fn cs_arg(t: &Ty, m: &Model, lang: &Dotnet) -> Option<String> {
         Ty::Str | Ty::String => "string".into(),
         Ty::Named(n) => {
             let d = m.types.iter().find(|d| d.name == *n && !d.generic)?;
-            format!("global::{}", d.rust_name.clone().unwrap_or_else(|| lang.full.get(n).cloned().unwrap_or_default()).replace('+', "."))
+            d.rust_name.clone().unwrap_or_else(|| global(lang.full.get(n).unwrap_or(n)))
         }
         _ => return None,
     })
@@ -387,6 +391,8 @@ static class Describe {
     static IEnumerable<(string, string)> One(string n, Type t) => new[] { (n, T(t)) };
 
     static void Main(string[] a) {
+        // (names past ASCII, whatever the console's code page)
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         var asm = Assembly.LoadFrom(a[0]);
         Type[] all;
         try {
@@ -422,7 +428,8 @@ static class Describe {
                 foreach (var c in t.GetConstructors().OrderBy(c => c.ToString())) Func("new", "ctor", Params(c), t, Decl(c));
             }
             foreach (var m in t.GetMethods(inst).Concat(t.GetMethods(stat)).OrderBy(m => m.Name).ThenBy(m => m.ToString())) {
-                if (m.IsSpecialName || m.DeclaringType == typeof(object) || m.DeclaringType == typeof(ValueType)) continue;
+                // (a record's <Clone>$ and the like are the compiler's own)
+                if (m.IsSpecialName || m.Name.Contains('<') || m.DeclaringType == typeof(object) || m.DeclaringType == typeof(ValueType)) continue;
                 if (m.IsGenericMethodDefinition && t.IsGenericTypeDefinition) {
                     Console.WriteLine($"other\t{t.Name.Split('`')[0]}.{m.Name}\tit's generic in a generic type");
                     continue;
@@ -435,7 +442,8 @@ static class Describe {
                 var s = p.GetSetMethod();
                 var st = (g ?? s).IsStatic;
                 if (g != null) Func(p.Name, st ? "sget" : "get", new (string, string)[0], p.PropertyType);
-                if (s != null) Func(p.Name, st ? "sset" : "set", One("value", p.PropertyType), typeof(void));
+                // (an init one sets only while the object is made)
+                if (s != null && !s.ReturnParameter.GetRequiredCustomModifiers().Any(x => x.Name == "IsExternalInit")) Func(p.Name, st ? "sset" : "set", One("value", p.PropertyType), typeof(void));
             }
             foreach (var f in t.GetFields(inst).Concat(t.GetFields(stat)).OrderBy(f => f.Name)) {
                 Func(f.Name, f.IsStatic ? "sget" : "get", new (string, string)[0], f.FieldType);
@@ -534,25 +542,14 @@ fn read(desc: &str) -> (Model, Dotnet) {
     let rows: Vec<Vec<&str>> = desc.lines().map(|l| l.split('\t').collect()).collect();
     let mut m = Model::default();
     let mut lang = Dotnet::default();
-    // the types, by full name; two with one Volt name: neither
+    // the types, by full name
     let fulls: Vec<&str> = rows.iter().filter(|f| f.len() == 3 && f[0] == "type").map(|f| f[1]).collect();
     // (a generic one's arity, Box`1, isn't in its Volt name: a plain type of that name keeps it)
-    let generic = |f: &str| f.contains('`');
-    let mut count: BTreeMap<(String, bool), usize> = BTreeMap::new();
-    for f in &fulls {
-        *count.entry((volt_type(f), generic(f))).or_default() += 1;
-    }
-    let mut names = BTreeMap::new();
-    for f in &fulls {
-        let v = volt_type(f);
-        let plain_too = generic(f) && count.contains_key(&(v.clone(), false));
-        if count[&(v.clone(), generic(f))] > 1 || plain_too || v == "dotnet_shim" {
-            m.left_out.push(format!("{f} (another type is called {v})"));
-        } else {
-            lang.full.insert(v.clone(), f.to_string());
-            names.insert(f.to_string(), v);
-        }
-    }
+    let plain: BTreeSet<String> = fulls.iter().filter(|f| !f.contains('`')).map(|f| volt_type(f)).collect();
+    let (fulls, twins): (Vec<&str>, Vec<&str>) = fulls.iter().partition(|f| !f.contains('`') || !plain.contains(&volt_type(f)));
+    m.left_out.extend(twins.iter().map(|f| format!("{f} (another type is called {})", volt_type(f))));
+    let names = super::type_names(&fulls, '.', volt_type, &["dotnet_shim"]);
+    lang.full = names.iter().map(|(f, v)| (v.clone(), f.clone())).collect();
     let mut i = 0;
     let mut cur: Option<(String, String)> = None; // the type's Volt name and kind
     let mut def: Option<TypeDef> = None;
@@ -765,10 +762,26 @@ impl Dotnet {
 
     fn path(&self, def: &TypeDef) -> String {
         if let Some(n) = &def.rust_name {
-            return format!("global::{n}");
+            return n.clone();
         }
-        format!("global::{}", self.full.get(&def.name).map_or(def.name.as_str(), String::as_str).replace('+', "."))
+        global(self.full.get(&def.name).unwrap_or(&def.name))
     }
+}
+
+/// a name as C# writes it: @event for a keyword
+fn cs_name(n: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event",
+        "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null",
+        "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct",
+        "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while",
+    ];
+    if KEYWORDS.contains(&n) { format!("@{n}") } else { n.to_string() }
+}
+
+/// a type's full name (Geo.Outer+Inner) as C# spells it from anywhere
+fn global(full: &str) -> String {
+    format!("global::{}", full.split(['.', '+']).map(cs_name).collect::<Vec<_>>().join("."))
 }
 
 /// a Volt number's C# type, and what a parameter of it is in the shim (a bool comes as a byte)
@@ -801,6 +814,10 @@ impl Lang for Dotnet {
 
     fn by_value_moves(&self, _ti: &TypeInfo) -> bool {
         false
+    }
+
+    fn nulls(&self) -> bool {
+        true
     }
 
     fn param(&self, g: &Gen, t: &Ty, a: &str) -> Option<ShimParam> {
@@ -983,18 +1000,18 @@ impl Lang for Dotnet {
         let ty = self_ty.map(|t| t.def.name.clone()).unwrap_or_default();
         let target = recv.map_or_else(|| self_ty.map_or(String::new(), |t| self.path(&t.def)), str::to_string);
         if let Some(b) = self.casts.get(&(ty.clone(), s.name.clone())) {
-            return format!("(global::{}){target}", b.replace('+', "."));
+            return format!("({}){target}", global(b));
         }
         if let Some(p) = self.props.get(&(ty.clone(), s.name.clone())) {
             return match args {
-                [v] if s.name.starts_with("set_") => format!("{target}.{p} = {v}"),
-                _ => format!("{target}.{p}"),
+                [v] if s.name.starts_with("set_") => format!("{target}.{} = {v}", cs_name(p)),
+                _ => format!("{target}.{}", cs_name(p)),
             };
         }
         if s.name == "new" && recv.is_none() {
             return format!("new {target}({})", args.join(", "));
         }
-        let call = format!("{target}.{}({})", s.call.as_deref().unwrap_or(&s.name), args.join(", "));
+        let call = format!("{target}.{}({})", s.call.clone().unwrap_or_else(|| cs_name(&s.name)), args.join(", "));
         // a void method whose out parameters are its results: the call is a statement, and v the
         // one out's local (several: the tuple's store reads each)
         let outs: Vec<&str> = s.params.iter().filter_map(|(_, t)| if let Some(Ty::Out(_, n)) = t { Some(n.as_str()) } else { None }).collect();
@@ -1048,6 +1065,7 @@ impl Lang for Dotnet {
             Kind::Plain => {
                 let (mut fields, mut from, mut to) = (String::new(), String::new(), String::new());
                 for (f, _, t) in ti.def.fields.clone().unwrap_or_default() {
+                    let f = cs_name(&f);
                     match t {
                         Some(Ty::Prim(x)) => {
                             let _ = writeln!(fields, "        public {} {f};", cs(x));
@@ -1376,7 +1394,7 @@ mod tests {
         assert_eq!(made, [None, Some("Box__i32".to_string())]);
         let max = m.methods["Gen"].iter().find(|s| s.name == "Max__i32").unwrap();
         assert_eq!((max.call.as_deref(), &max.params[0].1), (Some("Max<int>"), &Some(Ty::Prim("i32"))));
-        assert_eq!(m.types.iter().find(|t| t.name == "Box__i32").and_then(|t| t.rust_name.as_deref()), Some("Geo.Box<int>"));
+        assert_eq!(m.types.iter().find(|t| t.name == "Box__i32").and_then(|t| t.rust_name.as_deref()), Some("global::Geo.Box<int>"));
         assert_eq!(m.methods["Box__i32"][1].ret, Some(Ty::Prim("i32")));
         assert_eq!(lang.props.get(&("Box__i32".to_string(), "Value".to_string())).map(String::as_str), Some("Value"));
         // a Volt type of the program's own isn't a type argument .NET has

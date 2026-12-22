@@ -27,7 +27,7 @@
 //   its constraints)
 //   exported constants of every type -> vals; package variables -> NAME() and set_NAME(v)
 //   a panic -> stops the program with its text; each function's try_ form gives it as an error
-use super::glue::{ident, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TraitDef, TypeDef, TypeInfo};
+use super::glue::{base, ident, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TraitDef, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,14 +92,14 @@ pub fn import(r: &Req) -> Result<(), String> {
     let mut needs = String::new();
     if let Some((root, path)) = &module {
         let _ = write!(needs, "\nrequire {path} v0.0.0\n");
-        let _ = write!(gomod, "{needs}replace {path} => {}\n", root.display());
+        let _ = write!(gomod, "{needs}replace {path} => {}\n{}", mod_path(root), replaces(root));
         if let Ok(sum) = std::fs::read_to_string(root.join("go.sum")) {
             crate::build::write_if_changed(&shim_dir.join("go.sum"), &sum)?;
         }
     }
     let path = match &module {
         Some((root, path)) if pkg != "main" => match dir.strip_prefix(root).ok().filter(|x| !x.as_os_str().is_empty()) {
-            Some(rel) => format!("{path}/{}", rel.display()),
+            Some(rel) => format!("{path}/{}", rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")),
             None => path.clone(),
         },
         _ => {
@@ -119,7 +119,7 @@ pub fn import(r: &Req) -> Result<(), String> {
                 }
             }
             std::fs::write(user.join("go.mod"), format!("module {user_mod}\n\ngo 1.21\n{needs}")).map_err(|e| format!("can't write go.mod: {e}"))?;
-            let _ = write!(gomod, "\nrequire {user_mod} v0.0.0\nreplace {user_mod} => {}\n", out.join("user").display());
+            let _ = write!(gomod, "\nrequire {user_mod} v0.0.0\nreplace {user_mod} => {}\n", mod_path(&out.join("user")));
             user_mod
         }
     };
@@ -136,7 +136,7 @@ pub fn import(r: &Req) -> Result<(), String> {
             shim = shim.replacen("\tm \"", "\t_ \"", 1);
         }
         crate::build::write_if_changed(&shim_dir.join("shim.go"), &shim)?;
-        let o = Command::new(&go).args(["build", "."]).current_dir(&shim_dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
+        let o = Command::new(&go).args(["build", "."]).current_dir(&shim_dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").env("GOWORK", "off").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
         if o.status.success() { Ok((volt, String::new())) } else { Err(go_errors(&String::from_utf8_lossy(&o.stderr))) }
     };
     let methods = |l: &str, _skip: &BTreeMap<String, String>| -> Vec<String> {
@@ -191,7 +191,7 @@ pub fn link(r: &Req) -> Result<(), String> {
         let d = PathBuf::from(d);
         let text = std::fs::read_to_string(d.join("go.mod")).map_err(|e| format!("use go: can't read {}: {e}", d.join("go.mod").display()))?;
         let module = text.lines().find_map(|l| l.strip_prefix("module ")).unwrap_or("").trim().to_string();
-        let _ = write!(gomod, "\nrequire {module} v0.0.0\nreplace {module} => {}\n", d.display());
+        let _ = write!(gomod, "\nrequire {module} v0.0.0\nreplace {module} => {}\n", mod_path(&d));
         // what the glue requires and replaces: replacements count in the main module alone
         for l in text.lines().filter(|l| l.starts_with("require ") || l.starts_with("replace ")) {
             if !gomod.lines().any(|x| x == l) {
@@ -223,12 +223,57 @@ pub fn link(r: &Req) -> Result<(), String> {
     let lib = lib_file.display().to_string();
     args.extend([lib.as_str(), "."]);
     build(&go, &main, &args, &main)?;
-    save(r, &Made { volt: String::new(), flags: vec![lib, "-lpthread".into()], deps: files }, &st)
+    let mut flags = vec![lib, "-lpthread".to_string()];
+    if cfg!(target_os = "macos") {
+        // what net and crypto/x509 call there
+        flags.extend(["-lresolv", "-framework", "CoreFoundation", "-framework", "Security"].map(String::from));
+    }
+    save(r, &Made { volt: String::new(), flags, deps: files }, &st)
+}
+
+/// the name a type of package pkg goes by here when another package's has its own already: geo::Point,
+/// still inv::geo::Point in Volt (an interface's, geo_Shape: it's part of longer names, dyn_geo_Shape)
+fn second_name(pkg: &str, t: &str, decl: &Decl) -> String {
+    if matches!(decl, Decl::Iface(_)) { format!("{pkg}_{t}") } else { format!("{pkg}::{t}") }
+}
+
+/// a directory as go.mod writes it: quoted (one with a space in it has to be; go.mod knows Go's "
+/// strings alone)
+fn mod_path(p: &Path) -> String {
+    format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// the replacements in root's go.mod, for the glue's (they count in the main module alone), with
+/// their directories as they are from anywhere
+fn replaces(root: &Path) -> String {
+    let text = std::fs::read_to_string(root.join("go.mod")).unwrap_or_default();
+    let (mut out, mut block) = (String::new(), false);
+    for l in text.lines() {
+        let l = l.split("//").next().unwrap_or("").trim();
+        let r = match l.strip_prefix("replace") {
+            _ if block && l == ")" => {
+                block = false;
+                continue;
+            }
+            _ if block => l,
+            Some(r) if r.trim() == "(" => {
+                block = true;
+                continue;
+            }
+            Some(r) if r.starts_with([' ', '\t']) => r,
+            _ => continue,
+        };
+        let Some((what, to)) = r.split_once("=>") else { continue };
+        let dir = to.trim().trim_matches(['"', '`']);
+        let local = dir.starts_with("./") || dir.starts_with("../") || dir == "." || dir == "..";
+        let _ = writeln!(out, "replace {} => {}", what.trim(), if local { mod_path(&root.join(dir)) } else { to.trim().to_string() });
+    }
+    out
 }
 
 /// go ARGS in dir (cgo on, go.mod and go.sum kept up to date); what went wrong, for the code in what
 fn build(go: &str, dir: &Path, args: &[&str], what: &Path) -> Result<(), String> {
-    let o = Command::new(go).args(args).current_dir(dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
+    let o = Command::new(go).args(args).current_dir(dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").env("GOWORK", "off").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
     if !o.status.success() {
         return Err(format!("use go: go couldn't build the glue for {}:\n{}", what.display(), String::from_utf8_lossy(&o.stderr)));
     }
@@ -291,7 +336,7 @@ fn describe(r: &Req, go: &str, dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&d).map_err(|e| format!("can't make {}: {e}", d.display()))?;
     crate::build::write_if_changed(&d.join("go.mod"), "module volt_describe\n\ngo 1.21\n")?;
     crate::build::write_if_changed(&d.join("main.go"), DESCRIBE)?;
-    let o = Command::new(go).args(["run", "."]).arg(dir).current_dir(&d).env("GOFLAGS", "-mod=mod").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
+    let o = Command::new(go).args(["run", "."]).arg(dir).current_dir(&d).env("GOFLAGS", "-mod=mod").env("GOWORK", "off").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
     if !o.status.success() {
         return Err(format!("use go: can't read the package in {}:\n{}", dir.display(), String::from_utf8_lossy(&o.stderr)));
     }
@@ -673,6 +718,10 @@ func main() {
 		}
 		files = append(files, f)
 	}
+	// (its imports are its module's, found from its directory: with no flags, go list leaves the
+	// module's go.mod as it is)
+	build.Default.Dir = dir
+	os.Setenv("GOFLAGS", "")
 	// a package that doesn't check (an import go can't find) still says what it can
 	conf := types.Config{Importer: importer.ForCompiler(fset, "source", nil), FakeImportC: true, Error: func(error) {}}
 	pkg, _ = conf.Check(bp.Name, fset, files, nil)
@@ -1210,10 +1259,19 @@ impl Reader<'_> {
         let (vname, module) = match n.split_once('.') {
             Some((a, t)) => {
                 let pkg = self.pkgs.get(a).cloned().unwrap_or_else(|| a.to_string());
-                let taken = self.decls.values().any(|d| d.vname == t);
-                (if taken { format!("{pkg}_{t}") } else { t.to_string() }, vec![pkg])
+                let mut vname = t.to_string();
+                while self.decls.values().any(|d| d.vname == vname) {
+                    vname = if vname == t { second_name(&pkg, t, &decl) } else { format!("{vname}_") };
+                }
+                (vname, vec![pkg])
             }
-            None => (n.to_string(), Vec::new()),
+            None => {
+                // (the package's own type has its name, whichever Go listed first)
+                if let Some(d) = self.decls.values_mut().find(|d| d.vname == n) {
+                    d.vname = second_name(&d.module.concat(), n, &d.decl);
+                }
+                (n.to_string(), Vec::new())
+            }
         };
         self.decls.insert(n.to_string(), DeclInfo { decl, tparams, vname, module });
     }
@@ -1223,7 +1281,7 @@ impl Reader<'_> {
         let module = self.m.types.iter().find(|t| t.name == vn).map(|t| t.module.clone()).unwrap_or_default();
         let mut p = vec![self.alias.to_string()];
         p.extend(module);
-        p.push(vn.to_string());
+        p.push(base(vn).to_string());
         p.join("::")
     }
 
@@ -1571,7 +1629,7 @@ impl Reader<'_> {
                 if let Some(Some((text, _, _))) = self.tps.get(n) {
                     return ident(text);
                 }
-                let mut s = self.vname(n).replace('.', "_");
+                let mut s = self.vname(n).replace("::", "_").replace('.', "_");
                 for x in a {
                     s = format!("{s}_{}", self.mangle(x));
                 }
@@ -2513,6 +2571,10 @@ impl Lang for Go {
     }
 
     fn cb_types(&self) -> bool {
+        true
+    }
+
+    fn nulls(&self) -> bool {
         true
     }
 

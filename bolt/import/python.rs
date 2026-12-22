@@ -35,7 +35,7 @@ pub fn import(r: &Req) -> Result<(), String> {
     let dir = p.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut files = Vec::new();
     py_files(&p, &mut files);
-    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
     let st = stamp(&files, &format!("python {} {} {python}", r.alias, p.display()));
     if fresh(r, &st) {
         return Ok(());
@@ -43,15 +43,21 @@ pub fn import(r: &Req) -> Result<(), String> {
     std::fs::create_dir_all(&r.out).map_err(|e| format!("can't make {}: {e}", r.out.display()))?;
     let out = super::canonicalize(&r.out).unwrap_or_else(|_| r.out.clone());
 
-    // Python.h and libpython, as python3-config says ($PYTHON_CONFIG for another)
-    let config = std::env::var("PYTHON_CONFIG").unwrap_or_else(|_| format!("{python}-config"));
-    let ask = |args: &[&str]| -> Option<String> {
-        let o = Command::new(&config).args(args).output().ok()?;
-        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    // Python.h and libpython, as python3-config says ($PYTHON_CONFIG for another), or the python
+    // itself where it has none (a virtual environment, Windows)
+    let ask = |tool: &str, args: &[&str]| -> Option<Vec<String>> {
+        let o = Command::new(tool).args(args).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect())
     };
-    let includes = ask(&["--includes"]).ok_or(format!("use python: can't run {config} --includes: install Python's development files, or set $PYTHON_CONFIG"))?;
-    let header = includes.split_whitespace().filter_map(|w| w.strip_prefix("-I")).map(|d| Path::new(d).join("Python.h")).find(|h| h.is_file()).ok_or(format!("use python: no Python.h in {includes}"))?;
-    let ld = ask(&["--ldflags", "--embed"]).or_else(|| ask(&["--ldflags"])).unwrap_or_default();
+    let words = |ls: Vec<String>| ls.iter().flat_map(|l| l.split_whitespace()).map(String::from).collect::<Vec<_>>();
+    let named = std::env::var("PYTHON_CONFIG").ok();
+    let config = named.clone().unwrap_or_else(|| format!("{python}-config"));
+    let (includes, ld) = match ask(&config, &["--includes"]) {
+        Some(i) => (words(i), words(ask(&config, &["--ldflags", "--embed"]).or_else(|| ask(&config, &["--ldflags"])).unwrap_or_default())),
+        None if named.is_some() => return Err(format!("use python: can't run {config} --includes ($PYTHON_CONFIG)")),
+        None => ask(&python, &["-c", FLAGS]).ok_or(format!("use python: can't run {python} (install Python, or set $PYTHON to the python to use)"))?.into_iter().partition(|f| f.starts_with("-I")),
+    };
+    let header = includes.iter().filter_map(|w| w.strip_prefix("-I")).map(|d| Path::new(d).join("Python.h")).find(|h| h.is_file()).ok_or(format!("use python: no Python.h in {}: install Python's development files (python3-dev on Debian and Ubuntu, python3-devel on Fedora), or set $PYTHON_CONFIG", includes.join(" ").replace("-I", "")))?;
 
     // what the module exports
     crate::build::write_if_changed(&out.join("describe.py"), DESCRIBE)?;
@@ -61,7 +67,7 @@ pub fn import(r: &Req) -> Result<(), String> {
     }
     let (items, left) = read(&String::from_utf8_lossy(&o.stdout));
     let volt = generate(&r.alias, &items, left, &dir, &module, &header);
-    save(r, &Made { volt, flags: ld.split_whitespace().map(str::to_string).collect(), deps: files }, &st)
+    save(r, &Made { volt, flags: ld, deps: files }, &st)
 }
 
 /// a module's .py files: the file, or a package's (and its subpackages')
@@ -82,6 +88,21 @@ fn py_files(p: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// a Python program printing what python3-config would of the python running it, a flag a line
+const FLAGS: &str = r#"
+import os, sys, sysconfig
+v = sysconfig.get_config_var
+print("-I" + sysconfig.get_path("include"))
+if os.name == "nt":
+    print("-L" + os.path.join(sys.base_prefix, "libs"))
+    print("-lpython" + v("py_version_nodot") + (v("abi_thread") or ""))
+else:
+    print("-L" + v("LIBPL"))
+    print("-L" + v("LIBDIR"))
+    print("-lpython" + v("LDVERSION"))
+    print("\n".join((v("LIBS") + " " + v("SYSLIBS")).split()))
+"#;
+
 /// a Python program printing what a module exports, a declaration a line (tab-separated); its
 /// arguments: the module's directory and name.
 ///   func NAME fn|ctor|inst|static, then param NAME TYPE pos|kw|args|kwargs DEFAULT (args: *xs: T,
@@ -93,6 +114,9 @@ fn py_files(p: &Path, out: &mut Vec<PathBuf>) {
 /// Callable of the first four, R void too) or other; none when a parameter has no annotation.
 /// DEFAULT: a Volt literal, - (none) or ? (one Volt can't write)
 const DESCRIBE: &str = r#"import collections.abc, enum, importlib, inspect, sys, types, typing
+
+# (read as UTF-8, whatever the locale's or Windows's own is)
+sys.stdout.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, sys.argv[1])
 M = importlib.import_module(sys.argv[2])
@@ -156,8 +180,9 @@ def lit_of(v):
     if isinstance(v, float):
         r = repr(v)
         return r if "." in r and "e" not in r and "n" not in r else "-"
-    if isinstance(v, str) and all(32 <= ord(c) < 127 and c not in '"\\{}' for c in v):
-        return '"' + v + '"'
+    if isinstance(v, str) and not any(0xD800 <= ord(c) < 0xE000 for c in v):
+        esc = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+        return '"' + "".join(esc.get(c, c if c >= " " and c != "\x7f" else f"\\x{ord(c):02x}") for c in v) + '"'
     return "?"
 
 
