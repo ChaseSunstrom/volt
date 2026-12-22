@@ -9126,6 +9126,7 @@ attach fn probe_head(this: cpp_gen&) -> void {
         val main = "volt_cpp_inst.cpp";
         var tu = clang_parse_once(main, "", &with, 0, null);
         if (tu.tu != null && tu.first_error() == null) {
+            mark_used(path.as_str());
             this.inst_tu = move tu;
             this.inst_src = {};
             this.inst_args = move with;
@@ -9135,21 +9136,77 @@ attach fn probe_head(this: cpp_gen&) -> void {
     }
 }
 
-// how many precompiled headers Volt's cache keeps: past it, all of them go
+// how many precompiled headers Volt's cache keeps: past it, those used longest ago go, but none this
+// process has nor any used in the last RECENT_PCH seconds, which a build running alongside may be
+// reading (a file by each says when it was last used)
 val MAX_PCH: usize = 32;
+val RECENT_PCH: i128 = 600;
+
+fn used_at(path: str) -> std::string {
+    return fmt("{}.used", S(path));
+}
+
+fn mark_used(path: str) -> void {
+    // (by rename: one read half written would say it was used long ago)
+    val part = std::fmt::format("{}.{}.used", path, process_id());
+    std::fs::write_file(part.as_str(), num(now_secs()).as_str()) catch |e| { return; };
+    std::fs::rename(part.as_str(), used_at(path).as_str()) catch |e| {
+        std::fs::remove_file(part.as_str()) catch |x| {};
+    };
+}
+
+fn now_secs() -> i128 {
+    return @cast<i128>(std::time::unix_nanos()) / 1000000000;
+}
+
+// makes room in dir for one more precompiled header
+fn trim_headers(dir: str) -> void {
+    val had = std::fs::list_dir(dir) catch |e| { return; };
+    var held: usize = 0;
+    var old: std::vec<std::string> = {};
+    var when: std::vec<i128> = {};
+    for (f&) in had.items() {
+        if (!ends_with(f.as_str(), ".pch")) {
+            continue;
+        }
+        held += 1;
+        val path = fmt2("{}/{}", S(dir), copy *f);
+        var mine = false;
+        for (h&) in saved_heads.items() {
+            mine = mine || h.path.as_str() == path.as_str();
+        }
+        var t: i128 = 0; // (one no file says it of: a voltc that didn't write any made it)
+        val said = std::fs::read_file(used_at(path.as_str()).as_str()) catch |e| S("");
+        for (c) in said.as_str() {
+            if (c >= '0' && c <= '9' && t < 1000000000000) {
+                t = t * 10 + @cast<i128>(c - '0');
+            }
+        }
+        if (!mine && now_secs() - t >= RECENT_PCH) {
+            put(&old, move path);
+            put(&when, t);
+        }
+    }
+    while (held >= MAX_PCH && old.len > 0) {
+        var first: usize = 0;
+        for (i) in 1..old.len {
+            if (*when.at(i) < *when.at(first)) {
+                first = i;
+            }
+        }
+        std::fs::remove_file(old.at(first).as_str()) catch |e| {};
+        std::fs::remove_file(used_at(old.at(first).as_str()).as_str()) catch |e| {};
+        old.remove(first);
+        when.remove(first);
+        held -= 1;
+    }
+}
 
 // precompiles h into its file; false when it can't be
 fn save_headers(h: saved_headers&) -> bool {
     val (dir, path) = (h.dir.as_str(), h.path.as_str());
     std::fs::create_dir_all(dir) catch |e| { return false; };
-    val had = std::fs::list_dir(dir) catch |e| { return false; };
-    if (had.len >= MAX_PCH) {
-        for (f&) in had.items() {
-            if (ends_with(f.as_str(), ".pch")) {
-                std::fs::remove_file(fmt2("{}/{}", S(dir), copy *f).as_str()) catch |e| {};
-            }
-        }
-    }
+    trim_headers(dir);
     var as_header: std::vec<str> = {};
     for (a&) in h.args.items() {
         put(&as_header, if (a.as_str() == "c++") "c++-header" else a.as_str());
@@ -9159,6 +9216,7 @@ fn save_headers(h: saved_headers&) -> bool {
     if (tu.tu == null || tu.first_error() != null) {
         return false;
     }
+    mark_used(path); // (first, so one just made never looks unused)
     // (by rename, so a build running alongside never reads half a file)
     var part = std::fmt::format("{}.{}.part", path, process_id());
     if (clang::clang_saveTranslationUnit(tu.tu, part.c_str(), 0) != 0) {

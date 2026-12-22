@@ -3802,6 +3802,40 @@ fn cpp_cache_emptied() {
 }
 
 #[test]
+fn cpp_cache_full() {
+    // a full cache of precompiled headers loses those used longest ago, never one a build used in the
+    // last minutes: it was emptied whole, under the builds reading it
+    let e = Env::new("cpp-cache-full");
+    let cache = e.dir.join("cache");
+    let heads = cache.join("cpp-headers");
+    std::fs::create_dir_all(&heads).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let day = 24 * 60 * 60;
+    for i in 0..30 {
+        std::fs::write(heads.join(format!("recent{i}.pch")), "").unwrap();
+        std::fs::write(heads.join(format!("recent{i}.pch.used")), now.to_string()).unwrap();
+    }
+    for (name, used) in [("older", now - 2 * day), ("old", now - day)] {
+        std::fs::write(heads.join(format!("{name}.pch")), "").unwrap();
+        std::fs::write(heads.join(format!("{name}.pch.used")), used.to_string()).unwrap();
+    }
+    std::fs::write(heads.join("unknown.pch"), "").unwrap(); // (one a voltc before these times made)
+    let run = || {
+        let out = Command::new(&e.voltc).args(["run", "cpp_cache_lost.volt", "--std"]).arg(Path::new(ROOT).join("std"))
+            .current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", &cache).output().unwrap();
+        assert_eq!(ok(out, "voltc run cpp_cache_lost.volt"), "1 2.5\n1 2.5\n");
+        let mut left: Vec<String> = std::fs::read_dir(&heads).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|f| f.ends_with(".pch")).collect();
+        left.sort();
+        left
+    };
+    let left = run();
+    assert_eq!(left.iter().filter(|f| f.starts_with("recent")).count(), 30, "{left:?}");
+    assert!(!left.iter().any(|f| f == "unknown.pch" || f == "older.pch") && left.iter().any(|f| f == "old.pch"), "{left:?}");
+    assert_eq!(left.len(), 32, "{left:?}");
+    assert_eq!(run(), left, "used again, not made again");
+}
+
+#[test]
 fn cpp_header_added() {
     // a header that's there now, where a __has_include looks or earlier on the path, is read: the
     // precompiled headers of the run before were taken as they were
