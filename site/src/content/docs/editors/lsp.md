@@ -19,8 +19,8 @@ is exactly what `voltc check` would.
 | Go to definition | functions, methods, fields (in a struct literal too), locals, parameters, globals, types, into std and dependencies too |
 | References | every use of a function, field, local or global (a local named in a format string, `"{total}"`, too) |
 | Document symbols | the outline: functions (attached ones too), structs with their fields, enums with their variants, traits with their fns, type aliases, globals, namespaces |
-| Completion | after `x.`, `x`'s fields and methods; after `a::`, what `a` declares; after `@`, the builtins and attributes; otherwise locals, the program's names and keywords |
-| Signature help | the declaration of the function being called, and which argument you're on |
+| Completion | after `x.` or `x->`, the fields and methods of what `x` is (a name, or a chain: `xs[0].from.`, `p.norm().`); after `a::`, what `a` declares (a type: its static fns); after `@`, the builtins and attributes; in a string's `{`, the locals; otherwise the function's locals, the program's names and keywords |
+| Signature help | the declarations of the function or method being called, with their doc comments, and which argument you're on |
 | Semantic tokens | what every name is, so a theme colors it by meaning: namespaces, structs, enums, traits, generic parameters, functions, methods, parameters, variables (a `val`, or a parameter without `var`, is read-only), fields, enum variants, `@builtins`; std's names are marked as the default library |
 | Inlay hints | the type of a `val`/`var`, a `for`/`match` binding or a closure parameter that doesn't write one; the parameter each call argument is for (not for one-letter parameters, nor where the argument already says it); what a block of 25 lines or more closes (`fn main`), after its `}` |
 | Code lenses | references above a function; above a type, how many fns are attached to it and for which traits; above a trait, the types that attach it; Run above `main` |
@@ -31,16 +31,21 @@ is exactly what `voltc check` would.
 
 ## What it checks
 
-Inlay hints, semantic tokens, code lenses, highlights, rename and quick fixes come from the last
-check, so while the text doesn't parse they wait for it to: the editor keeps what it showed, adjusted
-to the edits, and rename asks for the errors to be fixed first.
+While the text doesn't parse, hover, go to definition, references and highlights answer from the last
+check that did, at the places its names have moved to; the outline and folding are of what does
+parse. Inlay hints, semantic tokens, code lenses and quick fixes wait for it to parse: the editor
+keeps what it showed, adjusted to the edits. Rename asks for the errors to be fixed first.
 
-Every change re-checks the whole program: std, plus the document. When the file is under a bolt
-package's `src/`, the other `.volt` files there are part of the program too. The package's
-libraries, its own and its dependencies', come from `bolt metadata` (so `bolt` has to be on the
-editor's `PATH`), read again when `bolt.toml` changes. It runs offline, so a git dependency counts
-once `bolt fetch` or a build has downloaded it. A file inside a library is checked as part of that
-package, and a file of std as std's own. The package's features stay off, `default` included, so
+Every change re-checks the whole program: std, the document and, in a bolt package, the other files
+of the target it's part of (`src/`, or another executable's directory; an example or a test of one
+file is a program of its own, and one that `[build] files` names has the `bolt` package too). Files open in the editor count as the editor has them, saved or not,
+so an edit to one shows in the others at once; the rest as they are on disk, read again when one
+changes, where the editor tells the server so. The package's libraries, its own and its
+dependencies', come from `bolt metadata` (the `bolt` on the editor's `PATH`, or next to voltc), read
+again when `bolt.toml`, `bolt.lock` or a dependency's `bolt.toml` changes; when bolt has no answer,
+the server's log says why. It runs offline, so a git dependency counts once `bolt fetch` or a build
+has downloaded it. A file inside a library is checked as part of that package, and a file of std as
+std's own. The package's features stay off, `default` included, so
 `@cfg("feature", ...)` code is checked as a build without features would check it. Changes that
 arrive while the editor is still typing are batched, so a large program is checked once per pause,
 not once per key. A file without `main` (a library file, or one being written) is checked all the

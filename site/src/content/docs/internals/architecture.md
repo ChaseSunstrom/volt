@@ -50,7 +50,7 @@ source ─▶ lexer ─▶ parser ─▶ checker ─▶ typed IR ─┬─▶ cg
 | `cgen.volt`, `lgen.volt` | the C and LLVM backends |
 | `target.volt` | bare metal (`--target`): the targets and voltc's start code |
 | `diag.volt`, `suggest.volt` | diagnostics and "did you mean" |
-| `bindings.volt`, `doc.volt`, `lsp.volt`, `lsp_inline.volt` | bindings for other languages, `voltc doc`, the language server |
+| `bindings.volt`, `doc.volt`, `lsp.volt`, `lsp_complete.volt`, `lsp_inline.volt` | bindings for other languages, `voltc doc`, the language server |
 | `vm.volt` | Volt embedded in another program (`voltc/embed`), run by LLVM's JIT |
 | `main.volt` | the command line |
 | `sys.volt` | what voltc asks of the system where std has no call for it (build directories, canonical paths, the language server's streams), on Unix and Windows |
