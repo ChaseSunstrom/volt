@@ -129,3 +129,12 @@ pub fn mistaken(x: i32) i32 {
 pub fn fine() i32 {
     return 7;
 }
+
+/// Names that are one in Volt: match is a word of its own there.
+pub const Pair = struct {
+    match: i32,
+    match_: i32,
+};
+pub fn pair(match: i32, match_: i32) Pair {
+    return .{ .match = match - match_, .match_ = 0 };
+}

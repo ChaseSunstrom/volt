@@ -178,7 +178,8 @@ parameter is in both, so a call of it is ambiguous. A result of `Box<dyn Source<
 ### What's left out
 
 A function with a type the table doesn't have, and a type generic over a const
-(`Buf<const N: usize>`), are left out, and so is one whose glue rustc rejects, with its reason.
+(`Buf<const N: usize>`), are left out, and so is one whose glue rustc rejects, with its reason, and
+a function with a type's name (`fn token` next to `struct token`), which are one in Volt.
 `VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
 each and why: look there when a name you expect is missing.
 

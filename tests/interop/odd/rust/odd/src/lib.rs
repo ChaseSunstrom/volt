@@ -180,3 +180,59 @@ impl<T> Boxed<T> {
         Boxed { value }
     }
 }
+
+// Names that are one in Volt: match is a word of its own there, so match_ is what it's called.
+
+#[derive(Clone, Copy, PartialEq)]
+#[allow(non_camel_case_types)]
+pub enum Word {
+    r#match,
+    match_,
+    Other,
+}
+
+pub fn word(w: Word) -> i32 {
+    w as i32
+}
+
+pub fn next_word(w: Word) -> Word {
+    if w == Word::r#match { Word::match_ } else { Word::Other }
+}
+
+pub fn minus(r#match: i32, match_: i32) -> i32 {
+    r#match - match_
+}
+
+#[derive(Clone, Copy)]
+pub struct Match {
+    pub r#match: i32,
+    pub match_: i32,
+}
+
+pub fn matched() -> Match {
+    Match { r#match: 6, match_: 7 }
+}
+
+/// A type and a function, or a module and a function, of one name.
+#[allow(non_camel_case_types)]
+pub struct token {
+    pub at: i32,
+}
+
+pub fn token() -> token {
+    token { at: 8 }
+}
+
+pub fn a_token() -> token {
+    token()
+}
+
+pub mod spawn {
+    pub fn spawn() -> i32 {
+        9
+    }
+}
+
+pub fn spawn(x: i32) -> i32 {
+    x
+}

@@ -68,3 +68,15 @@ type Node struct {
 
 func (n *Node) After() int { return n.Next.Val }
 func NewNode() *Node       { return &Node{Val: 4} }
+
+// Two names for one value, and names that are one in Volt.
+type Color int
+
+const (
+	Red     Color = 1
+	Crimson Color = 1
+	Green   Color = 5
+)
+
+func Paint(c Color) Color             { return c + 4 }
+func Minus(match int, match_ int) int { return match - match_ }
