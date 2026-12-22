@@ -902,6 +902,7 @@ const RUNTIME: &str = r#"    use { "{PYH}" } as py;
         config.install_signal_handlers = 0; // the program's stay
         config.parse_argv = 0;
         config.configure_c_stdio = 0;
+        config.buffered_stdio = 0; // nothing ends Python, so what it prints to a pipe or a file goes out as it's printed
         var exe = std::string::from("{EXE}");
         var status = py::PyConfig_SetBytesString(&config, &config.executable, exe.c_str());
         if (py::PyStatus_Exception(status) == 0) {

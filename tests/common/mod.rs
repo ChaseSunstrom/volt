@@ -248,8 +248,9 @@ pub fn voltc() -> std::path::PathBuf {
 
 /// what the tests' commands don't take from whoever runs them: variables that make voltc use another
 /// std or target than the ones tested, and those a JVM announces on stderr ("Picked up
-/// JAVA_TOOL_OPTIONS: ..."), which is compared
-const NOT_INHERITED: [&str; 6] = ["VOLT_STD", "VOLT_TRIPLE", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS"];
+/// JAVA_TOOL_OPTIONS: ..."), which is compared; and the one that has Python write out what's printed at
+/// once, which hides text a program using Python loses
+const NOT_INHERITED: [&str; 7] = ["PYTHONUNBUFFERED", "VOLT_STD", "VOLT_TRIPLE", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS"];
 
 /// the C stage 0 made of voltc/src for this stage 1, which it leaves next to it
 #[allow(dead_code)]
