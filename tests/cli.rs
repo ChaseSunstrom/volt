@@ -80,6 +80,9 @@ fn misuse_says_what_is_wrong() {
         (&["check", "ok.volt", "--message-format", "xml"], 1, "--message-format takes human, short or json, not 'xml'"),
         (&["check", "ok.volt", "--color=blue"], 1, "--color takes auto, always or never, not 'blue'"),
         (&["check", "ok.volt", "--cfg", ""], 1, "--cfg wants KEY or KEY=VALUE"),
+        // (before the missing name, and the package's own errors)
+        (&["bindings", "--lang", "cobol"], 1, "--lang takes c, cpp, rust, zig, python, pyi, csharp, java, go, lua, dart, swift, kotlin, ruby, node, js, ts or json, not 'cobol'"),
+        (&["bindings", "std", "--lang", "luaa"], 1, "not 'luaa' (did you mean 'lua'?)"),
         (&["check", "nope.volt"], 1, "can't read nope.volt: no such file or directory"),
         (&["check", "sub"], 1, "sub is a directory: name its files, sub/*.volt"),
         (&["build", "ok.volt", "add.c"], 1, "add.c isn't Volt: --cc add.c passes it to the C compiler and linker"),
