@@ -108,7 +108,7 @@ attach fn check_decl(this: checker&, d: u32) -> compile_error!void {
             }
             match (*this.t.get(try this.struct_inst(d, {}, it.span))) {
                 .STRUCT(id) => {
-                    if (!this.si(id).resolving) { // (else it failed where it was used)
+                    if (!this.si(id).failed) { // (else it was said where it was used)
                         try this.struct_fields(id, this.name_span(it.span, s.name));
                     }
                 },

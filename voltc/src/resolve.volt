@@ -703,6 +703,7 @@ attach fn struct_fields_in(this: checker&, sid: u32, span: span, held: usize) ->
     this.resolve_fields(sid, held) catch |e| {
         this.si(sid).has_fields = false;
         this.si(sid).resolving = false;
+        this.si(sid).failed = true;
         return e;
     };
     this.si(sid).resolving = false;

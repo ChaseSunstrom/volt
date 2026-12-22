@@ -72,6 +72,7 @@ struct struct_info {
     fields: std::vec<field_info> = {};
     has_fields: bool = false;
     resolving: bool = false;
+    failed: bool = false; // its fields were asked for, and an error said what's wrong with them
     owns_field: str? = null; // @owns("field"): an owning pointer to owns_ty through that field
     owns_ty: u32 = 0;
     niche: u32? = null; // @owns and every other field takes no space: this field's null is an optional's none
