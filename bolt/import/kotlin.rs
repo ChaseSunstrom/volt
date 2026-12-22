@@ -16,9 +16,10 @@
 //   overloads -> Volt overloads; vararg xs: T (last) -> xs: T[..]; a typealias -> its type (a Volt
 //   type alias too); fun T.f() -> a method of an imported T, an attach fn on str, i32...; a nested
 //   class, enum or object -> Outer_Inner; a suspend fun -> its value (one that suspends throws)
-use super::glue::{number, prim, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
+use super::glue::{blame, number, prim, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use crate::foreign::{int_value, lex, toks_line, Cur, Tok};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -54,23 +55,28 @@ pub fn import(r: &Req) -> Result<(), String> {
         p.decls(t, None, false);
     }
     let (model, kotlin) = p.finish();
-    let (shim, volt) = Gen::new(&model, &r.alias, &kotlin).write(if files.len() == 1 { "the file" } else { "the files" });
-
     let shim_file = r.out.join("shim.kt");
-    crate::build::write_if_changed(&shim_file, &shim)?;
     // a static library: the files, the shim and the Kotlin/Native runtime (two imports' archives
     // link into one program and share one runtime)
     let name = format!("volt_import_{}", r.alias);
-    let mut c = Command::new(&kotlinc);
-    c.args(["-produce", "static", "-nowarn", "-o"]).arg(r.out.join(&name));
-    if r.release {
-        c.arg("-opt");
-    }
-    c.args(&files).arg(&shim_file);
-    let o = c.output().map_err(|e| format!("use kotlin: can't run {kotlinc}: {e} (set $KOTLINC_NATIVE to the kotlinc-native to use)"))?;
-    if !o.status.success() {
-        return Err(format!("use kotlin: kotlinc-native couldn't build the glue for {}:\n{}{}", names.join(", "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
-    }
+    let build = |_: &[String], barred: &BTreeMap<String, String>| {
+        let model = Model { barred: barred.clone(), ..model.clone() };
+        let (shim, volt, parts) = Gen::new(&model, &r.alias, &kotlin).write(if files.len() == 1 { "the file" } else { "the files" });
+        crate::build::write_if_changed(&shim_file, &shim)?;
+        let mut c = Command::new(&kotlinc);
+        c.args(["-produce", "static", "-nowarn", "-o"]).arg(r.out.join(&name));
+        if r.release {
+            c.arg("-opt");
+        }
+        c.args(&files).arg(&shim_file);
+        let o = c.output().map_err(|e| format!("use kotlin: can't run {kotlinc}: {e} (set $KOTLINC_NATIVE to the kotlinc-native to use)"))?;
+        if o.status.success() {
+            return Ok((volt, String::new()));
+        }
+        let errors = format!("use kotlin: kotlinc-native couldn't build the glue for {}:\n{}{}", names.join(", "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        Err(super::Rejected { parts: blame(&parts, &shim_file, &errors), errors })
+    };
+    let (volt, _) = super::build_glue(&RefCell::default(), &[], build)?;
     let lib = r.out.join(format!("lib{name}.a"));
     let mut flags = vec![lib.display().to_string()];
     // what the runtime needs, as konan.properties' linkerKonanFlags say for each system
@@ -578,7 +584,7 @@ impl Parser {
     /// T::new for a constructor of owner's with these parameters (T::new_<first> when there's one)
     fn ctor(&mut self, owner: &str, params: Vec<(String, Option<Ty>)>, skip: Option<&'static str>) {
         let name = if self.taken.contains(&(owner.to_string(), "new".to_string())) { format!("new_{}", params.first().map_or("", |p| p.0.as_str())) } else { "new".into() };
-        let s = Sig { name, recv: Recv::None, params, ret: Some(Ty::SelfTy), skip, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let s = Sig { name, recv: Recv::None, params, ret: Some(Ty::SelfTy), skip, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         self.add(Some(owner), s, CallInfo { init: true, ..CallInfo::default() });
     }
 
@@ -636,7 +642,7 @@ impl Parser {
             return;
         }
         let recv = if owner.is_none() || statics { Recv::None } else { Recv::Ref };
-        let mut s = Sig { name, recv, params: Vec::new(), ret, skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let mut s = Sig { name, recv, params: Vec::new(), ret, skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         let spread = self.params(&items, owner, &mut s, &mut Vec::new());
         if generic {
             s.skip = Some("it's generic");
@@ -692,7 +698,7 @@ impl Parser {
         if m.private || self.no_ctor.contains(o) {
             return;
         }
-        let mut s = Sig { name: String::new(), recv: Recv::None, params: Vec::new(), ret: None, skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let mut s = Sig { name: String::new(), recv: Recv::None, params: Vec::new(), ret: None, skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         if self.params(&items, Some(o), &mut s, &mut Vec::new()).is_some() {
             s.skip = Some("a vararg constructor");
         }
@@ -791,7 +797,7 @@ impl Parser {
         // the primary constructor and its properties
         if let Some(items) = ctor {
             self.has_ctor.insert(name.clone());
-            let mut s = Sig { name: String::new(), recv: Recv::None, params: Vec::new(), ret: None, skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+            let mut s = Sig { name: String::new(), recv: Recv::None, params: Vec::new(), ret: None, skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
             let mut props = Vec::new();
             if self.params(&items, Some(&name), &mut s, &mut props).is_some() {
                 s.skip = Some("a vararg constructor");
@@ -853,7 +859,7 @@ impl Parser {
     /// a property read as a method without arguments (statics: an object's or a companion's)
     fn property_method(&mut self, owner: &str, name: String, t: Option<Ty>, statics: bool) {
         let recv = if statics { Recv::None } else { Recv::Ref };
-        let s = Sig { name, recv, params: Vec::new(), ret: t, skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let s = Sig { name, recv, params: Vec::new(), ret: t, skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         self.add(Some(owner), s, CallInfo { prop: true, ..CallInfo::default() });
     }
 
@@ -1769,7 +1775,7 @@ fun describe(x: Int): String = "b"
         for gone in ["label (an extension property)", "shout (an extension property)"] {
             assert!(m.left_out.iter().any(|l| l.starts_with(gone)), "{gone}: {:?}", m.left_out);
         }
-        let (shim, volt) = Gen::new(&m, "x", &k).write("the file");
+        let (shim, volt, _) = Gen::new(&m, "x", &k).write("the file");
         assert!(!volt.contains("describe (an overload"), "an attach fn and a free fn of the same types are both Volt's: {volt}");
         assert!(!shim.contains("import kotlin.coroutines.*") && shim.contains("kotlin.coroutines.Continuation("), "the prelude names what it uses");
     }

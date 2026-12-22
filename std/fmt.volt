@@ -22,14 +22,29 @@ namespace fmt {
     @attributes([@runtime("volt_print_f64")])
     fn print_f64(sink: void*, v: f64) -> void {
         var buf: u8[32];
-        val n = shortest(&buf[0], v, false);
+        val n = shortest(&buf[0], v, 64);
         rt_put(sink, @cast<cstr>(&buf[0]), n);
     }
 
     @attributes([@runtime("volt_print_f32")])
     fn print_f32(sink: void*, v: f32) -> void {
         var buf: u8[32];
-        val n = shortest(&buf[0], @cast<f64>(v), true);
+        val n = shortest(&buf[0], @cast<f64>(v), 32);
+        rt_put(sink, @cast<cstr>(&buf[0]), n);
+    }
+
+    // an f16, as the f64 that holds it
+    @attributes([@runtime("volt_print_f16")])
+    fn print_f16(sink: void*, v: f64) -> void {
+        var buf: u8[32];
+        val n = shortest(&buf[0], v, 16);
+        rt_put(sink, @cast<cstr>(&buf[0]), n);
+    }
+
+    @attributes([@runtime("volt_print_f128")])
+    fn print_f128(sink: void*, v: f128) -> void {
+        var buf: u8[48];
+        val n = shortest_quad(&buf[0], @bitcast<u128>(v));
         rt_put(sink, @cast<cstr>(&buf[0]), n);
     }
 
@@ -181,8 +196,17 @@ namespace fmt {
     }
 
     // pre (a sign, 0x...), body, `zeros` zeros and tail, padded to width
-    fn pad(sink: void*, fill: u32, align0: i32, flags: i32, width: i32, numeric: bool, pre: u8*, pre_n: usize, body: u8*, n: usize, zeros: usize, tail: u8*, tail_n: usize) -> void {
-        val have = utf8_count(pre, pre_n) + utf8_count(body, n) + zeros + utf8_count(tail, tail_n);
+    fn pad(sink: void*, fill: u32, align: i32, flags: i32, width: i32, numeric: bool, pre: u8*, pre_n: usize, body: u8*, n: usize, zeros: usize, tail: u8*, tail_n: usize) -> void {
+        val right = pad_left(sink, fill, align, flags, width, numeric, pre, pre_n, utf8_count(body, n) + zeros + utf8_count(tail, tail_n));
+        rt_put(sink, @cast<cstr>(body), n);
+        fill_n(sink, '0', zeros);
+        rt_put(sink, @cast<cstr>(tail), tail_n);
+        fill_n(sink, fill, right);
+    }
+
+    // the padding on the left of pre and `rest` characters after it, with pre; how much goes on the right
+    fn pad_left(sink: void*, fill: u32, align0: i32, flags: i32, width: i32, numeric: bool, pre: u8*, pre_n: usize, rest: usize) -> usize {
+        val have = utf8_count(pre, pre_n) + rest;
         var padn: usize = 0;
         if (width > 0 && @cast<usize>(width) > have) {
             padn = @cast<usize>(width) - have;
@@ -191,10 +215,7 @@ namespace fmt {
             // zero padding goes between the sign (or 0x) and the digits
             rt_put(sink, @cast<cstr>(pre), pre_n);
             fill_n(sink, '0', padn);
-            rt_put(sink, @cast<cstr>(body), n);
-            fill_n(sink, '0', zeros);
-            rt_put(sink, @cast<cstr>(tail), tail_n);
-            return;
+            return 0;
         }
         var align = align0;
         if (align == 0) {
@@ -211,10 +232,7 @@ namespace fmt {
         }
         fill_n(sink, fill, left);
         rt_put(sink, @cast<cstr>(pre), pre_n);
-        rt_put(sink, @cast<cstr>(body), n);
-        fill_n(sink, '0', zeros);
-        rt_put(sink, @cast<cstr>(tail), tail_n);
-        fill_n(sink, fill, padn - left);
+        return padn - left;
     }
 
     @attributes([@runtime("volt_fmt_text")])
@@ -684,11 +702,18 @@ namespace fmt {
         return at;
     }
 
+    // narrow: 0 for an f64, 1 for an f32 and 2 for an f16, as the f64 that holds it
     @attributes([@runtime("volt_fmt_f")])
-    fn fmt_f(sink: void*, v: f64, f32: i32, fill: u32, align: i32, flags: i32, width: i32, prec: i32, ty: i32) -> void {
+    fn fmt_f(sink: void*, v: f64, narrow: i32, fill: u32, align: i32, flags: i32, width: i32, prec: i32, ty: i32) -> void {
         val b = f64_bits(v);
         val ex = (b >> 52) & 2047;
         val is_nan = ex == 2047 && (b & 4503599627370495) != 0;
+        var bits: u32 = 64;
+        if (narrow == 1) {
+            bits = 32;
+        } else if (narrow == 2) {
+            bits = 16;
+        }
         var neg = !is_nan && (b >> 63) != 0;
         var pre: u8[1];
         var pn: usize = 0;
@@ -716,39 +741,9 @@ namespace fmt {
                 exp_digits(&x, @cast<usize>(prec), &buf[0], &n, &zeros, &e);
             } else {
                 // the shortest digits that read back the same, as d.ddd
-                var d: decimal = { digits: 0, exp: 0 };
-                if ((b & 9223372036854775807) != 0) {
-                    if (f32 != 0) {
-                        val fb = f32_bits(@cast<f32>(v));
-                        d = f2d(fb & 8388607, (fb >> 23) & 255);
-                    } else {
-                        d = d2d(b & 4503599627370495, @cast<u32>(ex));
-                    }
-                }
-                var rev: u8[20];
-                var p: usize = 0;
-                var dg = d.digits;
-                loop {
-                    rev[p] = @cast<u8>(dg % 10) + '0';
-                    dg /= 10;
-                    p += 1;
-                    if (dg == 0) {
-                        break;
-                    }
-                }
-                buf[0] = rev[p - 1];
-                n = 1;
-                if (p > 1) {
-                    buf[1] = '.';
-                    n = 2;
-                    var i = p - 1;
-                    while (i > 0) {
-                        i -= 1;
-                        buf[n] = rev[i];
-                        n += 1;
-                    }
-                }
-                e = @cast<i32>(p) - 1 + d.exp;
+                var digits: u8[20];
+                val p = float_digits(&digits[0], b, bits, &e);
+                n = point_after_first(&buf[0], &digits[0], p);
             }
             tn = exp_text(&tail[0], e, ty == 'E');
         } else if (prec >= 0) {
@@ -756,7 +751,7 @@ namespace fmt {
             fixed(&x, @cast<usize>(prec), &buf[0], &n, &zeros);
         } else {
             // the shortest text that reads back the same (what {} prints)
-            n = shortest(&buf[0], v, f32 != 0);
+            n = shortest(&buf[0], v, bits);
             if (buf[0] == '-') {
                 for (i) in 1..n {
                     buf[i - 1] = buf[i];
@@ -965,16 +960,17 @@ namespace fmt {
         return shortest_digits(vr, vp, vm, vm_tz, vr_tz, accept, 0, e10);
     }
 
-    // an f32's shortest decimal (finite, not zero)
-    fn f2d(mant: u32, ex: u32) -> decimal {
+    // an f32's shortest decimal, or an f16's (finite, not zero), whose mantissa has `fbits` bits; an
+    // f16's exponents are among an f32's, so the tables serve both
+    fn f2d(mant: u32, ex: u32, fbits: i32, bias: i32) -> decimal {
         var e2: i32 = 0;
         var m2: u32 = 0;
         if (ex == 0) {
-            e2 = 1 - 127 - 23 - 2;
+            e2 = 1 - bias - fbits - 2;
             m2 = mant;
         } else {
-            e2 = @cast<i32>(ex) - 127 - 23 - 2;
-            m2 = (@cast<u32>(1) << 23) | mant;
+            e2 = @cast<i32>(ex) - bias - fbits - 2;
+            m2 = (@cast<u32>(1) << @cast<u32>(fbits)) | mant;
         }
         val accept = (m2 & 1) == 0;
         val mv = 4 * m2;
@@ -1052,107 +1048,120 @@ namespace fmt {
         return @bitcast<u32>(v);
     }
 
-    // v as the shortest text that reads back as the same value (as an f32 when f32 is set), the way
-    // %g would print that many digits: 1.5, 0.0001, 1e-05, 1.5e+16, inf, nan; below 1e16 a whole
-    // number is written out (1500, not 1.5e+03). Writes at most 32 bytes at out; returns how many
-    fn shortest(out: u8*, v: f64, f32: bool) -> usize {
-        val buf = @slice(out, 32);
-        var n: usize = 0;
-        // NaN by its bits: no float comparison (cores without an FPU would call a routine for one)
-        if ((f64_bits(v) & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000) {
-            buf[0] = 'n';
-            buf[1] = 'a';
-            buf[2] = 'n';
-            return 3; // not -nan: a NaN's sign bit depends on how it was made
+    // the shortest digits that read back as the float `bits` wide (16, 32 or 64) whose value the f64 of
+    // bits b holds (finite): as text at out (at most 17), the first digit's exponent in e; how many
+    fn float_digits(out: u8*, b: u64, bits: u32, e: i32&) -> usize {
+        val ex = @cast<u32>((b >> 52) & 2047);
+        val mant = b & 4503599627370495;
+        *e = 0;
+        if (ex == 0 && mant == 0) {
+            out[0] = '0';
+            return 1;
         }
-        var neg = false;
         var d: decimal = { digits: 0, exp: 0 };
-        var zero = false;
-        var inf = false;
-        if (f32) {
-            val b = f32_bits(@cast<f32>(v));
-            neg = (b >> 31) != 0;
-            val ex = (b >> 23) & 255;
-            val mant = b & 8388607;
-            if (ex == 255) {
-                inf = true;
-            } else if (ex == 0 && mant == 0) {
-                zero = true;
+        if (bits == 32) {
+            val fb = f32_bits(@cast<f32>(@bitcast<f64>(b)));
+            d = f2d(fb & 8388607, (fb >> 23) & 255, 23, 127);
+        } else if (bits == 16) {
+            // the f16's own mantissa and exponent, by shifts: a conversion would be a library call
+            val m = @cast<u32>(mant >> 42);
+            if (ex >= 1009) {
+                d = f2d(m, ex - 1008, 10, 15);
             } else {
-                d = f2d(mant, ex);
+                d = f2d((1024 | m) >> (1009 - ex), 0, 10, 15);
             }
         } else {
-            val b = f64_bits(v);
-            neg = (b >> 63) != 0;
-            val ex = @cast<u32>((b >> 52) & 2047);
-            val mant = b & 4503599627370495;
-            if (ex == 2047) {
-                inf = true;
-            } else if (ex == 0 && mant == 0) {
-                zero = true;
-            } else {
-                d = d2d(mant, ex);
-            }
+            d = d2d(mant, ex);
         }
+        var rev: u8[20];
+        var p: usize = 0;
+        var x = d.digits;
+        while (x != 0) {
+            rev[p] = @cast<u8>(x % 10) + '0';
+            x /= 10;
+            p += 1;
+        }
+        for (i) in 0..p {
+            out[i] = rev[p - 1 - i];
+        }
+        *e = @cast<i32>(p) - 1 + d.exp;
+        return p;
+    }
+
+    // d.ddd from p digits; how many bytes
+    fn point_after_first(out: u8*, digits: u8*, p: usize) -> usize {
+        out[0] = digits[0];
+        if (p == 1) {
+            return 1;
+        }
+        out[1] = '.';
+        for (i) in 1..p {
+            out[i + 1] = digits[i];
+        }
+        return p + 1;
+    }
+
+    // v as the shortest text that reads back as the same value (as an f32 or an f16 when bits is 32 or
+    // 16, not 64), the way %g would print that many digits: 1.5, 0.0001, 1e-05, 1.5e+16, inf, nan;
+    // below 1e16 a whole number is written out (1500, not 1.5e+03). Writes at most 32 bytes at out;
+    // returns how many
+    fn shortest(out: u8*, v: f64, bits: u32) -> usize {
+        val b = f64_bits(v);
+        // NaN by its bits: no float comparison (cores without an FPU would call a routine for one)
+        val a = b & 0x7FFFFFFFFFFFFFFF;
+        if (a >= 0x7FF0000000000000) {
+            return no_digits(out, a > 0x7FF0000000000000, (b >> 63) != 0);
+        }
+        var digits: u8[20];
+        var e: i32 = 0;
+        val p = float_digits(&digits[0], b, bits, &e);
+        return plain_text(out, (b >> 63) != 0, &digits[0], p, e);
+    }
+
+    // nan, inf or -inf; not -nan: a NaN's sign bit depends on how it was made
+    fn no_digits(out: u8*, nan: bool, neg: bool) -> usize {
+        var text = "inf";
+        if (nan) {
+            text = "nan";
+        } else if (neg) {
+            text = "-inf";
+        }
+        for (i) in 0..text.len {
+            out[i] = text[i];
+        }
+        return text.len;
+    }
+
+    // p digits (the first nonzero, or a single 0), the first one's exponent e, as %g lays them out
+    fn plain_text(out: u8*, neg: bool, digits: u8*, p: usize, e: i32) -> usize {
+        val buf = @slice(out, 48);
+        var n: usize = 0;
         if (neg) {
             buf[n] = '-';
             n += 1;
         }
-        if (inf) {
-            buf[n] = 'i';
-            buf[n + 1] = 'n';
-            buf[n + 2] = 'f';
-            return n + 3;
-        }
-        if (zero) {
-            buf[n] = '0';
-            return n + 1;
-        }
-        // the digits, most significant first
-        var digits: u8[20];
-        var p: i32 = 0;
-        var x = d.digits;
-        while (x != 0) {
-            digits[@cast<usize>(p)] = @cast<u8>(x % 10) + '0';
-            x /= 10;
-            p += 1;
-        }
-        for (k) in 0..@cast<usize>(p / 2) {
-            val t = digits[k];
-            digits[k] = digits[@cast<usize>(p) - 1 - k];
-            digits[@cast<usize>(p) - 1 - k] = t;
-        }
-        val up = @cast<usize>(p);
-        val e = p - 1 + d.exp; // the exponent of the first digit
-        if (e < -4 || (e >= p && e >= 16)) {
+        if (e < -4 || (e >= @cast<i32>(p) && e >= 16)) {
             // d.ddde+XX
-            buf[n] = digits[0];
-            n += 1;
-            if (p > 1) {
-                buf[n] = '.';
-                n += 1;
-                for (k) in 1..up {
-                    buf[n] = digits[k];
-                    n += 1;
-                }
-            }
+            n += point_after_first(@cast<u8*>(@cast<usize>(out) + n), digits, p);
             buf[n] = 'e';
-            n += 1;
+            buf[n + 1] = '+';
             var ae = e;
             if (e < 0) {
-                buf[n] = '-';
+                buf[n + 1] = '-';
                 ae = -e;
-            } else {
-                buf[n] = '+';
             }
-            n += 1;
-            if (ae >= 100) {
-                buf[n] = @cast<u8>(ae / 100) + '0';
+            n += 2;
+            // two digits of it at least, up to an f128's four
+            var unit: i32 = 10;
+            while (ae / unit >= 10) {
+                unit *= 10;
+            }
+            while (unit > 0) {
+                buf[n] = @cast<u8>(ae / unit % 10) + '0';
                 n += 1;
+                unit /= 10;
             }
-            buf[n] = @cast<u8>(ae / 10 % 10) + '0';
-            buf[n + 1] = @cast<u8>(ae % 10) + '0';
-            return n + 2;
+            return n;
         }
         if (e < 0) {
             // 0.000ddd
@@ -1163,7 +1172,7 @@ namespace fmt {
                 buf[n] = '0';
                 n += 1;
             }
-            for (k) in 0..up {
+            for (k) in 0..p {
                 buf[n] = digits[k];
                 n += 1;
             }
@@ -1172,23 +1181,449 @@ namespace fmt {
         // ddd.ddd, or ddd000
         val whole = @cast<usize>(e + 1);
         for (k) in 0..whole {
-            if (k < up) {
+            if (k < p) {
                 buf[n] = digits[k];
             } else {
                 buf[n] = '0';
             }
             n += 1;
         }
-        if (up > whole) {
+        if (p > whole) {
             buf[n] = '.';
             n += 1;
-            for (k) in whole..up {
+            for (k) in whole..p {
                 buf[n] = digits[k];
                 n += 1;
             }
         }
         return n;
     }
+
+    // ---------- f128 ----------
+    //
+    // Ryu's tables for 113 bits and exponents to 16383 would be far bigger than this: the value is a
+    // fraction of two big integers, scaled by a power of 10 to be below 10, and its whole part is one
+    // digit after another (Steele and White's algorithm, with Burger and Dybvig's scaling). The digits
+    // are exact, so the same code writes the shortest ones and as many as a precision asks for. About
+    // 7 KB of stack while it runs
+
+    // limbs of 32 bits, the least significant first: room for the smallest f128's denominator, 2^16496,
+    // and the numerator that is up to 10 times that, shifted to fill its top limb
+    val BIG_LIMBS: usize = 524;
+
+    struct big {
+        n: usize; // limbs in use: the last isn't 0
+        d: u32[524];
+    }
+
+    fn big_trim(x: big&) -> void {
+        while (x.n > 0 && x.d[x.n - 1] == 0) {
+            x.n -= 1;
+        }
+    }
+
+    // x *= m
+    fn big_mul(x: big&, m: u32) -> void {
+        var carry: u64 = 0;
+        for (i) in 0..x.n {
+            val t = @cast<u64>(x.d[i]) * @cast<u64>(m) + carry;
+            x.d[i] = @cast<u32>(t & 0xFFFFFFFF);
+            carry = t >> 32;
+        }
+        if (carry != 0) {
+            x.d[x.n] = @cast<u32>(carry);
+            x.n += 1;
+        }
+    }
+
+    // x *= 10^n
+    fn big_pow10(x: big&, n: i32) -> void {
+        var left = n;
+        while (left >= 9) {
+            big_mul(x, 1000000000);
+            left -= 9;
+        }
+        while (left > 0) {
+            big_mul(x, 10);
+            left -= 1;
+        }
+    }
+
+    // x = v * 2^s
+    fn big_set(x: big&, v: u128, s: i32) -> void {
+        val w = @cast<usize>(s / 32);
+        for (i) in 0..w {
+            x.d[i] = 0;
+        }
+        x.n = w;
+        var left = v;
+        while (left != 0) {
+            x.d[x.n] = @cast<u32>(left & 0xFFFFFFFF);
+            x.n += 1;
+            left >>= 32;
+        }
+        big_mul(x, @cast<u32>(1) << @cast<u32>(s % 32));
+    }
+
+    // x -= k * y, for an x no less than that
+    fn big_sub(x: big&, k: u32, y: big&) -> void {
+        var over: u64 = 0; // what the limbs below take from this one
+        for (i) in 0..x.n {
+            if (i < y.n) {
+                over += @cast<u64>(y.d[i]) * @cast<u64>(k);
+            }
+            val low = @cast<u32>(over & 0xFFFFFFFF);
+            over >>= 32;
+            if (x.d[i] < low) {
+                over += 1;
+            }
+            x.d[i] = x.d[i] -% low;
+        }
+        big_trim(x);
+    }
+
+    // a + k * b against c: -1, 0 or 1
+    fn big_cmp(a: big&, k: i64, b: big&, c: big&) -> i32 {
+        var n = a.n;
+        if (k != 0 && b.n > n) {
+            n = b.n;
+        }
+        if (c.n > n) {
+            n = c.n;
+        }
+        var carry: i64 = 0;
+        var same = true;
+        for (i) in 0..n {
+            var t = carry;
+            if (i < a.n) {
+                t += @cast<i64>(a.d[i]);
+            }
+            if (k != 0 && i < b.n) {
+                t += k * @cast<i64>(b.d[i]);
+            }
+            if (i < c.n) {
+                t -= @cast<i64>(c.d[i]);
+            }
+            same = same && (t & 0xFFFFFFFF) == 0;
+            carry = t >> 32;
+        }
+        if (carry < 0) {
+            return -1;
+        }
+        if (carry > 0 || !same) {
+            return 1;
+        }
+        return 0;
+    }
+
+    // an f128's value: num / den * 10^e, num / den below 10 (and at least 1, but where quad_of says)
+    struct quad {
+        num: big;
+        den: big;
+        gap: big; // half the distance to the next f128 up is 2 gap / den
+        e: i32;
+    }
+
+    // the finite f128 of bits b (its sign left out). With ends, e counts the end of the interval of
+    // decimals that read back as b: 9.99..9 is 0.99..9 * 10 when 10 is one of them
+    fn quad_of(x: quad&, b: u128, ends: bool) -> void {
+        val ex = @cast<i32>((b >> 112) & 32767);
+        var m = b & ((@cast<u128>(1) << 112) - 1);
+        var e2: i32 = -16494;
+        if (ex != 0) {
+            m |= @cast<u128>(1) << 112;
+            e2 = ex - 16495;
+        }
+        var up: i32 = 0;
+        var down: i32 = 0;
+        if (e2 > 0) {
+            up = e2;
+        } else {
+            down = -e2;
+        }
+        big_set(&x.num, m << 2, up);
+        big_set(&x.den, 4, down);
+        big_set(&x.gap, 1, up);
+        x.e = 0;
+        if (m == 0) {
+            return;
+        }
+        // floor(log10(2^k)) + 1, for the k with 2^k <= value < 2^(k+1): e, or one more than it
+        var k = e2 - 1;
+        while (m != 0) {
+            m >>= 1;
+            k += 1;
+        }
+        x.e = @cast<i32>((@cast<i64>(k) * 1292913986) >> 32) + 1;
+        if (x.e > 0) {
+            big_pow10(&x.den, x.e);
+        } else {
+            big_pow10(&x.num, -x.e);
+            big_pow10(&x.gap, -x.e);
+        }
+        var c = big_cmp(&x.num, 0, &x.gap, &x.den);
+        if (ends) {
+            c = big_cmp(&x.num, 2, &x.gap, &x.den);
+            if (c == 0 && (b & 1) != 0) {
+                c = -1; // (an end reads back as the even f128 next to it)
+            }
+        }
+        if (c < 0) {
+            big_mul(&x.num, 10);
+            big_mul(&x.gap, 10);
+            x.e -= 1;
+        }
+        // den's top bit in its top limb, which quad_digit divides by
+        var shift: u32 = 1;
+        var top = x.den.d[x.den.n - 1];
+        while ((top >> 31) == 0) {
+            top <<= 1;
+            shift <<= 1;
+        }
+        big_mul(&x.num, shift);
+        big_mul(&x.den, shift);
+        big_mul(&x.gap, shift);
+    }
+
+    // num / den's whole part, below 10, taken off num
+    fn quad_digit(x: quad&) -> u8 {
+        val n = x.den.n;
+        var top: u64 = 0;
+        if (x.num.n > n) {
+            top = @cast<u64>(x.num.d[n]) << 32;
+        }
+        if (x.num.n >= n) {
+            top |= @cast<u64>(x.num.d[n - 1]);
+        }
+        // by the top limbs it's right, or one too low
+        var q = @cast<u32>(top / (@cast<u64>(x.den.d[n - 1]) + 1));
+        big_sub(&x.num, q, &x.den);
+        if (big_cmp(&x.num, 0, &x.gap, &x.den) >= 0) {
+            big_sub(&x.num, 1, &x.den);
+            q += 1;
+        }
+        return @cast<u8>(q);
+    }
+
+    // the shortest digits that read back as the finite f128 of bits b, and of those the nearest, as text
+    // at out (at most 36), the first digit's exponent in e; how many
+    @attributes([@noinline]) // (inlined at each print, its big integers would add up on the stack)
+    fn quad_digits(out: u8*, b: u128, e: i32&) -> usize {
+        *e = 0;
+        if ((b << 1) == 0) {
+            out[0] = '0';
+            return 1;
+        }
+        var x: quad;
+        quad_of(&x, b, true);
+        *e = x.e;
+        val even = (b & 1) == 0;
+        // the f128 below a power of 2 is half as far as the one above
+        val ex = (b >> 112) & 32767;
+        var below: i64 = 2;
+        if ((b << 16) == 0 && ex > 1) {
+            below = 1;
+        }
+        var n: usize = 0;
+        loop {
+            var d = quad_digit(&x);
+            val lo = big_cmp(&x.gap, below - 1, &x.gap, &x.num);
+            val hi = big_cmp(&x.num, 2, &x.gap, &x.den);
+            val down = lo > 0 || (lo == 0 && even); // the digits so far read back as b
+            val up = hi > 0 || (hi == 0 && even);   // and so they do with the last one up by one
+            if (down || up) {
+                val half = big_cmp(&x.num, 1, &x.num, &x.den);
+                if (up && (!down || half > 0 || (half == 0 && d % 2 == 1))) {
+                    d += 1;
+                }
+                out[n] = d + '0';
+                return n + 1;
+            }
+            out[n] = d + '0';
+            n += 1;
+            big_mul(&x.num, 10);
+            big_mul(&x.gap, 10);
+        }
+    }
+
+    // an f128's bits as shortest gives an f64: at most 48 bytes at out
+    fn shortest_quad(out: u8*, b: u128) -> usize {
+        val a = b & ~(@cast<u128>(1) << 127);
+        val inf = @cast<u128>(32767) << 112;
+        val neg = (b >> 127) != 0;
+        if (a >= inf) {
+            return no_digits(out, a > inf, neg);
+        }
+        var digits: u8[40];
+        var e: i32 = 0;
+        val p = quad_digits(&digits[0], a, &e);
+        return plain_text(out, neg, &digits[0], p, e);
+    }
+
+    // an f128's digits on their way out: where a precision puts the '.', the padding and the exponent.
+    // They aren't kept: there can be 4933 before the '.' and 16494 after it
+    struct quad_text {
+        sink: void*;
+        fill: u32;
+        align: i32;
+        flags: i32;
+        width: i32;
+        pre: u8[1]; // the sign
+        pre_n: usize;
+        prec: usize;
+        ty: i32;      // 'e' or 'E': d.ddde1, else ddd.ddd
+        whole: usize; // digits still to come before the '.'
+        right: usize; // padding after it all
+        tail: u8[8];  // e and the exponent
+        tail_n: usize;
+    }
+
+    // n times digit d
+    fn quad_put(t: quad_text&, d: u8, n: usize) -> void {
+        var left = n;
+        if (t.whole > 0) {
+            var now = left;
+            if (now > t.whole) {
+                now = t.whole;
+            }
+            fill_n(t.sink, @cast<u32>(d), now);
+            left -= now;
+            t.whole -= now;
+            if (t.whole == 0 && t.prec > 0) {
+                fill_n(t.sink, '.', 1);
+            }
+        }
+        fill_n(t.sink, @cast<u32>(d), left);
+    }
+
+    // what comes before the first digit that isn't 0, whose exponent is e
+    fn quad_open(t: quad_text&, e: i32) -> void {
+        var zeros: usize = 0;
+        t.whole = 1;
+        t.tail_n = 0;
+        if (t.ty == 'e' || t.ty == 'E') {
+            t.tail_n = exp_text(&t.tail[0], e, t.ty == 'E');
+        } else if (e >= 0) {
+            t.whole = @cast<usize>(e) + 1;
+        } else {
+            zeros = @cast<usize>(-e);
+        }
+        var n = t.whole + t.tail_n;
+        if (t.prec > 0) {
+            n += 1 + t.prec;
+        }
+        t.right = pad_left(t.sink, t.fill, t.align, t.flags, t.width, true, &t.pre[0], t.pre_n, n);
+        if (zeros > t.prec + 1) {
+            zeros = t.prec + 1; // (all its digits)
+        }
+        quad_put(t, '0', zeros);
+    }
+
+    // the finite f128 of bits b (without its sign) rounded to t's precision, ties to the even digit
+    @attributes([@noinline]) // (as quad_digits)
+    fn quad_fixed(t: quad_text&, b: u128) -> void {
+        var x: quad;
+        quad_of(&x, b, false);
+        // how many digits, from the first that isn't 0
+        var want = @cast<i32>(t.prec) + 1;
+        if (t.ty != 'e' && t.ty != 'E') {
+            want += x.e;
+        }
+        // a digit waits, with the 9s after it, until it's known that no carry changes them; before the
+        // first there's a 0 that only a carry writes
+        var wait: u8 = 0;
+        var nines: usize = 0;
+        var open = false;
+        var last: u8 = 0;
+        for (i) in 0..want {
+            if (i > 0) {
+                big_mul(&x.num, 10);
+            }
+            last = quad_digit(&x);
+            if (last == 9) {
+                nines += 1;
+                continue;
+            }
+            if (open) {
+                quad_put(t, wait + '0', 1);
+            } else {
+                quad_open(t, x.e);
+                open = true;
+            }
+            quad_put(t, '9', nines);
+            wait = last;
+            nines = 0;
+        }
+        var up = false;
+        if (want >= 0) {
+            if (want == 0) {
+                big_mul(&x.den, 10); // the first digit is the one after the last to write
+            }
+            val half = big_cmp(&x.num, 1, &x.num, &x.den);
+            up = half > 0 || (half == 0 && last % 2 == 1);
+        }
+        var nine: u8 = '9';
+        if (up) {
+            wait += 1;
+            nine = '0';
+        }
+        if (open) {
+            quad_put(t, wait + '0', 1);
+        } else if (up) {
+            quad_open(t, x.e + 1);
+            quad_put(t, '1', 1);
+            if (t.ty == 'e' || t.ty == 'E') {
+                nines -= 1; // 9.99 became 1.00e1: a digit fewer after the 1
+            }
+        } else {
+            quad_open(t, x.e);
+        }
+        quad_put(t, nine, nines);
+        rt_put(t.sink, @cast<cstr>(&t.tail[0]), t.tail_n);
+        fill_n(t.sink, t.fill, t.right);
+    }
+
+    @attributes([@runtime("volt_fmt_f128")])
+    fn fmt_f128(sink: void*, v: f128, fill: u32, align: i32, flags: i32, width: i32, prec: i32, ty: i32) -> void {
+        val b = @bitcast<u128>(v);
+        val a = b & ~(@cast<u128>(1) << 127);
+        val inf = @cast<u128>(32767) << 112;
+        var t: quad_text;
+        t.pre_n = 0;
+        if (a <= inf && (b >> 127) != 0) {
+            t.pre[0] = '-';
+            t.pre_n = 1;
+        } else if ((flags & F_PLUS) != 0) {
+            t.pre[0] = '+';
+            t.pre_n = 1;
+        }
+        if (a < inf && prec >= 0) {
+            t.sink = sink;
+            t.fill = fill;
+            t.align = align;
+            t.flags = flags;
+            t.width = width;
+            t.prec = @cast<usize>(prec);
+            t.ty = ty;
+            quad_fixed(&t, a);
+            return;
+        }
+        var buf: u8[48];
+        var n: usize = 0;
+        t.tail_n = 0;
+        if (a < inf && (ty == 'e' || ty == 'E')) {
+            var digits: u8[40];
+            var e: i32 = 0;
+            val p = quad_digits(&digits[0], a, &e);
+            n = point_after_first(&buf[0], &digits[0], p);
+            t.tail_n = exp_text(&t.tail[0], e, ty == 'E');
+        } else {
+            n = shortest_quad(&buf[0], a);
+        }
+        pad(sink, fill, align, flags, width, true, &t.pre[0], t.pre_n, &buf[0], n, 0, &t.tail[0], t.tail_n);
+    }
+
+    // ---------- Ryu's tables ----------
 
     // 2^k / 5^q + 1, 125 bits, as (low, high) halves: q = 0..341
     val D_POW5_INV: u64[684] = {

@@ -411,6 +411,9 @@ attach fn whole_covered(this: checker&, t: u32, cov: coverage&, span: span) -> c
     if (t == BOOL && cov.has_false && cov.has_true) {
         return;
     }
+    if (this.t.opt_inner(t) != null) {
+        return fail(span, fmt("match on {} needs arms for null and every value, or a default", this.ty_name(t)));
+    }
     return fail(span, fmt("match on {} needs a default arm", this.ty_name(t)));
 }
 
@@ -436,6 +439,7 @@ enum pat_case {
     VARIANT: usize, // this variant (or trait union member)
     INT: i128,      // this integer, or a bool as 0 or 1
     NONE,           // null
+    SOME,           // an optional's value
     TUPLE,
     LEN: usize,     // a slice, str or array this long
 }
@@ -481,7 +485,7 @@ attach fn covers_all(this: checker&, rows: std::vec<std::vec<pat*>>&, tys: std::
             return true;
         },
         .OPT(x) => {
-            return this.covers_case(rows, &tys, pat_case::NONE, {}, fuel) && this.covers_case(rows, &tys, pat_case::ANY, {}, fuel);
+            return this.covers_case(rows, &tys, pat_case::NONE, {}, fuel) && this.covers_case(rows, &tys, pat_case::SOME, nodes(x), fuel);
         },
         .TUPLE(ts&, names) => { return this.covers_case(rows, &tys, pat_case::TUPLE, copy *ts, fuel); },
         .ENUM(e) => {
@@ -566,6 +570,18 @@ attach fn covers_case(this: checker&, rows: std::vec<std::vec<pat*>>&, tys: std:
 attach fn case_cells(this: checker&, p: pat*, t: u32, c: pat_case, n: usize) -> std::vec<pat*>? {
     var out: std::vec<pat*> = {};
     val q = p ?? return anything(n);
+    val held = this.t.opt_inner(t);
+    if (held) {
+        if (this.in_value(q, held)) {
+            match (c) {
+                .SOME => {
+                    put(&out, q);
+                    return out;
+                },
+                default => { return null; },
+            }
+        }
+    }
     match (q.kind) {
         .WILD => { return anything(n); },
         .BIND_REF(name) => { return anything(n); },
@@ -791,9 +807,30 @@ attach fn and_test(this: checker&, a: u32?, b: u32?) -> u32? {
     return this.ir.binary(binop_ir::AND, a ?? 0, b ?? 0, BOOL);
 }
 
+// against an optional of x, does pattern p match the value in it? null matches none, and `_` and a name
+// the whole optional (but a name that's one of x's variants is that variant, as in pat_code)
+attach fn in_value(this: checker&, p: pat&, x: u32) -> bool {
+    match (p.kind) {
+        .WILD => { return false; },
+        .BIND_REF(n) => { return false; },
+        .BIND(n) => { return this.variant_index(this.enum_of(x) ?? return false, n) != null; },
+        .LIT(e&) => { return !is_null_lit(e); },
+        default => { return true; },
+    }
+}
+
 // compiles pattern p against the place c of type t
 attach fn pat_code(this: checker&, p: pat&, c: u32, t: u32) -> compile_error!pat_out {
     val span = p.span;
+    val held = this.t.opt_inner(t);
+    if (held) {
+        if (this.in_value(p, held)) {
+            // there's a value, and p matches it (tested in that order)
+            val parts = this.opt_parts(t, c);
+            val o = try this.pat_code(p, parts.value, held);
+            return { test: this.and_test(parts.has, o.test), binds: copy o.binds, irrefutable: false };
+        }
+    }
     match (p.kind) {
         .WILD => { return any_pat(); },
         .BIND_REF(n) => {

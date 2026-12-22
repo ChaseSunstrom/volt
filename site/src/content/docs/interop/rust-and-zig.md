@@ -69,6 +69,7 @@ re-exports, or, when rustc can't write that either, the source as written, witho
 | `impl T { pub fn m(&self) }` | `attach fn m(this: T&)`; without `self`, `T::f(...)` (so `T::new(...)`) |
 | `i8`…`u64`, `isize`, `usize`, `f32`, `f64`, `bool` | the same; `char` is `u32` |
 | `&str`, `String` | `str` in, `std::string` out (a copy) |
+| `&i32` and the like, `&char`, `&String` | the value itself, in and out (an `Option<&i32>` result is `i32?`); `&mut i32` is `i32&` |
 | `Cow<str>`, `Cow<[T]>` of a number | `str`, `T[..]` in (Rust gets it borrowed); `std::string`, `std::vec<T>` out (a copy) |
 | `&[T]`, `&mut [T]`, `Vec<T>`, `&Vec<T>` | `T[..]` in (a `&Vec<T>` gets a `Vec` made for the call), `std::vec<T>` out; `&[&str]`, `Vec<String>`: `str[..]`, `std::vec<std::string>` |
 | `&mut Vec<T>` of a number | `std::vec<T>&` (`geom::push_evens(&pv, 3)`): Rust gets a `Vec` of its items, and the `Vec`'s items replace them when the call ends (a panic leaves Volt's as it was); of anything else it's left out |
@@ -84,7 +85,7 @@ re-exports, or, when rustc can't write that either, the source as written, witho
 | any other `Result<T, E>` | `rust_error!T`; the `Err`'s text (`Display`, else `Debug`) is in `rust_error::ERROR` |
 | a struct whose fields are all `pub` numbers, `bool`s, `char`s, fieldless enums or such structs (and not `#[non_exhaustive]`) | a Volt struct with those fields, passed by value |
 | a type's `std` impls | a method each, the shim calling Rust's: `Display` is `to_string()` (and `{}` prints it), `Debug` `debug_string()`, and for a struct or an enum with data `PartialEq` is `eq` (Volt's `==`), `Ord` `cmp` (an `i32`, as `std::compare` has it) and `Hash` `hash` (a `u64`, so it keys a `std::map`); a method of the type's own of the name wins |
-| any other struct, or an enum with data | an owned handle: deleting it drops the Rust value, `copy` clones it (when it's `Clone`); a method taking `self` (or `self: Box<Self>`, `Rc<Self>`, `Arc<Self>`) empties it, one taking `&Rc<Self>`, `&Arc<Self>`, `Pin<&mut Self>` or `Pin<&Self>` borrows it. A struct's public field `f` is `f()` (text and lists copied, a handle lent) and `set_f(v)`, unless it has methods of those names |
+| any other struct, or an enum with data | an owned handle: deleting it drops the Rust value, `copy` clones it (when it's `Clone`); a method taking `self` (or `self: Box<Self>`, `Rc<Self>`, `Arc<Self>`) empties it, one taking `&Rc<Self>`, `&Arc<Self>`, `Pin<&mut Self>` or `Pin<&Self>` borrows it. A struct's public field `f` is `f()` (text and lists copied, a handle lent; an `Option`, tuple, map or `Box` of those too, but not a closure) and `set_f(v)`, unless it has methods of those names |
 | a `&mut T`, or a `&T` of a type that isn't `Clone` (an `Option` of one too), as a result | a lent handle: a reference into Rust's value, which deleting doesn't free; giving it away (a by-value call) stops the program. A `Clone` type's `&T` is a clone |
 | `&[T]`, `Vec<T>` of the crate's types, as a result | `std::vec<T>`: of lent handles from a slice, of owned ones from a `Vec`; plain structs and enums copied |
 | `async fn f() -> T`, or a result of `impl Future<Output = T>` | a Volt `async fn f() -> T`: `await` it, or call it to run it to the end; each poll of Rust's future that finds it not done suspends the frame: `await` sleeps until Rust's waker fires (no polling), `resume` returns at once, and `std::exec::run_all` runs several such frames, sleeping while all of them wait. A crate that depends on tokio has its futures polled in a tokio runtime |
@@ -177,16 +178,18 @@ parameter is in both, so a call of it is ambiguous. A result of `Box<dyn Source<
 ### What's left out
 
 A function with a type the table doesn't have, and a type generic over a const
-(`Buf<const N: usize>`), are left out. `VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the
-generated declarations, with a comment listing each and why: look there when a name you expect is
-missing.
+(`Buf<const N: usize>`), are left out, and so is one whose glue rustc rejects, with its reason, and
+a function with a type's name (`fn token` next to `struct token`), which are one in Volt.
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
+each and why: look there when a name you expect is missing.
 
 ### Panics
 
 A panic through a function stops the program with Rust's message, as it would in Rust. Every
 function and method also has a `try_` form (`geom::try_at(xs, 9)`, and a closure's `try_call`) that
 returns the panic as `rust_error::PANIC` with its message instead, the way C++'s `try_` forms return
-exceptions; a `Result` function's `try_` form gives its own errors or `PANIC`. A crate built with
+exceptions; a `Result` function's `try_` form gives its own errors or `PANIC`. A crate's own `try_f`
+keeps its name, and `f` then has no `try_` form. A crate built with
 `panic = "abort"` aborts instead, as Rust does. cargo builds the shim from the crate's directory, so
 its `rust-toolchain.toml` and dependencies apply.
 
@@ -237,7 +240,7 @@ fn main() -> !void {
 | `comptime T: type`, `x: anytype` (and `@TypeOf(x)`), `comptime n: usize` | a generic fn: `<T: type>`, `<T_x: type>`, `<n: usize>` |
 | `pub fn Name(comptime T: type) type { return struct { ... }; }` | a generic struct, `Name<T>`, with its fields and methods |
 | a struct whose fields are all numbers, `bool`s, enums or such structs (a `packed struct` too) | a Volt struct with those fields, passed by value; a field of an odd width (`u3`, `i7`, `u24`) is Volt's own `u3`, `i7`, `u24` |
-| any other struct, or one with a `deinit` | an owned handle: deleting it calls `deinit` (with the allocator when it takes one) and frees it; `copy` copies it when it has no `deinit`. A field `f` is `f()` and, for a number, `set_f(v)`, unless it has methods of those names. A method taking `self` by value empties the handle when the struct has a `deinit`, but for one that only reads (it frees nothing, and gives a number, `bool`, text or plain struct), which borrows it |
+| any other struct, or one with a `deinit` | an owned handle: deleting it calls `deinit` (with the allocator when it takes one) and frees it; `copy` copies it when it has no `deinit`. A field `f` is `f()` and, for a number, `set_f(v)`, unless it has methods of those names. A method taking `self` by value empties the handle when the struct has a `deinit`, but for one that only reads (it gives a number, `bool`, text or plain struct, and neither it nor what it calls frees, grows or keeps anything), which borrows it; one bolt can't tell about empties the handle |
 | `union(enum)` | an owned handle (as a struct is), made per variant (`Shape::circle(2.0)`, `Shape::none()`), with `tag()` and `as_circle()` ([more](#unions)) |
 | a bare, `extern` or `packed` union | an owned handle made per field (`Bits::i(7)`), with `i()` reading a field and `set_f(1.5)` making `f` the active field ([more](#unions)) |
 | `opaque {}` | a handle Volt borrows: `*T`, `*const T` and `?*T` results give one and `*T` parameters take one, and Volt never frees it (Zig's functions do; using it after that is the same mistake as in C) |
@@ -285,7 +288,8 @@ what they leave out and why:
   type's pointers;
 - an `extern fn` that's variadic, has Zig's own calling convention (`.auto`: Zig can't export one,
   so nothing links it) or one a call can't use (`.naked`, an interrupt's), or names a type C doesn't
-  have (a slice, an error union: Zig refuses them in a C function).
+  have (a slice, an error union: Zig refuses them in a C function);
+- a function Zig can't compile once it's called (a `@compileError` in it, say), with Zig's reason.
 
 ## Volt calls Go
 
@@ -414,9 +418,12 @@ what Go's own rules keep out:
 
 - an unexported type, or an internal package's, which no other package can name;
 - an interface with unexported methods, which only its own package's types can have (Go's values of
-  it are still `dyn_I` handles);
+  it are still `dyn_I` handles, as those of one whose methods have types Volt's can't: a one-way
+  channel, a named func type, any number of arguments);
+- a func type that takes or gives itself (`type State func() State`);
 - a constraint, which only a type parameter can have;
-- an untyped constant no Go number holds (`1 << 100`).
+- an untyped constant no Go number holds (`1 << 100`);
+- anything whose glue Go rejects, with its reason.
 
 ## Go, and C APIs you write yourself
 

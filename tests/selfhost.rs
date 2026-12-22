@@ -428,7 +428,8 @@ fn runtime_compiles_for_every_target() {
 /// std's code for other systems (picked with @cfg("os") and "arch") compiles there: the programs using
 /// its OS parts are emitted as C with --cfg os=X arch=Y and compiled for that target (not linked: those
 /// systems aren't here), and what they leave for the linker has no Linux-only C functions in it. Unused
-/// functions count too (-femit-all-decls): gcc at -O0, and the LLVM backend, keep them
+/// functions count too (-femit-all-decls): gcc at -O0, and the LLVM backend, keep them. So does all of
+/// std as a library, which bolt links: a fn only one system's code calls is in the others' too
 #[test]
 fn std_compiles_for_other_systems() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -443,8 +444,9 @@ fn std_compiles_for_other_systems() {
         ("freebsd", "x86_64", "x86_64-unknown-freebsd"),
         ("linux", "aarch64", "aarch64-unknown-linux-gnu"),
     ];
-    // only Linux's C library has these (glibc's errno, getline's GNU spelling aside)
-    let linux_only = ["__errno_location"];
+    // only Linux's C library has these (glibc's errno, getline's GNU spelling aside), or std makes the
+    // kernel's calls by their numbers there alone
+    let linux_only = ["__errno_location", "syscall"];
     // Linux and FreeBSD do; macOS doesn't (pipe2 only in its newest SDK)
     let not_macos = ["pipe2", "accept4", "sigtimedwait"];
     // and Windows has none of POSIX's processes, directories, clocks or environment
@@ -453,7 +455,40 @@ fn std_compiles_for_other_systems() {
     let windows_only = ["_errno", "_wfopen", "_fseeki64", "_wputenv_s", "rand_s", "CreateDirectoryW", "FindFirstFileW", "GetFileAttributesW", "MoveFileExW", "QueryPerformanceCounter", "CreateProcessW", "CreatePipe", "GetModuleFileNameW", "GetEnvironmentVariableW", "MultiByteToWideChar", "WSAStartup"];
     // whose calls that take text in the system's code page, not UTF-8, std must not use
     let code_page = ["fopen", "system", "_mkdir", "_access", "_putenv_s", "_getcwd", "getenv", "remove", "rename", "FindFirstFileA", "GetFileAttributesA", "MoveFileExA", "CopyFileA", "CreateProcessA", "GetModuleFileNameA"];
+    // what of `undefined` system `os` doesn't have
+    let wrong = |os: &str, undefined: &[String]| -> Vec<String> {
+        let missing = |u: &&String| {
+            let u = u.as_str();
+            match os {
+                "windows" => linux_only.contains(&u) || posix_only.contains(&u) || code_page.contains(&u),
+                "macos" => linux_only.contains(&u) || not_macos.contains(&u) || windows_only.contains(&u),
+                "linux" => windows_only.contains(&u),
+                _ => linux_only.contains(&u) || windows_only.contains(&u),
+            }
+        };
+        undefined.iter().filter(missing).cloned().collect()
+    };
+    // Mach-O puts an underscore before every C name
+    let undefined = |os: &str, obj: &Path| -> Vec<String> {
+        let nm = Command::new(common::llvm_tool("llvm-nm")).args(["-u", "-j"]).arg(obj).output().unwrap();
+        assert!(nm.status.success(), "llvm-nm {}: {}", obj.display(), String::from_utf8_lossy(&nm.stderr));
+        String::from_utf8_lossy(&nm.stdout).lines().map(|l| if os == "macos" { l.strip_prefix('_').unwrap_or(l) } else { l }.to_string()).collect()
+    };
     for (os, arch, target) in targets {
+        let lib = dir.join(format!("libstd-{os}-{arch}.a"));
+        let o = Command::new(common::voltc())
+            .args(["lib", "std", "--std", "std", "--cfg", &format!("os={os}"), "--cfg", &format!("arch={arch}"), "-o"])
+            .arg(&lib)
+            .env("VOLT_TRIPLE", target)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "voltc lib std for {os}: {}", String::from_utf8_lossy(&o.stderr));
+        // (errno's is the runtime's, which is this system's own)
+        let names: Vec<String> = undefined("", &lib).into_iter().filter(|u| u != "__errno_location").collect();
+        assert!(names.iter().any(|u| u == "malloc"), "libstd for {os} names no malloc: {names:?}");
+        let bad = wrong(os, &names);
+        assert!(bad.is_empty(), "a library of std for {os} calls C functions that system doesn't have: {bad:?}");
         for prog in programs {
             let name = format!("{prog}-{os}-{arch}");
             let c = dir.join(format!("{name}.c"));
@@ -467,22 +502,8 @@ fn std_compiles_for_other_systems() {
             let obj = dir.join(format!("{name}.o"));
             let cc = Command::new(common::llvm_tool("clang")).arg(format!("--target={target}")).args(["-ffreestanding", "-w", "-c", "-femit-all-decls"]).arg(&c).arg("-o").arg(&obj).output().unwrap();
             assert!(cc.status.success(), "std's {os} code in {prog} doesn't compile for {target}:\n{}", String::from_utf8_lossy(&cc.stderr));
-            let nm = Command::new(common::llvm_tool("llvm-nm")).args(["-u", "-j"]).arg(&obj).output().unwrap();
-            // Mach-O puts an underscore before every C name
-            let undefined: Vec<String> = String::from_utf8_lossy(&nm.stdout).lines().map(|l| if os == "macos" { l.strip_prefix('_').unwrap_or(l) } else { l }.to_string()).collect();
-            let wrong: Vec<&String> = undefined
-                .iter()
-                .filter(|u| {
-                    let u = u.as_str();
-                    match os {
-                        "windows" => linux_only.contains(&u) || posix_only.contains(&u) || code_page.contains(&u),
-                        "macos" => linux_only.contains(&u) || not_macos.contains(&u) || windows_only.contains(&u),
-                        "linux" => windows_only.contains(&u),
-                        _ => linux_only.contains(&u) || windows_only.contains(&u),
-                    }
-                })
-                .collect();
-            assert!(wrong.is_empty(), "{prog} for {os} calls C functions that system doesn't have: {wrong:?}");
+            let bad = wrong(os, &undefined(os, &obj));
+            assert!(bad.is_empty(), "{prog} for {os} calls C functions that system doesn't have: {bad:?}");
         }
     }
 }
@@ -523,6 +544,23 @@ fn stage0_links_export_fns() {
     let o = Command::new(stage0).arg("run").arg(dir.join("main.volt")).arg("--std").arg(&std_dir).args(["--pkg", &pkg, "--link"]).arg(format!("pk={}", lib.display())).output().unwrap();
     assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n") == "42\n", "linked against libpk.a ({}): {:?} {}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// the C stage 0 makes of voltc/src compiles where C has no type for an f128 (macOS, Windows on arm64),
+/// which -DVOLT_SOFT_F128 gives everywhere: a mistake there is one on every system
+#[test]
+fn stage0_c_without_a_quad_type() {
+    let c = common::stage1_c(&common::voltc());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let mut words = cc.split_whitespace();
+    let o = Command::new(words.next().unwrap())
+        .args(words)
+        .args(["-DVOLT_SOFT_F128", "-fsyntax-only", "-std=gnu11", "-w", "-Wno-error=incompatible-pointer-types", "-Wno-error=int-conversion"])
+        .args(common::llvm_cc_args().iter().filter(|a| a.starts_with("-I")))
+        .arg(&c)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{} with -DVOLT_SOFT_F128: {}", c.display(), String::from_utf8_lossy(&o.stderr).lines().map(|l| l.chars().take(300).collect::<String>() + "\n").collect::<String>());
 }
 
 /// the self-hosted compiler reproduces itself (stage2 == stage3) and stage2 passes the golden suite.

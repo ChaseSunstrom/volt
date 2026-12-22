@@ -7,6 +7,7 @@
 // OUT/import.flags, what a program using them links, one flag a line. The glue is generated from
 // the other language's own declarations, so nothing there needs marking up for Volt. Nothing is
 // redone while the sources are as they were.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -240,6 +241,51 @@ pub fn type_names(fulls: &[&str], sep: char, simple: impl Fn(&str) -> String, ta
 /// message would be the glue's)
 pub fn runs(lang: &str, tool: &str, arg: &str, get: &str) -> Result<(), String> {
     std::process::Command::new(tool).arg(arg).output().map(|_| ()).map_err(|e| format!("use {lang}: can't run {tool}: {e} ({get})"))
+}
+
+/// a build of an import's glue that failed: what the compiler said, and the parts of the glue it
+/// rejects (glue::blame)
+pub struct Rejected {
+    pub errors: String,
+    pub parts: Vec<(String, String)>,
+}
+
+impl From<String> for Rejected {
+    fn from(errors: String) -> Rejected {
+        Rejected { errors, parts: Vec::new() }
+    }
+}
+
+/// Builds an import's glue with these instances. What the compiler rejects of the glue itself is
+/// left out, saying so, and the rest is built: one member bolt reads wrongly doesn't keep the
+/// others out. What it rejects of an instance's is with_instances' to leave out. `barred` is what's
+/// known to be rejected (none: not looked at yet); `build` builds without those.
+pub fn build_glue(barred: &RefCell<Option<BTreeMap<String, String>>>, lines: &[String], build: impl Fn(&[String], &BTreeMap<String, String>) -> Result<(String, String), Rejected>) -> Result<(String, String), String> {
+    let known = barred.borrow().clone();
+    let mut out = known.clone().unwrap_or_default();
+    let first = match build(lines, &out) {
+        Ok(x) => return Ok(x),
+        Err(e) if known.is_some() => return Err(e.errors),
+        Err(e) => e,
+    };
+    let errors = first.errors.clone();
+    let mut last = if lines.is_empty() { Err(first) } else { build(&[], &out) };
+    while let Err(e) = last {
+        let n = out.len();
+        out.extend(e.parts);
+        if out.len() == n {
+            // (what's left is why; the errors before it were the glue's, and left out)
+            return Err(if lines.is_empty() { e.errors } else { errors });
+        }
+        last = build(&[], &out);
+    }
+    let same = known.unwrap_or_default().len() == out.len();
+    *barred.borrow_mut() = Some(out.clone());
+    match last {
+        Ok(x) if lines.is_empty() => Ok(x),
+        _ if same => Err(errors),
+        _ => build(lines, &out).map_err(|e| e.errors),
+    }
 }
 
 /// builds an import with the instances of its generics programs asked for (OUT/instances: voltc

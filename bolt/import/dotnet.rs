@@ -13,8 +13,9 @@
 //   constructors -> T::new(...); properties and public fields -> X() and set_X(v); as_B() for each
 //   imported base class or interface B; an enum -> a Volt enum with the same values
 //   an exception -> the program stops with its text (.NET declares none to make an error of)
-use super::glue::{FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
+use super::glue::{blame, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -64,7 +65,7 @@ pub fn import(r: &Req) -> Result<(), String> {
             let name = format!("volt_user_{id}");
             let dir = out.join("user");
             let compile: String = sources.iter().map(|s| format!("    <Compile Include=\"{}\" />\n", xml(&s.display().to_string()))).collect();
-            let proj = format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>{tfm}</TargetFramework>\n    <AssemblyName>{name}</AssemblyName>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n  </PropertyGroup>\n  <ItemGroup>\n{compile}  </ItemGroup>\n</Project>\n");
+            let proj = format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>{tfm}</TargetFramework>\n    <AssemblyName>{name}</AssemblyName>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n  </PropertyGroup>\n  <ItemGroup>\n{compile}  </ItemGroup>\n</Project>\n");
             build(&dotnet, &dir, "User.csproj", &proj, "the sources")?;
             dir.join("bin").join(format!("{name}.dll"))
         }
@@ -93,13 +94,19 @@ pub fn import(r: &Req) -> Result<(), String> {
         let made = instances(&mut model, &mut lang, lines, &r.alias, skip);
         (model, lang, made)
     };
-    let build_with = |lines: &[String], skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
-        let (model, lang, _) = model_with(lines, skip);
-        let (shim, volt) = Gen::new(&model, &r.alias, &lang).write("the assembly");
-        crate::build::write_if_changed(&dir.join("Shim.cs"), &(shim + "}\n"))?;
-        build(&dotnet, &dir, "Shim.csproj", &proj, "the glue").map_err(|e| cs_errors(&e))?;
+    let barred = RefCell::default();
+    let build_with = |lines: &[String], skip: &BTreeMap<String, String>| super::build_glue(&barred, lines, |lines, barred| {
+        let (mut model, lang, _) = model_with(lines, skip);
+        model.barred = barred.clone();
+        let (shim, volt, parts) = Gen::new(&model, &r.alias, &lang).write("the assembly");
+        let shim_file = dir.join("Shim.cs");
+        crate::build::write_if_changed(&shim_file, &(shim + "}\n"))?;
+        build(&dotnet, &dir, "Shim.csproj", &proj, "the glue").map_err(|e| {
+            let errors = cs_errors(&e);
+            super::Rejected { parts: blame(&parts, &shim_file, &errors), errors }
+        })?;
         Ok((volt, String::new()))
-    };
+    });
     let methods = |l: &str, skip: &BTreeMap<String, String>| -> Vec<String> {
         let (model, _, made) = model_with(std::slice::from_ref(&l.to_string()), skip);
         made.first().cloned().flatten().and_then(|t| model.methods.get(&t).cloned()).unwrap_or_default().into_iter().map(|s| s.name).collect()
@@ -381,16 +388,84 @@ static class Describe {
     }
 
     static void Func(string name, string kind, IEnumerable<(string, string)> ps, Type ret, string decl = "", Type[] tps = null) {
-        Console.WriteLine($"func\t{name}\t{kind}\t{decl}");
-        foreach (var a in tps ?? new Type[0]) Console.WriteLine($"tparam\t{a.Name}");
-        foreach (var (n, t) in ps) Console.WriteLine($"param\t{n}\t{t}");
-        Console.WriteLine($"result\t{T(ret)}");
-        Console.WriteLine("end");
+        var text = $"func\t{name}\t{kind}\t{decl}\n";
+        foreach (var a in tps ?? new Type[0]) text += $"tparam\t{a.Name}\n";
+        foreach (var (n, t) in ps) text += $"param\t{n}\t{t}\n";
+        Console.WriteLine(text + $"result\t{T(ret)}\nend");
+    }
+
+    static string Why(Exception e) => "it can't be read: " + string.Join(" ", e.Message.Split((char[])null, StringSplitOptions.RemoveEmptyEntries));
+
+    // a member by itself: one whose types can't be read (they're in an assembly that isn't here)
+    // doesn't take the others along
+    static void Each<M>(Type t, IEnumerable<M> ms, Action<M> f) where M : MemberInfo {
+        foreach (var m in ms) {
+            try {
+                f(m);
+            } catch (Exception e) {
+                Console.WriteLine($"other\t{t.Name.Split('`')[0]}.{(m is ConstructorInfo ? "new" : m.Name)}\t{Why(e)}");
+            }
+        }
+    }
+
+    static string Text(MemberInfo m) {
+        try {
+            return m.ToString();
+        } catch (Exception) {
+            return m.Name;
+        }
     }
 
     static IEnumerable<(string, string)> Params(MethodBase m) => m.GetParameters().Select(p => (p.Name ?? "", P(p)));
 
-    static IEnumerable<(string, string)> One(string n, Type t) => new[] { (n, T(t)) };
+    static IEnumerable<(string, string)> Value(string n, Type t) => new[] { (n, T(t)) };
+
+    static void One(Type t) {
+        string kind = t.IsEnum ? "enum" : t.IsInterface ? "interface" : t.IsValueType ? "struct" : t.IsAbstract && t.IsSealed ? "static" : t.IsAbstract ? "abstract" : "class";
+        Console.WriteLine($"type\t{t.FullName}\t{kind}");
+        if (t.IsGenericTypeDefinition) foreach (var tp in t.GetGenericArguments()) Console.WriteLine($"tparam\t{tp.Name}");
+        var supers = new List<Type>();
+        for (var b = t.BaseType; b != null; b = b.BaseType) if (mine.Contains(b)) supers.Add(b);
+        supers.AddRange(t.GetInterfaces().Where(mine.Contains));
+        foreach (var s in supers) Console.WriteLine($"super\t{s.FullName}");
+        if (t.IsEnum) {
+            foreach (var n in Enum.GetNames(t)) Console.WriteLine($"value\t{n}\t{((Enum)Enum.Parse(t, n)).ToString("D")}");
+            Console.WriteLine("end");
+            return;
+        }
+        var inst = BindingFlags.Public | BindingFlags.Instance;
+        var stat = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        if (t.IsValueType) {
+            foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)) Console.WriteLine($"field\t{f.Name}\t{(f.IsPublic && !f.IsInitOnly ? "true" : "false")}\t{T(f.FieldType)}");
+        }
+        if (kind == "class" || kind == "struct") {
+            Each(t, t.GetConstructors().OrderBy(Text), c => Func("new", "ctor", Params(c), t, Decl(c)));
+        }
+        Each(t, t.GetMethods(inst).Concat(t.GetMethods(stat)).OrderBy(m => m.Name).ThenBy(Text), m => {
+            // (a record's <Clone>$ and the like are the compiler's own)
+            if (m.IsSpecialName || m.Name.Contains('<') || m.DeclaringType == typeof(object) || m.DeclaringType == typeof(ValueType)) return;
+            if (m.IsGenericMethodDefinition && t.IsGenericTypeDefinition) {
+                Console.WriteLine($"other\t{t.Name.Split('`')[0]}.{m.Name}\tit's generic in a generic type");
+                return;
+            }
+            Func(m.Name, m.IsStatic ? "static" : "inst", Params(m), m.ReturnType, Decl(m), m.IsGenericMethodDefinition ? m.GetGenericArguments() : null);
+        });
+        Each(t, t.GetProperties(inst).Concat(t.GetProperties(stat)).OrderBy(p => p.Name), p => {
+            if (p.GetIndexParameters().Length > 0) return;
+            var g = p.GetGetMethod();
+            var s = p.GetSetMethod();
+            var st = (g ?? s).IsStatic;
+            if (g != null) Func(p.Name, st ? "sget" : "get", new (string, string)[0], p.PropertyType);
+            // (an init one sets only while the object is made)
+            if (s != null && !s.ReturnParameter.GetRequiredCustomModifiers().Any(x => x.Name == "IsExternalInit")) Func(p.Name, st ? "sset" : "set", Value("value", p.PropertyType), typeof(void));
+        });
+        Each(t, t.GetFields(inst).Concat(t.GetFields(stat)).OrderBy(f => f.Name), f => {
+            Func(f.Name, f.IsStatic ? "sget" : "get", new (string, string)[0], f.FieldType);
+            if (!f.IsInitOnly && !f.IsLiteral) Func(f.Name, f.IsStatic ? "sset" : "set", Value("value", f.FieldType), typeof(void));
+        });
+        foreach (var s in supers) Func(s.FullName, "cast", new (string, string)[0], s);
+        Console.WriteLine("end");
+    }
 
     static void Main(string[] a) {
         // (names past ASCII, whatever the console's code page)
@@ -399,60 +474,36 @@ static class Describe {
         Type[] all;
         try {
             all = asm.GetExportedTypes();
-        } catch (ReflectionTypeLoadException e) {
-            all = e.Types.Where(t => t != null && t.IsVisible).ToArray();
+        } catch (Exception) {
+            // a type's base is in an assembly that isn't here: the others
+            try {
+                all = asm.GetTypes();
+            } catch (ReflectionTypeLoadException e) {
+                all = e.Types;
+                foreach (var why in e.LoaderExceptions.Where(x => x != null).Select(Why).Distinct()) Console.WriteLine($"other\ta type\t{why}");
+            }
+            all = all.Where(t => t != null && t.IsVisible).ToArray();
         }
         // (a delegate type is the fn type of its Invoke, not a type of its own)
         foreach (var t in all.OrderBy(t => t.FullName)) {
-            if (typeof(Delegate).IsAssignableFrom(t)) continue;
+            // (nor are the compiler's own, whose names C# can't say: a fixed buffer's)
+            if (typeof(Delegate).IsAssignableFrom(t) || t.Name.Contains('<')) continue;
             if (t.ContainsGenericParameters && (!t.IsGenericTypeDefinition || (t.IsNested && t.DeclaringType.IsGenericTypeDefinition))) Console.WriteLine($"other\t{t.FullName}\tit's inside a generic type");
             else mine.Add(t);
         }
+        // a type whose description fails (its base is in an assembly that isn't here) is left out whole
+        var console = Console.Out;
         foreach (var t in mine.OrderBy(t => t.FullName)) {
-            string kind = t.IsEnum ? "enum" : t.IsInterface ? "interface" : t.IsValueType ? "struct" : t.IsAbstract && t.IsSealed ? "static" : t.IsAbstract ? "abstract" : "class";
-            Console.WriteLine($"type\t{t.FullName}\t{kind}");
-            if (t.IsGenericTypeDefinition) foreach (var tp in t.GetGenericArguments()) Console.WriteLine($"tparam\t{tp.Name}");
-            var supers = new List<Type>();
-            for (var b = t.BaseType; b != null; b = b.BaseType) if (mine.Contains(b)) supers.Add(b);
-            supers.AddRange(t.GetInterfaces().Where(mine.Contains));
-            foreach (var s in supers) Console.WriteLine($"super\t{s.FullName}");
-            if (t.IsEnum) {
-                foreach (var n in Enum.GetNames(t)) Console.WriteLine($"value\t{n}\t{Convert.ToInt64(Enum.Parse(t, n))}");
-                Console.WriteLine("end");
-                continue;
+            var text = new System.IO.StringWriter();
+            Console.SetOut(text);
+            try {
+                One(t);
+            } catch (Exception e) {
+                text = new System.IO.StringWriter();
+                text.WriteLine($"other\t{t.FullName}\t{Why(e)}");
             }
-            var inst = BindingFlags.Public | BindingFlags.Instance;
-            var stat = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
-            if (t.IsValueType) {
-                foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)) Console.WriteLine($"field\t{f.Name}\t{(f.IsPublic && !f.IsInitOnly ? "true" : "false")}\t{T(f.FieldType)}");
-            }
-            if (kind == "class" || kind == "struct") {
-                foreach (var c in t.GetConstructors().OrderBy(c => c.ToString())) Func("new", "ctor", Params(c), t, Decl(c));
-            }
-            foreach (var m in t.GetMethods(inst).Concat(t.GetMethods(stat)).OrderBy(m => m.Name).ThenBy(m => m.ToString())) {
-                // (a record's <Clone>$ and the like are the compiler's own)
-                if (m.IsSpecialName || m.Name.Contains('<') || m.DeclaringType == typeof(object) || m.DeclaringType == typeof(ValueType)) continue;
-                if (m.IsGenericMethodDefinition && t.IsGenericTypeDefinition) {
-                    Console.WriteLine($"other\t{t.Name.Split('`')[0]}.{m.Name}\tit's generic in a generic type");
-                    continue;
-                }
-                Func(m.Name, m.IsStatic ? "static" : "inst", Params(m), m.ReturnType, Decl(m), m.IsGenericMethodDefinition ? m.GetGenericArguments() : null);
-            }
-            foreach (var p in t.GetProperties(inst).Concat(t.GetProperties(stat)).OrderBy(p => p.Name)) {
-                if (p.GetIndexParameters().Length > 0) continue;
-                var g = p.GetGetMethod();
-                var s = p.GetSetMethod();
-                var st = (g ?? s).IsStatic;
-                if (g != null) Func(p.Name, st ? "sget" : "get", new (string, string)[0], p.PropertyType);
-                // (an init one sets only while the object is made)
-                if (s != null && !s.ReturnParameter.GetRequiredCustomModifiers().Any(x => x.Name == "IsExternalInit")) Func(p.Name, st ? "sset" : "set", One("value", p.PropertyType), typeof(void));
-            }
-            foreach (var f in t.GetFields(inst).Concat(t.GetFields(stat)).OrderBy(f => f.Name)) {
-                Func(f.Name, f.IsStatic ? "sget" : "get", new (string, string)[0], f.FieldType);
-                if (!f.IsInitOnly && !f.IsLiteral) Func(f.Name, f.IsStatic ? "sset" : "set", One("value", f.FieldType), typeof(void));
-            }
-            foreach (var s in supers) Func(s.FullName, "cast", new (string, string)[0], s);
-            Console.WriteLine("end");
+            Console.SetOut(console);
+            Console.Write(text);
         }
     }
 }
@@ -655,7 +706,7 @@ fn read(desc: &str) -> (Model, Dotnet) {
                     }
                     _ => {}
                 }
-                m.methods.entry(tv).or_default().push(Sig { name, recv, params, ret, skip: None, src: f.get(3).unwrap_or(&"").to_string(), generics, thread_bounds: Vec::new(), call: None });
+                m.methods.entry(tv).or_default().push(Sig { name, recv, params, ret, skip: None, src: f.get(3).unwrap_or(&"").to_string(), generics, thread_bounds: Vec::new(), field: false, call: None });
             }
             "end" => {
                 m.types.extend(def.take());

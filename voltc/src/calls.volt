@@ -376,9 +376,40 @@ attach fn cast_scalar(this: checker&, t: u32) -> bool {
         .CSTR => { return true; },
         .FN_PTR(a, b, c) => { return true; },
         .OPT(i) => { return this.t.is_niche(i); },
-        .ENUM(e) => { return this.ei(e).c_enum; }, // a C enum converts as its number
+        .ENUM(e) => { return !this.ei(e).has_payload; }, // (as its number)
         default => { return false; },
     }
+}
+
+val FIELD_DEFAULT_ARGS: str = "@field_default(T, \"name\") takes a struct type and a field's name";
+
+// a field a literal may leave out
+struct default_at {
+    sid: u32;
+    f: field_info;
+}
+
+// the field @field_default(t, name) is about; one with nothing to give is an error
+attach fn default_field(this: checker&, t: u32, name: cval, name_at: span, span: span) -> compile_error!default_at {
+    var fname = S("");
+    match (name) {
+        .STR(s) => { fname = copy s; },
+        default => { return fails(name_at, "@field_default(T, \"name\"): the name is a comptime string"); },
+    }
+    match (*this.t.get(t)) {
+        .STRUCT(sid) => {
+            for (f&) in (try this.struct_fields(sid, span)).items() {
+                if (f.name == fname.as_str()) {
+                    if (f.fallback == null && this.t.opt_inner(f.ty) == null && !this.t.is_ptr(f.ty)) {
+                        return fail(span, fmt2("{}'s field '{}' has no default", this.ty_name(t), move fname));
+                    }
+                    return { sid: sid, f: *f };
+                }
+            }
+        },
+        default => {},
+    }
+    return fail(span, fmt2("{} has no field '{}'", this.ty_name(t), move fname));
 }
 
 // The @builtins that generate code: sizeof, alignof, offsetof, cast, write, slice, read, volatile_read,
@@ -457,31 +488,12 @@ attach fn builtin(this: checker&, name: str, gargs: std::vec<garg>&, args_opt: s
     if (name == "field_default") {
         // @field_default(T, "name"): what a literal of struct T that leaves the field out gives it
         if (args.len != 2) {
-            return fails(span, "@field_default(T, \"name\") takes a struct type and a field's name");
+            return fails(span, FIELD_DEFAULT_ARGS);
         }
         val t = try this.garg_type(args.at(0));
         val n = try this.garg_value(args.at(1));
-        var fname = S("");
-        match (try this.ct_eval(n, null)) {
-            .STR(s) => { fname = copy s; },
-            default => { return fails(n.span, "@field_default(T, \"name\"): the name is a comptime string"); },
-        }
-        match (*this.t.get(t)) {
-            .STRUCT(sid) => {
-                val nf = (try this.struct_fields(sid, span)).len;
-                for (i) in 0..nf {
-                    val f = *(try this.struct_fields(sid, span)).at(i);
-                    if (f.name == fname.as_str()) {
-                        if (f.fallback == null && this.t.opt_inner(f.ty) == null && !this.t.is_ptr(f.ty)) {
-                            return fail(span, fmt2("{}'s field '{}' has no default", this.ty_name(t), move fname));
-                        }
-                        return this.field_default(sid, &f, span);
-                    }
-                }
-            },
-            default => {},
-        }
-        return fail(span, fmt2("{} has no field '{}'", this.ty_name(t), move fname));
+        val d = try this.default_field(t, try this.ct_eval(n, null), n.span, span);
+        return this.field_default(d.sid, &d.f, span);
     }
     if (name == "offsetof") {
         if (args.len != 2) {
@@ -529,7 +541,10 @@ attach fn builtin(this: checker&, name: str, gargs: std::vec<garg>&, args_opt: s
         if ((past_i128_lit(e) && to == int_id(int_ty::U128)) || (to == F128 && only_literals(e))) {
             want = to;
         }
-        val v = try this.expr(e, want);
+        var v = try this.expr(e, want);
+        if (v.lit != null && (to == F32 || to == F16) && this.coercible(&v, to)) {
+            v = try this.coerce(v, to, span); // a literal is rounded once, not to an f64 first
+        }
         if (this.cast_scalar(v.ty) && this.cast_scalar(to)) {
             var r = vnew(to, this.ir.conv(v.c, to));
             r.pure = v.pure;

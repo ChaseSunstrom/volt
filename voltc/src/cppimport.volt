@@ -27,6 +27,7 @@ use std::fmt;
 
 // what clang says of an imported class (see probe)
 struct cpp_traits {
+    unread: bool = false;       // clang couldn't say what it can do
     trivial: bool = false;      // trivially copyable: Volt holds it by value, else by handle
     destructible: bool = false; // its destructor can be called from outside, so Volt can own one
     copyable: bool = false;     // it can be made from a const& (it isn't abstract, its copy constructor is public)
@@ -123,6 +124,7 @@ struct cpp_gen {
     variants: std::map<str, str> = {};
     pending: std::vec<std::string> = {};
     inst_src: std::string = {};   // the headers and clang's arguments, for the probes (once probe_head
+    inst_files: std::string = {}; // the files they came to (read_files)
     inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
     head_asked: bool = false;
     inst_opts: u32 = 260;         // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse
@@ -281,7 +283,9 @@ attach fn skip(this: cpp_gen&, c: clang::CXCursor) -> bool {
 }
 
 // a declaration of the C++ library the use names (std_stems): a public name (no _Reserved one, no
-// __detail namespace) in a file implementing one of the named headers (<map>: bits/stl_map.h)
+// __detail namespace) in a file implementing one of the named headers: one with its name in it
+// (<map>: libstdc++'s bits/stl_map.h), or one in libc++'s directory for it (<charconv>:
+// __charconv/to_chars_integral.h, <locale>: __locale_dir/)
 attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     if (this.std_stems.len == 0) {
         return false;
@@ -297,7 +301,15 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     val full = f.as_str();
     var from: usize = 0;
     for (i) in 0..full.len {
-        if (full[i] == '/') {
+        if (full[i] == '/' || full[i] == '\\') {
+            if (starts_with(full[from..i], "__")) {
+                val dir = full[from + 2..i];
+                for (st&) in this.std_stems.items() {
+                    if (starts_with(dir, st.as_str()) && (dir.len == st.len() || dir[st.len()..dir.len] == "_dir")) {
+                        return true;
+                    }
+                }
+            }
             from = i + 1;
         }
     }
@@ -310,7 +322,8 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     return false;
 }
 
-// the C++ qualified name of a declaration: geo::Shape
+// the C++ qualified name of a declaration: geo::Shape; none for an unnamed class or enum, or what's in
+// one (but an anonymous union's or struct's members are its class's)
 fn cpp_qual(c: clang::CXCursor) -> std::string {
     var parts: std::vec<std::string> = {};
     var cur = c;
@@ -319,7 +332,12 @@ fn cpp_qual(c: clang::CXCursor) -> std::string {
         if (k == clang::CXCursor_TranslationUnit || clang::clang_Cursor_isNull(cur) != 0) {
             break;
         }
-        put(&parts, cursor_name(cur));
+        val name = cursor_name(cur);
+        val type = k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassDecl || k == clang::CXCursor_UnionDecl || k == clang::CXCursor_EnumDecl;
+        if (type && name.len() == 0 && (parts.len == 0 || clang::clang_Cursor_isAnonymousRecordDecl(cur) == 0)) {
+            return S("");
+        }
+        put(&parts, move name);
         cur = clang::clang_getCursorSemanticParent(cur);
     }
     var out: std::string = {};
@@ -557,6 +575,9 @@ attach fn record_form(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
             count = @cast<u32>(tps.len);
         }
     }
+    if (tparams.len == 0 && this.templates.get(tq.as_str()) != null && !this.rest_defaults(t, count)) {
+        return null; // (an instance handle's: Volt's generic has no place for the argument)
+    }
     var out = S(*base);
     out.push('<');
     for (i) in 0..count {
@@ -701,8 +722,15 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
         // is for its own reason (a type of no form). One with a value parameter (fixed<int, 3>) is:
         // record_form spells type arguments only
         val tc = clang::clang_getSpecializedCursorTemplate(decl);
-        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null && this.template_params(this.named_decl(tc), false) != null) {
-            return null;
+        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null) {
+            // (nor one with an argument past the generic's that isn't the default: val<int, 5> of
+            // template <class T, int Tag = 0>)
+            val tps = this.template_params(this.named_decl(tc), false);
+            if (tps) {
+                if (this.rest_defaults(ct, @cast<u32>(tps.len))) {
+                    return null;
+                }
+            }
         }
     }
     val access = clang::clang_getCXXAccessSpecifier(decl);
@@ -1284,6 +1312,61 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     return *known == full.as_str();
 }
 
+// are class t's template arguments past the first `count`, which Volt's generic has no place for, the
+// ones C++ fills in: the header wrote only the leading ones (t as written), or clang says the type
+// written so is t
+attach fn rest_defaults(this: cpp_gen&, t: clang::CXType, count: u32) -> bool {
+    val ct = clang::clang_getUnqualifiedType(clang::clang_getCanonicalType(t));
+    if (clang::clang_Type_getNumTemplateArguments(ct) <= @cast<i32>(count) || clang::clang_Type_getNumTemplateArguments(t) <= @cast<i32>(count)) {
+        return true;
+    }
+    var said = cpp_qual(clang::clang_getSpecializedCursorTemplate(clang::clang_getTypeDeclaration(ct)));
+    said.push('<');
+    for (i) in 0..count {
+        if (i > 0) {
+            said.append(", ");
+        }
+        said.append(type_spelling(clang::clang_getCanonicalType(clang::clang_Type_getTemplateArgumentAsType(ct, i))).as_str());
+    }
+    val same = fmt2("__is_same({} >, {})", move said, type_spelling(ct));
+    val have = this.specials.get(same.as_str());
+    if (have) {
+        return *have;
+    }
+    val yes = this.clang_says(same.as_str());
+    this.specials.put(this.c.intern(copy same), yes);
+    return yes;
+}
+
+// what C++ condition cond is, with the import's headers read
+attach fn clang_says(this: cpp_gen&, cond: str) -> bool {
+    this.probe_head();
+    var text = copy this.inst_src;
+    text.append(CPP_PROBE_HEAD);
+    text.append(fmt("\nnamespace volt_spec {{\nstatic const bool yes = {};\n}}\n", S(cond)).as_str());
+    val main = "volt_cpp_spec.cpp";
+    if (this.spec_tu.tu == null || !this.spec_tu.reparse(main, text.as_str())) {
+        this.spec_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
+    }
+    if (this.spec_tu.tu == null) {
+        return false;
+    }
+    for (ns&) in children(this.spec_tu.root()).items() {
+        if (clang::clang_getCursorKind(*ns) != clang::CXCursor_Namespace || cursor_name(*ns).as_str() != "volt_spec") {
+            continue;
+        }
+        for (v&) in children(*ns).items() {
+            val ev = clang::clang_Cursor_Evaluate(*v);
+            if (ev != null) {
+                val yes = clang::clang_EvalResult_getKind(ev) == clang::CXEval_Int && clang::clang_EvalResult_getAsInt(ev) != 0;
+                clang::clang_EvalResult_dispose(ev);
+                return yes;
+            }
+        }
+    }
+    return false;
+}
+
 // t, a type as a call has it (box<double>), says what the arguments it leaves out are, when it's an
 // instance of a template held by handle: the canonical type (box<double, plain<double>>) is then
 // that template's, though no header wrote the instance (foreign_instance)
@@ -1605,6 +1688,7 @@ attach fn inst_traits(this: cpp_gen&, cpp: str) -> cpp_traits {
         // clang couldn't say: destructible (a wrong guess fails loudly in the wrappers, while
         // "not destructible" would leak each object quietly)
         tr.destructible = true;
+        tr.unread = true;
         return tr;
     }
     for (ns&) in children(this.inst_tu.root()).items() {
@@ -3853,6 +3937,9 @@ attach fn cpp_can_default(this: checker&, sid: u32, span: span) -> compile_error
     val g = &this.cpp_ctxs.at(k).gen;
     g.ensure_traits(q);
     val tr = g.traits.get(q) ?? return;
+    if (tr->unread) {
+        return fail(span, fmt("clang couldn't read the headers to work out what C++'s {} can do", replace_all(q, " >", ">")));
+    }
     if (!tr->defaults || !tr->destructible) {
         return fail(span, fmt("C++'s {} can't be made from nothing: make one with T::new(...)", replace_all(q, " >", ">")));
     }
@@ -6088,15 +6175,18 @@ attach fn template_ok(this: cpp_gen&, c: clang::CXCursor) -> bool {
     for (ch&) in children(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         // (and a layout C++ takes from alignas, aligned or packed on the class: any of them,
-        // though an alignas(4) on an int's template is one Volt would match. ponytail: a template
-        // under #pragma pack has no attribute cursor (clang's implicit max-field-alignment), so it
-        // stays a generic struct with Volt's offsets: a sizeof probe of an instance would see it)
-        if (k == clang::CXCursor_CXXBaseSpecifier || (k == clang::CXCursor_CXXMethod && clang::clang_CXXMethod_isVirtual(*ch) != 0) || k == clang::CXCursor_AlignedAttr || k == clang::CXCursor_PackedAttr) {
+        // though an alignas(4) on an int's template is one Volt would match. A template under #pragma
+        // pack has no attribute cursor: the wrappers of one refuse to compile, cpp_laid)
+        if (k == clang::CXCursor_CXXBaseSpecifier || ((k == clang::CXCursor_CXXMethod || k == clang::CXCursor_Destructor) && clang::clang_CXXMethod_isVirtual(*ch) != 0) || k == clang::CXCursor_AlignedAttr || k == clang::CXCursor_PackedAttr) {
+            return false;
+        }
+        // an anonymous union or struct: its members are the class's, over or beside the others
+        if ((k == clang::CXCursor_UnionDecl || k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassDecl) && clang::clang_Cursor_isAnonymousRecordDecl(*ch) != 0) {
             return false;
         }
         if (k == clang::CXCursor_FieldDecl) {
             val ft = clang::clang_getCursorType(*ch);
-            if (!is_public(*ch) || this.field_type(ft, &tp) == null || layout_attr_field(*ch)) {
+            if (!is_public(*ch) || clang::clang_Cursor_isBitField(*ch) != 0 || this.field_type(ft, &tp) == null || layout_attr_field(*ch)) {
                 return false;
             }
         }
@@ -6161,6 +6251,12 @@ fn below_cpp17(s: str) -> bool {
 fn layout_attr_field(f: clang::CXCursor) -> bool {
     if (has_aligned_attr(f)) {
         return true;
+    }
+    for (a&) in children(f).items() {
+        // one libclang has no name for: [[no_unique_address]] is, and lets fields share a place
+        if (clang::clang_getCursorKind(*a) == clang::CXCursor_UnexposedAttr) {
+            return true;
+        }
     }
     val ft = clang::clang_getCursorType(f);
     val written = clang::clang_Type_getAlignOf(ft);
@@ -7454,7 +7550,6 @@ fn dir_name(q: str) -> std::string {
 
 attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
     val name = cursor_name(c);
-    // (newer libclang names an unnamed one "(unnamed enum at ...)")
     if (name.len() == 0 || clang::clang_Cursor_isAnonymous(c) != 0) {
         return;
     }
@@ -8560,6 +8655,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     g.library_roots(headers, &tu);
     g.inst_src = copy src;
     g.inst_args = copy args;
+    g.inst_files = tu.read_files();
     g.scan(tu.root(), "");
     if (!g.probe(&tu, main.as_str(), base.as_str(), &args)) {
         return fails(span, "libclang couldn't reparse these C++ headers for its probe");
@@ -8988,7 +9084,10 @@ attach fn probe_head(this: cpp_gen&) -> void {
     var args = copy this.inst_args;
     put(&args, "-Xclang");
     put(&args, "-fmodules-validate-system-headers");
+    // (with the files the headers are now: one added since, earlier on the path or where a
+    // __has_include looks, isn't one clang finds out of date)
     var key = copy text;
+    key.append(this.inst_files.as_str());
     for (v&) in libclang_view(true).items() {
         key.append(v.as_str());
         key.push(' ');
@@ -9025,8 +9124,9 @@ attach fn probe_head(this: cpp_gen&) -> void {
         }
         // (an empty probe: is it one clang takes?)
         val main = "volt_cpp_inst.cpp";
-        var tu = clang_parse_opts(main, "", &with, 0);
+        var tu = clang_parse_once(main, "", &with, 0, null);
         if (tu.tu != null && tu.first_error() == null) {
+            mark_used(path.as_str());
             this.inst_tu = move tu;
             this.inst_src = {};
             this.inst_args = move with;
@@ -9036,21 +9136,77 @@ attach fn probe_head(this: cpp_gen&) -> void {
     }
 }
 
-// how many precompiled headers Volt's cache keeps: past it, all of them go
+// how many precompiled headers Volt's cache keeps: past it, those used longest ago go, but none this
+// process has nor any used in the last RECENT_PCH seconds, which a build running alongside may be
+// reading (a file by each says when it was last used)
 val MAX_PCH: usize = 32;
+val RECENT_PCH: i128 = 600;
+
+fn used_at(path: str) -> std::string {
+    return fmt("{}.used", S(path));
+}
+
+fn mark_used(path: str) -> void {
+    // (by rename: one read half written would say it was used long ago)
+    val part = std::fmt::format("{}.{}.used", path, process_id());
+    std::fs::write_file(part.as_str(), num(now_secs()).as_str()) catch |e| { return; };
+    std::fs::rename(part.as_str(), used_at(path).as_str()) catch |e| {
+        std::fs::remove_file(part.as_str()) catch |x| {};
+    };
+}
+
+fn now_secs() -> i128 {
+    return @cast<i128>(std::time::unix_nanos()) / 1000000000;
+}
+
+// makes room in dir for one more precompiled header
+fn trim_headers(dir: str) -> void {
+    val had = std::fs::list_dir(dir) catch |e| { return; };
+    var held: usize = 0;
+    var old: std::vec<std::string> = {};
+    var when: std::vec<i128> = {};
+    for (f&) in had.items() {
+        if (!ends_with(f.as_str(), ".pch")) {
+            continue;
+        }
+        held += 1;
+        val path = fmt2("{}/{}", S(dir), copy *f);
+        var mine = false;
+        for (h&) in saved_heads.items() {
+            mine = mine || h.path.as_str() == path.as_str();
+        }
+        var t: i128 = 0; // (one no file says it of: a voltc that didn't write any made it)
+        val said = std::fs::read_file(used_at(path.as_str()).as_str()) catch |e| S("");
+        for (c) in said.as_str() {
+            if (c >= '0' && c <= '9' && t < 1000000000000) {
+                t = t * 10 + @cast<i128>(c - '0');
+            }
+        }
+        if (!mine && now_secs() - t >= RECENT_PCH) {
+            put(&old, move path);
+            put(&when, t);
+        }
+    }
+    while (held >= MAX_PCH && old.len > 0) {
+        var first: usize = 0;
+        for (i) in 1..old.len {
+            if (*when.at(i) < *when.at(first)) {
+                first = i;
+            }
+        }
+        std::fs::remove_file(old.at(first).as_str()) catch |e| {};
+        std::fs::remove_file(used_at(old.at(first).as_str()).as_str()) catch |e| {};
+        old.remove(first);
+        when.remove(first);
+        held -= 1;
+    }
+}
 
 // precompiles h into its file; false when it can't be
 fn save_headers(h: saved_headers&) -> bool {
     val (dir, path) = (h.dir.as_str(), h.path.as_str());
     std::fs::create_dir_all(dir) catch |e| { return false; };
-    val had = std::fs::list_dir(dir) catch |e| { return false; };
-    if (had.len >= MAX_PCH) {
-        for (f&) in had.items() {
-            if (ends_with(f.as_str(), ".pch")) {
-                std::fs::remove_file(fmt2("{}/{}", S(dir), copy *f).as_str()) catch |e| {};
-            }
-        }
-    }
+    trim_headers(dir);
     var as_header: std::vec<str> = {};
     for (a&) in h.args.items() {
         put(&as_header, if (a.as_str() == "c++") "c++-header" else a.as_str());
@@ -9060,6 +9216,7 @@ fn save_headers(h: saved_headers&) -> bool {
     if (tu.tu == null || tu.first_error() != null) {
         return false;
     }
+    mark_used(path); // (first, so one just made never looks unused)
     // (by rename, so a build running alongside never reads half a file)
     var part = std::fmt::format("{}.{}.part", path, process_id());
     if (clang::clang_saveTranslationUnit(tu.tu, part.c_str(), 0) != 0) {
@@ -10842,6 +10999,25 @@ attach fn cpp_class(this: checker&, s: u32) -> std::string? {
     return null;
 }
 
+// the wrappers' check that Volt lays out type t (or what it refers to) as C++ does, when it's a class
+// template's instance: its fields' types and order are all Volt goes by, so what else moves them
+// (an attribute, a compiler's own rule) stops the C++ step instead of reading the wrong bytes
+attach fn cpp_laid(this: checker&, t: u32) -> std::string {
+    match (*this.t.get(t)) {
+        .REF(x) => { return this.cpp_laid(x); },
+        .PTR(x) => { return this.cpp_laid(x); },
+        .STRUCT(s) => {
+            if (this.si(s).args.len > 0 && this.cpp_class(s) != null) {
+                val l = this.layout_opt(t, {}) ?? return S("");
+                val sp = this.cpp_spell(t) ?? return S("");
+                return fmt3("    VOLT_LAID({}, {}, {})\n", unum(l.size), unum(l.align), move sp);
+            }
+            return S("");
+        },
+        default => { return S(""); },
+    }
+}
+
 attach fn cpp_is_class(this: checker&, t: u32) -> bool {
     match (*this.t.get(t)) {
         .STRUCT(s) => { return this.cpp_class(s) != null; },
@@ -11292,6 +11468,12 @@ attach fn cpp_call_as(this: checker&, r: u32, gargs: std::vec<garg>&, args: std:
         name.append_uint(@cast<u64>(idx));
         var w = copy decls;
         w.append(fmt3("{} {}({}) {{\n", copy rsp, copy name, copy params).as_str());
+        for (i) in 0..=ptys.len {
+            val l = this.cpp_laid(if (i == ptys.len) r else *ptys.at(i));
+            if (l.len() > 0 && !contains(w.as_str(), l.as_str())) {
+                w.append(l.as_str());
+            }
+        }
         // what it throws: a try_ form's error, rethrown to C++ that called into Volt, or a stop
         // (volt_cpp_caught); then a zero value
         var zero = S("    return;\n");
@@ -11854,7 +12036,7 @@ fn mirror_names(s: str, out: std::vec<std::string>&) -> void {
 
 // the start of each C++ unit, before the headers: what it includes, and what its wrappers write
 // differently by standard (valid C++98 through C++26, as is CPP_PRELUDE)
-val CPP_UNIT_HEAD: str = "// the C++ standard library's headers when they're there (not under -nostdinc++ or on a\n// freestanding target: then only what a freestanding C++ has, type traits and placement new, and\n// the few traits below without even those), and exceptions caught only when they're on\n// (-fno-exceptions: nothing throws) and std has std::exception to catch them by\n#if defined(__has_include)\n#if __has_include(<vector>)\n#define VOLT_HOSTED 1\n#else\n#define VOLT_HOSTED 0\n#endif\n#if __has_include(<type_traits>)\n#define VOLT_HAS_TRAITS 1\n#else\n#define VOLT_HAS_TRAITS 0\n#endif\n#else\n#define VOLT_HOSTED 1\n#define VOLT_HAS_TRAITS 1\n#endif\n#if (defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)) && VOLT_HOSTED\n#define VOLT_CATCHING 1\n#define VOLT_TRY try\n#define VOLT_CATCH catch (...)\n#else\n#define VOLT_CATCHING 0\n#define VOLT_TRY if (1)\n#define VOLT_CATCH else\n#endif\n#if VOLT_HOSTED\n#include <algorithm>\n#include <csetjmp>\n#include <cstddef>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <exception>\n#include <functional>\n#include <iterator>\n#include <memory>\n#include <new>\n#include <stdexcept>\n#include <stdint.h>\n#include <string>\n#include <typeinfo>\n#include <utility>\n#include <vector>\n#if __cplusplus >= 201103L\n#include <cstdint>\n#include <type_traits>\n#endif\n#if __cplusplus >= 201703L\n#include <string_view>\n#endif\n#if __has_include(<cxxabi.h>)\n#include <cxxabi.h>\n#endif\n#else\n#include <stddef.h>\n#include <stdint.h>\n#if VOLT_HAS_TRAITS\n#include <new>\n#include <type_traits>\n#include <utility>\n#else\n// (no std at all: the traits and moves the wrappers use, and placement new)\ninline void *operator new(size_t, void *p) noexcept { return p; }\nnamespace std {\ntemplate <class T, T v> struct integral_constant { static constexpr T value = v; typedef T value_type; typedef integral_constant type; };\ntypedef integral_constant<bool, true> true_type;\ntypedef integral_constant<bool, false> false_type;\ntemplate <class A, class B> struct is_same : false_type {};\ntemplate <class A> struct is_same<A, A> : true_type {};\ntemplate <class T> struct is_class : integral_constant<bool, __is_class(T)> {};\ntemplate <class T> struct is_enum : integral_constant<bool, __is_enum(T)> {};\ntemplate <class T> struct is_trivially_copyable : integral_constant<bool, __is_trivially_copyable(T)> {};\ntemplate <class T> struct is_const : false_type {};\ntemplate <class T> struct is_const<const T> : true_type {};\ntemplate <class T> struct is_pointer : false_type {};\ntemplate <class T> struct is_pointer<T *> : true_type {};\ntemplate <class T> struct is_reference : false_type {};\ntemplate <class T> struct is_reference<T &> : true_type {};\ntemplate <class T> struct is_reference<T &&> : true_type {};\ntemplate <class T> struct remove_reference { typedef T type; };\ntemplate <class T> struct remove_reference<T &> { typedef T type; };\ntemplate <class T> struct remove_reference<T &&> { typedef T type; };\ntemplate <class T> struct remove_cv { typedef T type; };\ntemplate <class T> struct remove_cv<const T> { typedef T type; };\ntemplate <class T> struct remove_cv<volatile T> { typedef T type; };\ntemplate <class T> struct remove_cv<const volatile T> { typedef T type; };\ntemplate <class T> struct decay { typedef typename remove_cv<typename remove_reference<T>::type>::type type; };\ntemplate <bool B, class T = void> struct enable_if {};\ntemplate <class T> struct enable_if<true, T> { typedef T type; };\ntemplate <bool B, class T, class F> struct conditional { typedef T type; };\ntemplate <class T, class F> struct conditional<false, T, F> { typedef F type; };\ntemplate <class T> constexpr typename remove_reference<T>::type &&move(T &&t) noexcept { return static_cast<typename remove_reference<T>::type &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &&t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> T &&declval() noexcept;\ntemplate <class T> struct underlying_type { typedef __underlying_type(T) type; };\ntemplate <class T> struct volt_arith : false_type {};\ntemplate <> struct volt_arith<bool> : true_type {};\ntemplate <> struct volt_arith<char> : true_type {};\ntemplate <> struct volt_arith<signed char> : true_type {};\ntemplate <> struct volt_arith<unsigned char> : true_type {};\ntemplate <> struct volt_arith<wchar_t> : true_type {};\ntemplate <> struct volt_arith<char16_t> : true_type {};\ntemplate <> struct volt_arith<char32_t> : true_type {};\ntemplate <> struct volt_arith<short> : true_type {};\ntemplate <> struct volt_arith<unsigned short> : true_type {};\ntemplate <> struct volt_arith<int> : true_type {};\ntemplate <> struct volt_arith<unsigned> : true_type {};\ntemplate <> struct volt_arith<long> : true_type {};\ntemplate <> struct volt_arith<unsigned long> : true_type {};\ntemplate <> struct volt_arith<long long> : true_type {};\ntemplate <> struct volt_arith<unsigned long long> : true_type {};\ntemplate <> struct volt_arith<float> : true_type {};\ntemplate <> struct volt_arith<double> : true_type {};\ntemplate <> struct volt_arith<long double> : true_type {};\ntemplate <class T> struct is_arithmetic : volt_arith<typename remove_cv<T>::type> {};\ntemplate <class T> struct volt_float : false_type {};\ntemplate <> struct volt_float<float> : true_type {};\ntemplate <> struct volt_float<double> : true_type {};\ntemplate <> struct volt_float<long double> : true_type {};\ntemplate <class T> struct is_floating_point : volt_float<typename remove_cv<T>::type> {};\ntemplate <class T> struct is_integral : integral_constant<bool, is_arithmetic<T>::value && !is_floating_point<T>::value> {};\ntemplate <class T, bool = is_arithmetic<T>::value> struct volt_signed : integral_constant<bool, T(-1) < T(0)> {};\ntemplate <class T> struct volt_signed<T, false> : false_type {};\ntemplate <class T> struct is_signed : volt_signed<T> {};\ntemplate <class T> struct is_unsigned : integral_constant<bool, is_arithmetic<T>::value && !volt_signed<T>::value> {};\n} // namespace std\n#endif\n#endif\n// text and arrays Volt frees: C's allocator where there's a C library, Volt's own where not\n#if VOLT_HOSTED\n#define VOLT_CPP_FUNCTION(...) std::function<__VA_ARGS__>\n#else\n#define VOLT_CPP_FUNCTION(...) volt_cpp_func<__VA_ARGS__>\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_MALLOC(n) std::malloc(n)\n#define VOLT_CPP_FREE(p) std::free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) std::memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) std::strlen(s)\n#else\nextern \"C\" void *volt_rt_malloc(size_t n);\nextern \"C\" void volt_rt_free(void *p);\n#define VOLT_CPP_MALLOC(n) volt_rt_malloc(n)\n#define VOLT_CPP_FREE(p) volt_rt_free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) __builtin_memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) __builtin_strlen(s)\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_DIE(msg) (std::fprintf(stderr, \"panic: %s\\n\", msg), std::exit(101))\n#else\nextern \"C\" __attribute__((noreturn)) void volt_rt_panic(const char *msg, const char *loc);\n#define VOLT_CPP_DIE(msg) volt_rt_panic(msg, \"a C++ call\")\n// with no C++ library to link (-nostdlib++, a bare-metal C++): new, delete and a pure virtual\n// call through Volt's runtime; weak, so each wrapper unit can have them and a program's own wins\n#if __cplusplus >= 201103L\n__attribute__((weak)) void *operator new(size_t n) {\n    void *p = volt_rt_malloc(n ? n : 1);\n    if (!p) {\n        VOLT_CPP_DIE(\"out of memory\");\n    }\n    return p;\n}\n__attribute__((weak)) void *operator new[](size_t n) { return operator new(n); }\n__attribute__((weak)) void operator delete(void *p) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p) { volt_rt_free(p); }\n#ifdef __cpp_sized_deallocation\n__attribute__((weak)) void operator delete(void *p, size_t) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p, size_t) { volt_rt_free(p); }\n#endif\nextern \"C\" __attribute__((weak)) void __cxa_pure_virtual() { VOLT_CPP_DIE(\"a pure virtual function was called\"); }\n#endif\n#endif\n\n// RTTI (dynamic_cast, typeid): only what needs it uses it, and a build without it (-fno-rtti) has the rest\n#if (defined(__GXX_RTTI) || defined(__cpp_rtti) || defined(_CPPRTTI)) && VOLT_HOSTED\n#define VOLT_RTTI 1\n#else\n#define VOLT_RTTI 0\n#endif\n\n// what the wrappers write differently by standard: a move, a type spelled anywhere, an expression's\n// type without its reference (C++98 has no moves, decltype or alias templates)\ntemplate <class T>\nstruct volt_idt {\n    typedef T type;\n};\n\n#if __cplusplus >= 201103L\n#define VOLT_MOVE(...) std::move(__VA_ARGS__)\n#define VOLT_NOREF(...) std::remove_reference<decltype(__VA_ARGS__)>::type\n#define VOLT_NORETURN [[noreturn]]\n#define VOLT_TLS thread_local\n#else\n#define VOLT_MOVE(...) (__VA_ARGS__)\n#define VOLT_NOREF(...) __typeof__(__VA_ARGS__)\n#define VOLT_NORETURN __attribute__((noreturn))\n#define VOLT_TLS\n#endif\n#define VOLT_ID(...) volt_idt<__VA_ARGS__ >::type\n";
+val CPP_UNIT_HEAD: str = "// Volt's size and alignment of a C++ class it lays out itself, checked (cpp_laid; an empty one takes no\n// room in Volt)\n#if __cplusplus >= 201103L\n#define VOLT_LAID(n, a, ...) static_assert(sizeof(void *) != 8 || (sizeof(__VA_ARGS__) == n && alignof(__VA_ARGS__) == a) || (n == 0 && __is_empty(__VA_ARGS__)), \"Volt and C++ lay this class out differently\");\n#else\n#define VOLT_LAID(n, a, ...) typedef char volt_laid[sizeof(void *) != 8 || (sizeof(__VA_ARGS__) == n && __alignof__(__VA_ARGS__) == a) || (n == 0 && __is_empty(__VA_ARGS__)) ? 1 : -1] __attribute__((unused));\n#endif\n// the C++ standard library's headers when they're there (not under -nostdinc++ or on a\n// freestanding target: then only what a freestanding C++ has, type traits and placement new, and\n// the few traits below without even those), and exceptions caught only when they're on\n// (-fno-exceptions: nothing throws) and std has std::exception to catch them by\n#if defined(__has_include)\n#if __has_include(<vector>)\n#define VOLT_HOSTED 1\n#else\n#define VOLT_HOSTED 0\n#endif\n#if __has_include(<type_traits>)\n#define VOLT_HAS_TRAITS 1\n#else\n#define VOLT_HAS_TRAITS 0\n#endif\n#else\n#define VOLT_HOSTED 1\n#define VOLT_HAS_TRAITS 1\n#endif\n#if (defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)) && VOLT_HOSTED\n#define VOLT_CATCHING 1\n#define VOLT_TRY try\n#define VOLT_CATCH catch (...)\n#else\n#define VOLT_CATCHING 0\n#define VOLT_TRY if (1)\n#define VOLT_CATCH else\n#endif\n#if VOLT_HOSTED\n#include <algorithm>\n#include <csetjmp>\n#include <cstddef>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <exception>\n#include <functional>\n#include <iterator>\n#include <memory>\n#include <new>\n#include <stdexcept>\n#include <stdint.h>\n#include <string>\n#include <typeinfo>\n#include <utility>\n#include <vector>\n#if __cplusplus >= 201103L\n#include <cstdint>\n#include <type_traits>\n#endif\n#if __cplusplus >= 201703L\n#include <string_view>\n#endif\n#if __has_include(<cxxabi.h>)\n#include <cxxabi.h>\n#endif\n#else\n#include <stddef.h>\n#include <stdint.h>\n#if VOLT_HAS_TRAITS\n#include <new>\n#include <type_traits>\n#include <utility>\n#else\n// (no std at all: the traits and moves the wrappers use, and placement new)\ninline void *operator new(size_t, void *p) noexcept { return p; }\nnamespace std {\ntemplate <class T, T v> struct integral_constant { static constexpr T value = v; typedef T value_type; typedef integral_constant type; };\ntypedef integral_constant<bool, true> true_type;\ntypedef integral_constant<bool, false> false_type;\ntemplate <class A, class B> struct is_same : false_type {};\ntemplate <class A> struct is_same<A, A> : true_type {};\ntemplate <class T> struct is_class : integral_constant<bool, __is_class(T)> {};\ntemplate <class T> struct is_enum : integral_constant<bool, __is_enum(T)> {};\ntemplate <class T> struct is_trivially_copyable : integral_constant<bool, __is_trivially_copyable(T)> {};\ntemplate <class T> struct is_const : false_type {};\ntemplate <class T> struct is_const<const T> : true_type {};\ntemplate <class T> struct is_pointer : false_type {};\ntemplate <class T> struct is_pointer<T *> : true_type {};\ntemplate <class T> struct is_reference : false_type {};\ntemplate <class T> struct is_reference<T &> : true_type {};\ntemplate <class T> struct is_reference<T &&> : true_type {};\ntemplate <class T> struct remove_reference { typedef T type; };\ntemplate <class T> struct remove_reference<T &> { typedef T type; };\ntemplate <class T> struct remove_reference<T &&> { typedef T type; };\ntemplate <class T> struct remove_cv { typedef T type; };\ntemplate <class T> struct remove_cv<const T> { typedef T type; };\ntemplate <class T> struct remove_cv<volatile T> { typedef T type; };\ntemplate <class T> struct remove_cv<const volatile T> { typedef T type; };\ntemplate <class T> struct decay { typedef typename remove_cv<typename remove_reference<T>::type>::type type; };\ntemplate <bool B, class T = void> struct enable_if {};\ntemplate <class T> struct enable_if<true, T> { typedef T type; };\ntemplate <bool B, class T, class F> struct conditional { typedef T type; };\ntemplate <class T, class F> struct conditional<false, T, F> { typedef F type; };\ntemplate <class T> constexpr typename remove_reference<T>::type &&move(T &&t) noexcept { return static_cast<typename remove_reference<T>::type &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &&t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> T &&declval() noexcept;\ntemplate <class T> struct underlying_type { typedef __underlying_type(T) type; };\ntemplate <class T> struct volt_arith : false_type {};\ntemplate <> struct volt_arith<bool> : true_type {};\ntemplate <> struct volt_arith<char> : true_type {};\ntemplate <> struct volt_arith<signed char> : true_type {};\ntemplate <> struct volt_arith<unsigned char> : true_type {};\ntemplate <> struct volt_arith<wchar_t> : true_type {};\ntemplate <> struct volt_arith<char16_t> : true_type {};\ntemplate <> struct volt_arith<char32_t> : true_type {};\ntemplate <> struct volt_arith<short> : true_type {};\ntemplate <> struct volt_arith<unsigned short> : true_type {};\ntemplate <> struct volt_arith<int> : true_type {};\ntemplate <> struct volt_arith<unsigned> : true_type {};\ntemplate <> struct volt_arith<long> : true_type {};\ntemplate <> struct volt_arith<unsigned long> : true_type {};\ntemplate <> struct volt_arith<long long> : true_type {};\ntemplate <> struct volt_arith<unsigned long long> : true_type {};\ntemplate <> struct volt_arith<float> : true_type {};\ntemplate <> struct volt_arith<double> : true_type {};\ntemplate <> struct volt_arith<long double> : true_type {};\ntemplate <class T> struct is_arithmetic : volt_arith<typename remove_cv<T>::type> {};\ntemplate <class T> struct volt_float : false_type {};\ntemplate <> struct volt_float<float> : true_type {};\ntemplate <> struct volt_float<double> : true_type {};\ntemplate <> struct volt_float<long double> : true_type {};\ntemplate <class T> struct is_floating_point : volt_float<typename remove_cv<T>::type> {};\ntemplate <class T> struct is_integral : integral_constant<bool, is_arithmetic<T>::value && !is_floating_point<T>::value> {};\ntemplate <class T, bool = is_arithmetic<T>::value> struct volt_signed : integral_constant<bool, T(-1) < T(0)> {};\ntemplate <class T> struct volt_signed<T, false> : false_type {};\ntemplate <class T> struct is_signed : volt_signed<T> {};\ntemplate <class T> struct is_unsigned : integral_constant<bool, is_arithmetic<T>::value && !volt_signed<T>::value> {};\n} // namespace std\n#endif\n#endif\n// text and arrays Volt frees: C's allocator where there's a C library, Volt's own where not\n#if VOLT_HOSTED\n#define VOLT_CPP_FUNCTION(...) std::function<__VA_ARGS__>\n#else\n#define VOLT_CPP_FUNCTION(...) volt_cpp_func<__VA_ARGS__>\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_MALLOC(n) std::malloc(n)\n#define VOLT_CPP_FREE(p) std::free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) std::memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) std::strlen(s)\n#else\nextern \"C\" void *volt_rt_malloc(size_t n);\nextern \"C\" void volt_rt_free(void *p);\n#define VOLT_CPP_MALLOC(n) volt_rt_malloc(n)\n#define VOLT_CPP_FREE(p) volt_rt_free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) __builtin_memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) __builtin_strlen(s)\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_DIE(msg) (std::fprintf(stderr, \"panic: %s\\n\", msg), std::exit(101))\n#else\nextern \"C\" __attribute__((noreturn)) void volt_rt_panic(const char *msg, const char *loc);\n#define VOLT_CPP_DIE(msg) volt_rt_panic(msg, \"a C++ call\")\n// with no C++ library to link (-nostdlib++, a bare-metal C++): new, delete and a pure virtual\n// call through Volt's runtime; weak, so each wrapper unit can have them and a program's own wins\n#if __cplusplus >= 201103L\n__attribute__((weak)) void *operator new(size_t n) {\n    void *p = volt_rt_malloc(n ? n : 1);\n    if (!p) {\n        VOLT_CPP_DIE(\"out of memory\");\n    }\n    return p;\n}\n__attribute__((weak)) void *operator new[](size_t n) { return operator new(n); }\n__attribute__((weak)) void operator delete(void *p) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p) { volt_rt_free(p); }\n#ifdef __cpp_sized_deallocation\n__attribute__((weak)) void operator delete(void *p, size_t) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p, size_t) { volt_rt_free(p); }\n#endif\nextern \"C\" __attribute__((weak)) void __cxa_pure_virtual() { VOLT_CPP_DIE(\"a pure virtual function was called\"); }\n#endif\n#endif\n\n// RTTI (dynamic_cast, typeid): only what needs it uses it, and a build without it (-fno-rtti) has the rest\n#if (defined(__GXX_RTTI) || defined(__cpp_rtti) || defined(_CPPRTTI)) && VOLT_HOSTED\n#define VOLT_RTTI 1\n#else\n#define VOLT_RTTI 0\n#endif\n\n// what the wrappers write differently by standard: a move, a type spelled anywhere, an expression's\n// type without its reference (C++98 has no moves, decltype or alias templates)\ntemplate <class T>\nstruct volt_idt {\n    typedef T type;\n};\n\n#if __cplusplus >= 201103L\n#define VOLT_MOVE(...) std::move(__VA_ARGS__)\n#define VOLT_NOREF(...) std::remove_reference<decltype(__VA_ARGS__)>::type\n#define VOLT_NORETURN [[noreturn]]\n#define VOLT_TLS thread_local\n#else\n#define VOLT_MOVE(...) (__VA_ARGS__)\n#define VOLT_NOREF(...) __typeof__(__VA_ARGS__)\n#define VOLT_NORETURN __attribute__((noreturn))\n#define VOLT_TLS\n#endif\n#define VOLT_ID(...) volt_idt<__VA_ARGS__ >::type\n";
 
 // after the headers: what the wrappers call
 // what Volt's subclasses of C++ classes (derive) use, in a unit that has one

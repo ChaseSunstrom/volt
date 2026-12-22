@@ -328,7 +328,7 @@ namespace json {
             return;
         }
         var buf: u8[32];
-        val n = std::fmt::shortest(&buf[0], x, false); // reads back as the same double
+        val n = std::fmt::shortest(&buf[0], x, 64); // reads back as the same double
         out.append(@cast<str>(@slice(&buf[0], n)));
     }
 

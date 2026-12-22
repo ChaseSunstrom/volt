@@ -349,6 +349,36 @@ attach fn has_len(this: checker&, t: u32) -> bool {
     }
 }
 
+// the other instance of t's generic type that a method called name is attached to (std::vec<str>, for a
+// std::vec<i32>)
+attach fn other_instance(this: checker&, t: u32, name: str) -> u32? {
+    val fam = this.family_of(t) ?? return null;
+    for (d) in this.named(&this.attached, name).items() {
+        match (this.recv_of(d)) {
+            .VAL(pat) => {
+                if (pat != null && this.fn_generics(d).len == 0) {
+                    val env = this.new_env({ ns: this.dl(d).ns });
+                    val r = this.resolve_type(pat ?? continue, env) catch continue;
+                    val rt = this.pointee(r) ?? r;
+                    if ((this.family_of(rt) ?? continue) == fam) {
+                        return rt;
+                    }
+                }
+            },
+            default => {},
+        }
+    }
+    return null;
+}
+
+// the decl of the struct t is an instance of
+attach fn family_of(this: checker&, t: u32) -> u32? {
+    match (*this.t.get(t)) {
+        .STRUCT(s) => { return this.si(s).family; },
+        default => { return null; },
+    }
+}
+
 // `T has no method 'x'`: on an error union, that its value needs unwrapping first; else a
 // did-you-mean from T's own methods (a close spelling, or one whose name begins the wanted one)
 attach fn no_method(this: checker&, span: span, t: u32, name: str) -> compile_error {
@@ -375,6 +405,13 @@ attach fn no_method(this: checker&, span: span, t: u32, name: str) -> compile_er
     }
     if (one_of(name, "len length size count") && this.has_len(base)) {
         return with_help(move e, S("how many it holds is a field: x.len"));
+    }
+    val of = this.other_instance(base, name);
+    if (of) {
+        return with_help(move e, fmt("it's a method of {}", this.ty_name(of)));
+    }
+    if (one_of(name, "append add push_back emplace_back") && has_name(&names, "push")) {
+        return with_help(move e, S("did you mean 'push'?"));
     }
     val c = closest(name, &names) ?? prefix_match(name, &names) ?? return e;
     return with_help(move e, fmt("did you mean '{}'?", S(c)));

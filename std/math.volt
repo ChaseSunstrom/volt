@@ -206,6 +206,10 @@ namespace math {
     public fn abs(x: f64) -> f64 { return libm::fabs(x); }
     // x without its sign (-0.0 gives 0.0)
     public fn abs(x: f32) -> f32 { return libm::fabsf(x); }
+    // x without its sign (-0.0 gives 0.0)
+    public fn abs(x: f16) -> f16 { return @bitcast<f16>(@bitcast<u16>(x) & 0x7FFF); }
+    // x without its sign (-0.0 gives 0.0)
+    public fn abs(x: f128) -> f128 { return @bitcast<f128>(@bitcast<u128>(x) & ~(@cast<u128>(1) << 127)); }
 
     // the smaller of a and b by < (a when neither is smaller)
     <T: type>

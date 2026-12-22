@@ -106,15 +106,27 @@ A `#define` comes in as what its text is in C:
   it's used, and one that's a place in C can be assigned (`c::errno = 0`), unless it's a struct. So
   are a header's own `static` variables; a `const` one of a constant value is a constant.
 
-One that's none of these (a statement, half an expression, nothing at all) isn't there, and the
-error for its name says why.
+One that's none of these (a statement, half an expression, a list like `640, 480`, nothing at all)
+isn't there, and the error for its name says why. A macro that asks which compiler this is
+(`__GNUC__ >= 5`) has the answer `$CC` gives, and when two headers define a macro of one name, each
+import's is its own header's.
+
+A compound literal lives in C as long as the block it's written in, which for a macro is the C
+function that reads it. So a macro whose value points to one is there only when the literal is
+`const` and of constants, which C then keeps for the whole program:
+
+```c
+#define DEFAULTS (&(const struct opts){ .level = 7 })   /* c::DEFAULTS: a pointer that stays good */
+#define FRESH (&(struct opts){ .level = 7 })            /* not there: make a c::opts in Volt */
+```
 
 Every `typedef` is a type name you can write: `c::size_t`, `c::pthread_t`, a pointer typedef like
 Node-API's `napi_env`, a function-pointer typedef (a callback type), or a struct's second name. A
 function-pointer typedef is an optional function, as C's can be null. A struct with a `typedef` is
-named by its first one, not by its tag: after `typedef struct counter tally;` it is `c::tally`. A
-struct and a function of one name (`struct stat` and `stat()`) both come in: `c::stat` is the type
-where a type goes and the function where a call does.
+named by its first one, not by its tag: after `typedef struct counter tally;` it is `c::tally` (a
+`typedef` whose name starts with `_`, like glibc's `__sigval_t` for `union sigval`, leaves it its
+tag). A struct and a function of one name (`struct stat` and `stat()`) both come in: `c::stat` is
+the type where a type goes and the function where a call does.
 
 Importing the same header in two places gives the same types: a `FILE*` from one import is the same
 type as from another.
@@ -246,7 +258,9 @@ only where it initializes something: give it one with a typed `val`), and one C 
 `bool`, a pointer or reference (C's pointer), a C string (`cstr`), or a struct or enum of a C
 import. A call C rejects is a compile error with C's message. A result that's an anonymous struct
 (`#define PAIR(a, b) ((struct { int x; int y; }){ a, b })`) is a struct of its fields named for the
-macro, `c::PAIR_result`; a string result (`#x`) is a `cstr`. A `va_list` function needs a parameter
+macro, `c::PAIR_result`; a string result (`#x`) is a `cstr`. A call whose result points to a compound
+literal in the macro, or to `alloca`'s memory, is an error, since that's gone once the call is made:
+call what the macro calls, with a buffer of your own. A `va_list` function needs a parameter
 before the `va_list` (C's `va_start` does, before C23).
 
 ### C versions

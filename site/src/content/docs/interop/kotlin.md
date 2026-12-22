@@ -78,4 +78,7 @@ what isn't callable from Volt:
 - a function whose result type isn't written (`fun f() = ...`): write it;
 - an extension of a type Volt can't attach to (a nullable or generic one), and an extension
   property;
-- a `vararg` that isn't last.
+- a `vararg` that isn't last;
+- a function with a type's name (`fun Shape(): Shape` next to `interface Shape`): give Volt one of
+  another name that calls it;
+- anything whose glue Kotlin rejects, with its reason.

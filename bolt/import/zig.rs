@@ -26,7 +26,7 @@
 //   an extern fn of C's calling convention -> Volt's extern "C" fn when its types are numbers, else
 //   through the shim when they're pointers to opaque types or extern structs, or its convention is
 //   a platform's (Zig's own and uncallable ones are left out)
-use super::glue::{base, ident, key_of, number, prim, substitute, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
+use super::glue::{base, blame, ident, key_of, number, prim, substitute, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use crate::foreign::{int_value, lex, toks_line, Cur, Tok};
 use std::cell::RefCell;
@@ -68,8 +68,10 @@ pub fn import(r: &Req) -> Result<(), String> {
     super::runs("zig", &zig, "version", "install Zig, or set $ZIG to the zig to use")?;
     let mode = if r.release { "ReleaseSafe" } else { "Debug" };
     // the shim with these instances, built: its Volt side, or zig's errors
-    let build = |lines: &[String], skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
+    let barred = RefCell::default();
+    let build = |lines: &[String], skip: &BTreeMap<String, String>| super::build_glue(&barred, lines, |lines, barred| {
         let mut m = model.clone();
+        m.barred = barred.clone();
         let mut deinit = w.deinit.clone();
         instances(&mut m, &mut deinit, lines, &r.alias, skip);
         // a tagged union's payloads with a deinit (or optionals of one): its drop calls the active one's
@@ -81,15 +83,15 @@ pub fn import(r: &Req) -> Result<(), String> {
         let lent = |t: &Option<Ty>| matches!(t, Some(Ty::Str | Ty::String | Ty::Slice(..) | Ty::Ref(..))) || matches!(t, Some(Ty::Opt(x)) if matches!(**x, Ty::Str | Ty::String | Ty::Slice(..) | Ty::Ref(..)));
         let tracked = w.unions.iter().filter(|(_, (tagged, fs))| !tagged || fs.iter().any(|(_, t)| lent(t))).map(|(u, _)| u.clone()).collect();
         let lang = Zig { deinit, opaques: w.opaques.clone(), unions, tracked };
-        let (shim, volt) = Gen::new(&m, &r.alias, &lang).write("the file");
+        let (shim, volt, parts) = Gen::new(&m, &r.alias, &lang).write("the file");
         crate::build::write_if_changed(&shim_file, &shim)?;
         let mut c = Command::new(&zig);
-        c.args(["build-lib", "-fPIC", "-fcompiler-rt", "-lc", "-O", mode, "--dep", "user"]).arg(format!("-Mroot={}", shim_file.display())).arg(format!("-Muser={}", file.display())).arg(format!("-femit-bin={}", lib_file.display()));
+        c.args(["build-lib", "-fPIC", "-fcompiler-rt", "-freference-trace", "-lc", "-O", mode, "--dep", "user"]).arg(format!("-Mroot={}", shim_file.display())).arg(format!("-Muser={}", file.display())).arg(format!("-femit-bin={}", lib_file.display()));
         c.arg("--cache-dir").arg(r.out.join("zig-cache"));
         let o = c.output().map_err(|e| format!("can't run {zig}: {e} (set $ZIG to the zig to use)"))?;
         let err = String::from_utf8_lossy(&o.stderr).into_owned();
-        if o.status.success() { Ok((volt, err)) } else { Err(err) }
-    };
+        if o.status.success() { Ok((volt, err)) } else { Err(super::Rejected { parts: blame(&parts, &shim_file, &err), errors: err }) }
+    });
     let methods = |l: &str, skip: &BTreeMap<String, String>| -> Vec<String> {
         let mut probe = model.clone();
         let made = instances(&mut probe, &mut w.deinit.clone(), std::slice::from_ref(&l.to_string()), &r.alias, skip);
@@ -120,9 +122,14 @@ struct Walker {
     m: Model,
     /// types with a deinit method, and whether it takes an allocator
     deinit: std::collections::BTreeMap<String, bool>,
-    /// methods (type, name) whose body frees something: one of those that takes self by value may
-    /// well end it
+    /// methods (type, name) that take self by value and may end it: they, or a fn they lead to, free
+    /// something, or do what can't be told (see ends_it)
     ends: BTreeSet<(String, String)>,
+    /// every fn with a body in the file and those it imports, at any depth, by name: its file's id,
+    /// its head and its body
+    bodies: BTreeMap<String, Vec<Body>>,
+    /// what ends_it found of each fn it read
+    judged: BTreeMap<String, bool>,
     /// what each container (a file, a type's body) declares, by its id, read when it's first asked
     /// for: where a name in a signature leads
     scopes: RefCell<BTreeMap<String, Scope>>,
@@ -139,6 +146,9 @@ struct Walker {
     /// unions: whether each is tagged, and its fields (payloads)
     unions: BTreeMap<String, (bool, Vec<(String, Option<Ty>)>)>,
 }
+
+/// a fn: the container it's read in (its names lead from there), its head and its body
+type Body = (String, Vec<Tok>, Vec<Tok>);
 
 /// a container's declarations: a file's, or a struct's, enum's, union's or opaque's
 struct Scope {
@@ -471,8 +481,8 @@ impl Walker {
         }
         // self by value is how Zig spells a method that only reads (fn len(self: List) usize), of a
         // type with a deinit too: such a one is lent its value. One that might end it or hand on
-        // what it holds (it frees something, gives nothing back, or has something that frees in or
-        // out) takes the value
+        // what it holds (it, or a fn it calls, may free something, it gives nothing back, or has
+        // something that frees in or out) takes the value
         let owns: BTreeSet<String> = m.types.iter().filter(|t| t.opaque).map(|t| t.name.clone()).collect();
         for (u, ms) in &mut m.methods {
             for s in ms.iter_mut().filter(|s| s.recv == Recv::Value && owns.contains(u) && !self.ends.contains(&(u.clone(), s.name.clone()))) {
@@ -569,6 +579,7 @@ impl Walker {
     fn file(&mut self, path: &Path) {
         let Some(id) = self.open_file(path) else { return };
         self.seen.insert(id.clone());
+        self.read_bodies(&id);
         self.container(&id, &[], None, &[]);
     }
 
@@ -635,13 +646,242 @@ impl Walker {
                 self.deinit.insert(o.key.clone(), sig.params.iter().any(|p| p.1 == Some(Ty::Alloc)));
             }
             Some(o) => {
-                if body.is_some_and(|b| b.iter().any(|t| matches!(t, Tok::Id(w) if matches!(w.as_str(), "deinit" | "free" | "destroy" | "toOwnedSlice")))) {
-                    self.ends.insert((o.key.clone(), name));
+                if let (Recv::Value, Some(b)) = (sig.recv, body) {
+                    if self.ends_it(scope, head, b) {
+                        self.ends.insert((o.key.clone(), name));
+                    }
                 }
                 self.m.methods.entry(o.key.clone()).or_default().push(sig);
             }
             None => self.m.fns.push((module.to_vec(), sig)),
         }
+    }
+
+    /// the fns with a body of file `id` and of the files it imports
+    fn read_bodies(&mut self, id: &str) {
+        let (mut files, mut seen) = (vec![id.to_string()], BTreeSet::from([id.to_string()]));
+        while let Some(id) = files.pop() {
+            let Some((t, dir)) = self.scopes.borrow().get(&id).map(|s| (s.body.clone(), s.dir.clone())) else { continue };
+            for (i, x) in t.iter().enumerate() {
+                if *x == Tok::Id("fn".into()) {
+                    if let Some(Item::Fn { head, body: Some(b), .. }) = items(&t[i..]).into_iter().next() {
+                        if let Some(Tok::Id(n)) = head.get(1) {
+                            self.bodies.entry(unquoted(n).to_string()).or_default().push((id.clone(), head.to_vec(), b.to_vec()));
+                        }
+                    }
+                }
+                if let [Tok::Id(w), Tok::P(_), Tok::Str(f), ..] = &t[i..] {
+                    if w == "@import" && f.ends_with(".zig") {
+                        files.extend(self.open_file(&dir.join(f)).filter(|f| seen.insert(f.clone())));
+                    }
+                }
+            }
+        }
+    }
+
+    /// May a fn of container `scope` that's given a value end what the value holds: free it, grow it
+    /// (which frees the old memory) or keep it? True unless its body and those of all the fns it
+    /// leads to only do what can't: a method lent a value it frees would free it twice, while one
+    /// that takes a value it only reads costs its caller the value.
+    fn ends_it(&mut self, scope: &str, head: &[Tok], body: &[Tok]) -> bool {
+        let key = |(at, head, _): &Body| format!("{at} {}", toks_line(head));
+        let first = (scope.to_string(), head.to_vec(), body.to_vec());
+        let (mut todo, mut seen) = (vec![first.clone()], BTreeSet::from([key(&first)]));
+        while let Some(f) = todo.pop() {
+            let next = match self.judged.get(&key(&f)) {
+                Some(false) => continue,
+                Some(true) => None,
+                None => self.leads_to(&f),
+            };
+            let Some(next) = next else {
+                self.judged.extend([(key(&f), true), (key(&first), true)]);
+                return true;
+            };
+            todo.extend(next.into_iter().filter(|f| seen.insert(key(f))));
+        }
+        self.judged.extend(seen.into_iter().map(|k| (k, false)));
+        false
+    }
+
+    /// the fns a fn's body calls or names; none when it does something that may end a value itself
+    fn leads_to(&self, (scope, head, body): &Body) -> Option<Vec<Body>> {
+        let p = |i: usize, x: &str| matches!(body.get(i), Some(Tok::P(q)) if q == x);
+        let word = |i: usize, ws: &[&str]| matches!(body.get(i), Some(Tok::Id(w)) if ws.contains(&w.as_str()));
+        // the values in it whose container is known: its parameters, and locals that name one
+        let mut known: BTreeMap<String, String> = BTreeMap::new();
+        let mut locals: BTreeSet<&str> = BTreeSet::from(["_"]);
+        // where their declarations' = are
+        let mut declared: BTreeSet<usize> = BTreeSet::new();
+        for t in (Cur { t: head, i: 2 }).group_items() {
+            if let Some(colon) = t.iter().position(|x| *x == Tok::P(":".into())) {
+                if let (Some(Tok::Id(n)), Some(id)) = (colon.checked_sub(1).map(|i| &t[i]), self.container_named(scope, &t[colon + 1..])) {
+                    known.insert(n.clone(), id);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < body.len() {
+            // a call of a value: f(x)(y), fs[i](x), self.f.?(x), self.f.*(x)
+            if p(i, "(") && i > 0 {
+                let deref = i > 1 && (p(i - 1, "?") || p(i - 1, "*")) && p(i - 2, ".");
+                let group = p(i - 1, ")") && !opened(body, i - 1).is_some_and(|o| o > 0 && word(o - 1, &["if", "while", "for", "switch", "align", "callconv"]));
+                if deref || group || p(i - 1, "]") {
+                    return None;
+                }
+            }
+            // an assignment to something that isn't the fn's own
+            if p(i, "=") && !declared.contains(&i) && !p(i + 1, "=") && !p(i + 1, ">") && i > 0 && !["=", "!", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^"].iter().any(|x| p(i - 1, x) && !(*x == "*" && i > 1 && p(i - 2, "."))) {
+                let mut s = i;
+                while s > 0 && !["(", ")", "{", "}", ",", ";", "|", ":", "="].iter().any(|x| p(s - 1, x)) {
+                    s = if p(s - 1, "]") { opened(body, s - 1)? } else { s - 1 };
+                }
+                if p(s, ">") || word(s, &["else"]) {
+                    s += 1;
+                }
+                // (.name = v in a value, and name: T = v in a type)
+                let field = s > 0 && (p(s - 1, ":") || p(s, ".") && (p(s - 1, "{") || p(s - 1, ",")));
+                if !field && !matches!(body.get(s), Some(Tok::Id(n)) if locals.contains(n.as_str())) {
+                    return None;
+                }
+            }
+            let Some(Tok::Id(first)) = body.get(i) else {
+                i += 1;
+                continue;
+            };
+            if first == "asm" {
+                return None;
+            }
+            if first == "fn" {
+                // (a fn of a type made in here: its name isn't a call; its body is read on)
+                i += 2;
+                continue;
+            }
+            if matches!(first.as_str(), "const" | "var") {
+                if let Some(Tok::Id(n)) = body.get(i + 1) {
+                    locals.insert(n);
+                    // const s = self; or self.inner;
+                    let v = (i + 2..body.len()).find(|j| p(*j, "=") || p(*j, ";")).unwrap_or(body.len());
+                    declared.insert(v);
+                    let e = (v..body.len()).find(|j| p(*j, ";")).unwrap_or(body.len());
+                    let value = body.get(v + 1..e).unwrap_or_default();
+                    let value = match value {
+                        [Tok::P(a), rest @ ..] if a == "&" => rest,
+                        [rest @ .., Tok::P(d), Tok::P(s)] if d == "." && s == "*" => rest,
+                        x => x,
+                    };
+                    if let Some(id) = dotted(value).and_then(|v| self.held_by(&known, &v)) {
+                        known.insert(n.clone(), id);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            // a dotted name, and whether it's called
+            let after = i > 0 && p(i - 1, ".");
+            let mut segs = vec![first.clone()];
+            i += 1;
+            while p(i, ".") {
+                let Some(Tok::Id(n)) = body.get(i + 1) else { break };
+                segs.push(n.clone());
+                i += 2;
+            }
+            let called = p(i, "(");
+            let fn_of = |at: &str, n: &str| -> Option<Option<Body>> { self.scopes.borrow().get(at)?.fns.get(n).map(|(h, b)| b.clone().map(|b| (at.to_string(), h.clone(), b))) };
+            let (last, path) = segs.split_last()?;
+            // the fn itself, where that's known: self.f, Self.f, f, file.f
+            let found = if after {
+                None
+            } else if let Some(at) = self.held_by(&known, path) {
+                fn_of(&at, last)
+            } else if let Some(Found::Fn(at, n)) = self.find(scope, &segs, 0) {
+                fn_of(&at, &n)
+            } else {
+                None
+            };
+            if let Some(f) = found {
+                // (an extern fn could do anything)
+                out.push(f.filter(|_| last != "deinit")?);
+                continue;
+            }
+            let keyword = path.is_empty() && !after && ["if", "while", "for", "switch", "and", "or", "return", "orelse", "catch", "try", "else", "defer", "errdefer", "align", "callconv", "enum", "union", "struct", "packed", "inline", "break", "comptime", "nosuspend", "linksection", "addrspace"].contains(&last.as_str());
+            if !called || keyword {
+                continue;
+            }
+            // Zig's own (@min(a, b)), but for the one that calls what it's given
+            if last.starts_with('@') && !last.starts_with("@\"") {
+                if last == "@call" {
+                    return None;
+                }
+                continue;
+            }
+            let name = unquoted(last);
+            let low = name.to_lowercase();
+            if ["free", "deinit", "destroy", "close", "unmap", "realloc", "remap", "resize", "owned"].iter().any(|w| low.contains(w)) || ["append", "insert", "put", "ensure", "getOrPut", "push", "expand", "grow", "shrink", "replaceRange", "addOne", "addMany"].iter().any(|w| name.starts_with(w)) {
+                return None;
+            }
+            if !after && !path.is_empty() && self.is_std(scope, first) {
+                continue;
+            }
+            // a method of a value whose type isn't known: any fn here of that name, or else one of
+            // std's that only read (or make something new)
+            match self.bodies.get(name) {
+                Some(fs) if !path.is_empty() || after => out.extend(fs.iter().cloned()),
+                _ if STD_READS.contains(&name) && (!path.is_empty() || after) => {}
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// the container of the type written as t in container `scope`, or of what it points at
+    fn container_named(&self, scope: &str, t: &[Tok]) -> Option<String> {
+        fn inner(t: Ty, scope: &str) -> Option<String> {
+            match t {
+                Ty::SelfTy => Some(scope.to_string()),
+                Ty::Named(id) => Some(id),
+                Ty::Opt(x) | Ty::Ref(x, _) | Ty::Ptr(x, _) => inner(*x, scope),
+                _ => None,
+            }
+        }
+        inner(parse_ty(t, Env { owner: scope.rsplit('#').next(), find: Some(&|n| self.named(scope, None, n)), ..Env::default() })?, scope)
+    }
+
+    /// the container of the value a dotted name leads to, from a value in `known` through fields
+    fn held_by(&self, known: &BTreeMap<String, String>, path: &[String]) -> Option<String> {
+        let (first, fields) = path.split_first()?;
+        fields.iter().try_fold(known.get(first)?.clone(), |at, f| {
+            let body = self.scopes.borrow().get(&at)?.body.clone();
+            let mut c = Cur { t: &body, i: 0 };
+            while c.i < body.len() {
+                if matches!(&body[c.i..], [Tok::Id(n), Tok::P(o), ..] if n == f && o == ":") {
+                    let s = c.i + 2;
+                    let e = (s..body.len()).find(|i| matches!(&body[*i], Tok::P(x) if x == "," || x == "=")).unwrap_or(body.len());
+                    return self.container_named(&at, &body[s..e]);
+                }
+                if c.is("{") || c.is("(") {
+                    c.skip_group();
+                    continue;
+                }
+                c.i += 1;
+            }
+            None
+        })
+    }
+
+    /// does a name in container `scope` lead into Zig's std (const mem = std.mem)?
+    fn is_std(&self, scope: &str, name: &str) -> bool {
+        let (mut scope, mut name) = (scope.to_string(), name.to_string());
+        for _ in 0..16 {
+            let Some(Found::Val(at, n)) = self.find(&scope, &[name], 0) else { return false };
+            let Some(value) = self.scopes.borrow().get(&at).and_then(|s| s.consts.get(&n).map(|c| c.1.clone())) else { return false };
+            match &value[..] {
+                [Tok::Id(i), Tok::P(_), Tok::Str(f), ..] if i == "@import" => return f == "std" || f == "builtin",
+                [Tok::Id(n), ..] => (scope, name) = (at, n.clone()),
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// pub const NAME [: T] = value, in container `scope`
@@ -734,7 +974,7 @@ impl Walker {
                 if n != "_" {
                     vs.push((n, next));
                 }
-                next += 1;
+                next = next.wrapping_add(1);
                 if !c.eat(",") {
                     break;
                 }
@@ -827,7 +1067,7 @@ impl Walker {
             Some(x) => copies(x),
             None => false,
         };
-        let sig = |n: String, recv: Recv, params: Vec<(String, Option<Ty>)>, ret: Option<Ty>, call: String, src: String| Sig { name: n, recv, params, ret, skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), call: Some(call) };
+        let sig = |n: String, recv: Recv, params: Vec<(String, Option<Ty>)>, ret: Option<Ty>, call: String, src: String| Sig { name: n, recv, params, ret, skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(call) };
         let ms = self.m.methods.entry(own.key.clone()).or_default();
         for (k, (f, _, t)) in fields.iter().enumerate() {
             let unit = *t == Some(Ty::Unit);
@@ -1083,6 +1323,28 @@ fn reads(t: &Ty, owns: &BTreeSet<String>) -> bool {
     }
 }
 
+/// methods of std's types that end nothing
+const STD_READS: [&str; 59] = [
+    "iterator", "next", "peek", "rest", "first", "last", "get", "getPtr", "getKey", "getEntry", "getIndex", "getLast", "getLastOrNull", "contains", "count", "capacity", "keys", "values", "keyIterator", "valueIterator", "eql", "hash", "order", "format", "print", "write", "writeAll", "writeByte", "writeInt", "writer", "flush", "isSet", "slice",
+    "constSlice", "items", "at", "read", "load", "lock", "unlock", "tryLock", "lockShared", "unlockShared", "tryLockShared", "allocator", "alloc", "allocSentinel", "alignedAlloc", "create", "dupe", "dupeZ", "dupeSentinel", "max", "min", "index", "len", "update", "final", "finalResult",
+];
+
+/// where the group that ends at t[end] starts
+fn opened(t: &[Tok], end: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..=end).rev() {
+        match &t[i] {
+            Tok::P(x) if matches!(x.as_str(), ")" | "]" | "}") => depth += 1,
+            Tok::P(x) if matches!(x.as_str(), "(" | "[" | "{") => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// a name without its @"..."
 fn unquoted(n: &str) -> &str {
     n.strip_prefix("@\"").and_then(|n| n.strip_suffix('"')).unwrap_or(n)
@@ -1092,7 +1354,7 @@ fn unquoted(n: &str) -> &str {
 /// set_f(v), for a type the value can be moved into (one that borrows can't: Volt's text is freed)
 fn field_fns(ty: &str, f: &str, t: Option<&Ty>) -> Vec<Sig> {
     let plain = unquoted(f);
-    let sig = |name: String, recv: Recv, params, ret, call| Sig { name, recv, params, ret, skip: None, src: format!("{ty}'s field {plain}"), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(call) };
+    let sig = |name: String, recv: Recv, params, ret, call| Sig { name, recv, params, ret, skip: None, src: format!("{ty}'s field {plain}"), generics: Vec::new(), thread_bounds: Vec::new(), field: true, call: Some(call) };
     let (call, ret, set) = match t {
         Some(Ty::Named(_)) => (format!("=&$r.{f}"), t.cloned().map(|t| Ty::Ref(Box::new(t), true)), false),
         Some(Ty::Prim(_)) => (format!("=$r.{f}"), t.cloned(), true),
@@ -1214,7 +1476,7 @@ fn sig_in(head: &[Tok], outer: Env) -> Sig {
         Some(Tok::Id(n)) => n.clone(),
         _ => String::new(),
     };
-    let mut s = Sig { name, recv: Recv::None, params: Vec::new(), ret: None, skip: None, src: format!("pub {}", toks_line(head)), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+    let mut s = Sig { name, recv: Recv::None, params: Vec::new(), ret: None, skip: None, src: format!("pub {}", toks_line(head)), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
     let mut c = Cur { t: head, i: 2 };
     if !c.is("(") {
         s.skip = Some("its parameters");
@@ -1748,10 +2010,10 @@ impl Lang for Zig {
                         }
                         p.params.push(format!("{a}: i64"));
                         if by_ref {
-                            p.pre.push(format!("const {a}_v: {zp} = @enumFromInt({a});"));
+                            p.pre.push(format!("const {a}_v = of_tag({zp}, {a});"));
                             p.arg = format!("&{a}_v");
                         } else {
-                            p.arg = format!("@as({zp}, @enumFromInt({a}))");
+                            p.arg = format!("of_tag({zp}, {a})");
                         }
                     }
                 }
@@ -1790,7 +2052,7 @@ impl Lang for Zig {
                     return None;
                 }
                 p.params.push("this: i64".into());
-                p.pre.push(format!("const this_v: {zp} = @enumFromInt(this);"));
+                p.pre.push(format!("const this_v = of_tag({zp}, this);"));
                 p.arg = "this_v".into();
             }
         }
@@ -1871,7 +2133,7 @@ impl Lang for Zig {
                         let adopt = if self.tracked.contains(&ti.def.name) { format!(" vu_adopt({o}_p);") } else { String::new() };
                         ShimOut { params: vec![format!("{o}: *?*anyopaque")], store: format!("{{ const {o}_p = alloc.create({zp}) catch @panic(\"out of memory\"); {o}_p.* = $v;{adopt} {o}.* = {o}_p; }}") }
                     }
-                    Kind::Enum => ShimOut { params: vec![format!("{o}: *i64")], store: format!("{o}.* = @as(i64, @intFromEnum($v));") },
+                    Kind::Enum => ShimOut { params: vec![format!("{o}: *i64")], store: format!("{o}.* = tag_of($v);") },
                 }
             }
             // a pointer: a handle borrowing what it points at (a mutable one, or one to a type
@@ -1883,7 +2145,7 @@ impl Lang for Zig {
                     Kind::Plain => ShimOut { params: vec![format!("{o}: *V_{mg}")], store: format!("{o}.* = to_{mg}($v.*);") },
                     Kind::Handle if *mutable || !ti.def.clone => ShimOut { params: vec![format!("{o}: *?*anyopaque")], store: format!("{o}.* = @constCast($v);") },
                     Kind::Handle => ShimOut { params: vec![format!("{o}: *?*anyopaque")], store: format!("{{ const {o}_p = alloc.create({zp}) catch @panic(\"out of memory\"); {o}_p.* = $v.*; {o}.* = {o}_p; }}") },
-                    Kind::Enum => ShimOut { params: vec![format!("{o}: *i64")], store: format!("{o}.* = @as(i64, @intFromEnum($v.*));") },
+                    Kind::Enum => ShimOut { params: vec![format!("{o}: *i64")], store: format!("{o}.* = tag_of($v.*);") },
                 }
             }
             Ty::Opt(inner) => {
@@ -1978,8 +2240,8 @@ impl Lang for Zig {
                             let omg = Gen::mangle(&o.def);
                             if o.kind == Kind::Enum {
                                 let _ = writeln!(fields, "    {f}: i64,");
-                                let _ = write!(from, ".{f} = @enumFromInt(v.{f}), ");
-                                let _ = write!(to, ".{f} = @as(i64, @intFromEnum(v.{f})), ");
+                                let _ = write!(from, ".{f} = of_tag(@FieldType({zp}, \"{}\"), v.{f}), ", unquoted(&f));
+                                let _ = write!(to, ".{f} = tag_of(v.{f}), ");
                             } else {
                                 let _ = writeln!(fields, "    {f}: V_{omg},");
                                 let _ = write!(from, ".{f} = from_{omg}(v.{f}), ");
@@ -2032,6 +2294,7 @@ impl Lang for Zig {
     fn prelude(&self, g: &Gen) -> String {
         let free = |what: &str| format!("volt_zig_{}_free_{what}", g.alias);
         let mut s = String::from("// the glue between a Volt program and this file, written by bolt import (use zig)\nconst std = @import(\"std\");\nconst m = @import(\"user\");\n// (the file's export fns are in the library too: C symbols an extern fn may name)\ncomptime {\n    _ = m;\n}\n\n");
+        s.push_str("// an enum's value as it crosses: an i64, a u64 past one as its bits\nfn tag_of(v: anytype) i64 {\n    const n = @intFromEnum(v);\n    if (@typeInfo(@TypeOf(n)).int.signedness == .signed) return @intCast(n);\n    return @bitCast(@as(u64, @intCast(n)));\n}\nfn of_tag(comptime E: type, x: i64) E {\n    if (@typeInfo(std.meta.Tag(E)).int.signedness == .signed) return @enumFromInt(x);\n    return @enumFromInt(@as(u64, @bitCast(x)));\n}\n\n");
         // Volt's allocator, as Zig's: the program's default_allocator (volt_glue), for blocks aligned
         // to at most 16 bytes, which it gives; resized in place only to the same size (its free
         // checks the size, so a block's size changes only through remap, which may move it)

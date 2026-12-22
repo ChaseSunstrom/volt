@@ -527,7 +527,7 @@ fn bindings_names() {
         found
     };
     // (C and C++ after the standard headers, and what macOS's define besides: names of theirs are macros)
-    let macros = "#include <assert.h>\n#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <signal.h>\n#include <stdio.h>\n#ifndef HUGE\n#define HUGE 1e500\n#endif\n#ifndef OVERFLOW\n#define OVERFLOW 3\n#endif\n#ifndef DOMAIN\n#define DOMAIN 1\n#endif\n#ifndef major\n#define major(x) ((int)((x) >> 24))\n#define minor(x) ((int)((x) & 0xffffff))\n#endif\n";
+    let macros = "#include <assert.h>\n#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <signal.h>\n#include <stdio.h>\n#include <sys/types.h>\n#ifndef HUGE\n#define HUGE 1e500\n#endif\n#ifndef OVERFLOW\n#define OVERFLOW 3\n#endif\n#ifndef DOMAIN\n#define DOMAIN 1\n#endif\n#ifndef major\n#define major(x) ((int)((x) >> 24))\n#define minor(x) ((int)((x) & 0xffffff))\n#endif\n";
     bindings("c", "names.h");
     write("c.c", &format!("{macros}#include \"names.h\"\n"));
     at("", Path::new("cc"), &["-Wall", "-Wextra", "-Werror", "-c", "c.c", "-o", "c.o"]);
@@ -3433,13 +3433,26 @@ fn c_header_mistake() {
     }
 }
 
+/// clang++ with libc++ as a $CXX, when its headers are installed
+fn clang_libcxx() -> Option<String> {
+    let clang = common::llvm_tool("clang++");
+    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
+    probe.is_ok_and(|o| o.status.success()).then(|| format!("{clang} -stdlib=libc++"))
+}
+
 #[test]
 fn cpp_std_alone() {
-    // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
-    // to_chars writes into a char array a cstr would hide the constness of
+    // C++ headers, each imported by itself: every generated wrapper compiles, and to_chars writes into
+    // a char array a cstr would hide the constness of. Under libc++ too, which declares most of a
+    // header's names in files of a directory (__charconv/to_chars_integral.h)
     let e = Env::new("cpp-std-alone");
+    let want = "4 1234\nC\ntrue\nfalse true\n";
     for backend in ["c", "llvm"] {
-        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), "4 1234\nC\ntrue\n", "C++ headers alone ({backend})");
+        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), want, "C++ headers alone ({backend})");
+    }
+    match clang_libcxx() {
+        Some(cxx) => assert_eq!(ok(e.voltc_cxx(&["run", "cpp_std_alone.volt"], Some(&cxx)), "with libc++"), want, "C++ headers alone (libc++)"),
+        None => eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers"),
     }
 }
 
@@ -3452,14 +3465,14 @@ fn cpp_cxx_flags() {
     if !cfg!(any(target_os = "macos", windows)) {
         assert_eq!(ok(run(None), "voltc run cpp_cxx_flags.volt"), "libstdc++ 1\n123\n");
     }
-    assert!(ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2").ends_with("+ 2\n123\n"));
-    let clang = common::llvm_tool("clang++");
-    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
-    if !probe.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped libc++: {clang} -stdlib=libc++ has no headers");
+    let defined = ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2");
+    assert!(defined.ends_with("+ 2\n123\n"), "with CXX=c++ -DFROM_CXX=2: {defined}");
+    let Some(cxx) = clang_libcxx() else {
+        eprintln!("skipped libc++: clang++ -stdlib=libc++ has no headers");
         return;
-    }
-    assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    };
+    assert_eq!(ok(run(Some(&format!("{cxx} -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    let clang = common::llvm_tool("clang++");
     // a C++ library named in place of the compiler's own is the only one read, not one of two
     if cfg!(target_os = "linux") {
         let said = Command::new(&clang).args(["-stdlib=libc++", "-E", "-v", "-x", "c++", "/dev/null"]).output().unwrap();
@@ -3743,15 +3756,293 @@ fn cpp_cache_emptied() {
     let start = std::time::Instant::now();
     ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
     let whole = start.elapsed();
-    for part in [3, 5, 7] {
-        let run = check().spawn().unwrap();
-        std::thread::sleep(whole * part / 10);
+    let empty = |unreadable: bool| {
         for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
-            let f = f.unwrap().path();
+            let Ok(f) = f else { continue };
+            let f = f.path();
             if f.extension().is_some_and(|x| x == "pch") {
-                let _ = std::fs::remove_file(f); // (Windows keeps one that's open)
+                let _ = std::fs::remove_file(&f); // (Windows keeps one that's open)
+                if unreadable {
+                    let _ = std::fs::write(&f, "");
+                }
             }
         }
+    };
+    // (and, the second time, a file in its place clang can't read: the headers themselves are read)
+    for (part, unreadable) in [(5, false), (5, true)] {
+        let run = check().spawn().unwrap();
+        std::thread::sleep(whole * part / 10);
+        empty(unreadable);
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
     }
+    // and just before a given parse that reads them, three runs at a time, each with a cache of its own
+    let caches: Vec<PathBuf> = (0..3).map(|i| e.dir.join(format!("cache{i}"))).collect();
+    let run = |cache: &Path, k: &str| {
+        let out = Command::new(&e.voltc).args(["run", "cpp_cache_lost.volt", "--std"]).arg(Path::new(ROOT).join("std"))
+            .current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", cache).env("VOLT_TEST_LOSE_PCH", k).output().unwrap();
+        let lost = String::from_utf8_lossy(&out.stderr).contains("precompiled headers lost before parse");
+        assert_eq!(ok(out, &format!("voltc run cpp_cache_lost.volt, the headers lost at parse {k}")), "1 2.5\n1 2.5\n", "{k}");
+        lost
+    };
+    let runs = |ks: [String; 3]| -> Vec<bool> {
+        std::thread::scope(|t| {
+            let all: Vec<_> = caches.iter().zip(&ks).map(|(c, k)| t.spawn(|| run(c, k))).collect();
+            all.into_iter().map(|r| r.join().unwrap()).collect()
+        })
+    };
+    run(&cache, "0");
+    for c in &caches {
+        copy_dir(&cache, c);
+    }
+    // each parse in turn, where they're made again
+    let mut parses = 0;
+    while runs([1, 2, 3].map(|i| (parses + i).to_string())).iter().all(|lost| *lost) {
+        parses += 3;
+    }
+    assert!(parses >= 3, "only {parses} parses read the precompiled headers");
+    // and from the first, a middle and a late one on, a file clang can't read (the headers are read as text)
+    assert_eq!(runs([1, parses / 2, parses].map(|k| format!("{k}+"))), [true; 3]);
+}
+
+#[test]
+fn cpp_cache_full() {
+    // a full cache of precompiled headers loses those used longest ago, never one a build used in the
+    // last minutes: it was emptied whole, under the builds reading it
+    let e = Env::new("cpp-cache-full");
+    let cache = e.dir.join("cache");
+    let heads = cache.join("cpp-headers");
+    std::fs::create_dir_all(&heads).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let day = 24 * 60 * 60;
+    for i in 0..30 {
+        std::fs::write(heads.join(format!("recent{i}.pch")), "").unwrap();
+        std::fs::write(heads.join(format!("recent{i}.pch.used")), now.to_string()).unwrap();
+    }
+    for (name, used) in [("older", now - 2 * day), ("old", now - day)] {
+        std::fs::write(heads.join(format!("{name}.pch")), "").unwrap();
+        std::fs::write(heads.join(format!("{name}.pch.used")), used.to_string()).unwrap();
+    }
+    std::fs::write(heads.join("unknown.pch"), "").unwrap(); // (one a voltc before these times made)
+    let run = || {
+        let out = Command::new(&e.voltc).args(["run", "cpp_cache_lost.volt", "--std"]).arg(Path::new(ROOT).join("std"))
+            .current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", &cache).output().unwrap();
+        assert_eq!(ok(out, "voltc run cpp_cache_lost.volt"), "1 2.5\n1 2.5\n");
+        let mut left: Vec<String> = std::fs::read_dir(&heads).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|f| f.ends_with(".pch")).collect();
+        left.sort();
+        left
+    };
+    let left = run();
+    assert_eq!(left.iter().filter(|f| f.starts_with("recent")).count(), 30, "{left:?}");
+    assert!(!left.iter().any(|f| f == "unknown.pch" || f == "older.pch") && left.iter().any(|f| f == "old.pch"), "{left:?}");
+    assert_eq!(left.len(), 32, "{left:?}");
+    assert_eq!(run(), left, "used again, not made again");
+}
+
+#[test]
+fn cpp_header_added() {
+    // a header that's there now, where a __has_include looks or earlier on the path, is read: the
+    // precompiled headers of the run before were taken as they were
+    let e = Env::new("cpp-header-added");
+    let dir = |d: &str| {
+        let d = e.dir.join(d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let (first, second) = (dir("first"), dir("second"));
+    std::fs::write(second.join("lib.hpp"), "#pragma once\n#if __has_include(\"user_cfg.hpp\")\n#include \"user_cfg.hpp\"\n#else\n#include <cfg.hpp>\n#endif\ntemplate <class A> auto scaled(A a) { return (SCALE_T)(a * 1.5); }\n").unwrap();
+    std::fs::write(second.join("cfg.hpp"), "#define SCALE_T int\n").unwrap();
+    std::fs::write(e.dir.join("added.volt"), "use std::io;\nuse { \"lib.hpp\" } as l;\n\nfn main() -> void {\n    std::println(\"{}\", l::scaled(3.0));\n}\n").unwrap();
+    let run = || {
+        let out = Command::new(&e.voltc).args(["run", "added.volt", "--std"]).arg(Path::new(ROOT).join("std"))
+            .arg("--cc").arg(format!("-I{}", first.display())).arg("--cc").arg(format!("-I{}", second.display()))
+            .current_dir(&e.dir).env("VOLT_CACHE", e.dir.join("cache")).output().unwrap();
+        ok(out, "voltc run added.volt")
+    };
+    assert_eq!(run(), "4\n");
+    std::fs::write(first.join("cfg.hpp"), "#define SCALE_T double\n").unwrap();
+    assert_eq!(run(), "4.5\n", "a file earlier on the path");
+    std::fs::write(first.join("user_cfg.hpp"), "#define SCALE_T long\n").unwrap();
+    assert_eq!(run(), "4\n", "a file a __has_include finds");
+}
+
+#[test]
+fn cpp_template_layout() {
+    // each field of an instance is what C++ has there, a class template with more to its layout than
+    // its fields held by handle: laid out by them alone, its fields were read from the wrong places
+    // and its result written past the Volt struct's end
+    let e = Env::new("cpp-template-layout");
+    let want = "flags 9 5 17 4\n  C++ 9 5 17 4\nfew 3 42, C++ 3 42\neither 1 2 3, C++ 2 3\nmat 9 5, C++ 9 5\nat 1 3, C++ 3\nshared 7, C++ 7\n\
+                node 1 8, C++ 1 8\nref 6 2, C++ 6 2\nptrs 5 6, C++ 5 6\nplain 1.5 7 12, C++ 1.5 7 12\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_template_layout.volt", "--backend", backend]), "voltc run cpp_template_layout.volt"), want, "{backend}");
+    }
+    // and what libclang doesn't show (#pragma pack) is an error, not a wrong number
+    std::fs::write(e.dir.join("packed.hpp"), "#pragma once\n#pragma pack(push, 1)\ntemplate <class T> struct tight { char c; T v; };\n#pragma pack(pop)\ninline tight<int> make() { tight<int> x; x.c = 'a'; x.v = 7; return x; }\n").unwrap();
+    std::fs::write(e.dir.join("packed.volt"), "use std::io;\nuse { \"packed.hpp\" } as cpp;\n\nfn main() -> void {\n    val t = cpp::make();\n    std::println(\"{}\", t.v);\n}\n").unwrap();
+    let out = e.voltc(&["run", &e.dir.join("packed.volt").to_string_lossy()]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && said.contains("Volt and C++ lay this class out differently"), "{said}");
+}
+
+#[test]
+fn cpp_unnamed() {
+    // a member of an unnamed struct or enum leaves the rest of its header importable
+    let e = Env::new("cpp-unnamed");
+    assert_eq!(ok(e.voltc(&["run", "cpp_unnamed.volt"]), "voltc run cpp_unnamed.volt"), "1 34\n8 12 5\n");
+}
+
+#[test]
+fn cpp_template_tag() {
+    // a template's instance with an argument its Volt generic has no place for is a type of its own
+    let e = Env::new("cpp-template-tag");
+    assert_eq!(ok(e.voltc(&["run", "cpp_template_tag.volt"]), "voltc run cpp_template_tag.volt"), "5 6\n5\n2 0 3 0\n");
+}
+
+#[test]
+fn cpp_twice() {
+    // a class's swap beside a free one, two classes' statics of one name, and an overload worked out
+    // per use beside a declared one aren't a fn written twice ("already here with the same parameters")
+    let e = Env::new("cpp-twice");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_twice.volt", "--backend", backend]), "voltc run cpp_twice.volt"), "2 1\n1 2\n1 2 true false\n101\n", "{backend}");
+    }
+}
+
+/// tests/interop/odd/LANG: a small library with members Volt can't take, or takes only part of, each
+/// of which once kept the whole library out (or did worse). Run on both backends, as inventory's
+fn odd(lang: &str, args: &[&str], set: &[(&str, &Path)]) {
+    let e = Env::new(&format!("odd-{lang}"));
+    let dir = e.dir.join("odd");
+    copy_dir(&Path::new(ROOT).join("tests/interop/odd").join(lang), &dir);
+    let src = std::fs::read_to_string(dir.join("main.volt")).unwrap();
+    let want: String = src.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| format!("{l}\n")).collect();
+    for backend in ["c", "llvm"] {
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").args(args).args(["--backend", backend, "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std"));
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        c.envs(set.iter().copied());
+        assert_eq!(ok(c.output().unwrap(), "voltc run"), want, "use {lang} ({backend})");
+    }
+}
+
+#[test]
+fn odd_rust() {
+    odd("rust", &["--leak-check"], &[("RUSTUP_TOOLCHAIN", Path::new(&rust_toolchain()))]);
+}
+
+#[test]
+fn odd_zig() {
+    let Some(zig) = zig() else {
+        eprintln!("zig isn't installed: skipping use zig");
+        return;
+    };
+    odd("zig", &["--leak-check"], &[("ZIG", &zig)]);
+}
+
+#[test]
+fn odd_go() {
+    let Some(go) = local_tool("go", "version").filter(|_| !cfg!(all(windows, target_arch = "aarch64"))) else {
+        eprintln!("go isn't installed (or is on Windows arm64, see go_direct): skipping use go");
+        return;
+    };
+    odd("go", &[], &[("GO", &go)]);
+}
+
+#[test]
+fn odd_python() {
+    if !python_dev() {
+        eprintln!("Python's development files aren't installed: skipping use python");
+        return;
+    }
+    odd("python", &[], &[]);
+}
+
+/// Python with what a program embedding it needs
+fn python_dev() -> bool {
+    Command::new("python3-config").arg("--includes").output().is_ok_and(|o| o.status.success())
+}
+
+/// `use python` with a virtual environment: activated or named by $PYTHON, the module is read, built
+/// and run with that environment's python, whatever python3-config is on the PATH; and another
+/// environment is another build
+#[test]
+fn python_venv() {
+    if !python_dev() {
+        eprintln!("Python's development files aren't installed: skipping use python in a virtual environment");
+        return;
+    }
+    let e = Env::new("python_venv");
+    let dir = e.dir.join("app");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("which.py"), "import only_here\n\n\ndef where() -> str:\n    return only_here.NAME\n").unwrap();
+    std::fs::write(dir.join("main.volt"), "use std::io;\nuse { \"which.py\" } as which;\n\nfn main() -> void {\n    std::println(\"{}\", which::where());\n}\n").unwrap();
+    let bin = |name: &str| e.dir.join(name).join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let python = |name: &str| bin(name).join(if cfg!(windows) { "python.exe" } else { "python3" });
+    for name in ["one", "two"] {
+        ok(Command::new(if cfg!(windows) { "python" } else { "python3" }).args(["-m", "venv", "--without-pip"]).arg(e.dir.join(name)).output().unwrap(), "python3 -m venv");
+        let site = ok(Command::new(python(name)).args(["-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]).output().unwrap(), "the environment's python");
+        std::fs::write(Path::new(site.trim()).join("only_here.py"), format!("NAME = \"{name}\"\n")).unwrap();
+        // (what a python3-config of another Python would say)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let config = bin(name).join("python3-config");
+            std::fs::write(&config, "#!/bin/sh\necho -I/another/python\n").unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let run = |set: &dyn Fn(&mut Command)| {
+        let mut c = Command::new(&e.voltc);
+        c.args(["run", "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std")).env_remove("PYTHON").env_remove("PYTHON_CONFIG");
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        set(&mut c);
+        ok(c.output().unwrap(), "voltc run")
+    };
+    for name in ["one", "two", "one"] {
+        let path = std::env::join_paths(std::iter::once(bin(name)).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let out = run(&|c| {
+            c.env("PATH", &path).env("VIRTUAL_ENV", e.dir.join(name));
+        });
+        assert_eq!(out, format!("{name}\n"), "activated");
+    }
+    let out = run(&|c| {
+        c.env("PYTHON", python("two"));
+    });
+    assert_eq!(out, "two\n", "named by $PYTHON");
+    // bolt builds again for another environment too
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for f in ["main.volt", "which.py"] {
+        std::fs::rename(dir.join(f), dir.join("src").join(f)).unwrap();
+    }
+    std::fs::write(dir.join("bolt.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[std]\npath = '{}'\n", Path::new(ROOT).join("std").display())).unwrap();
+    for name in ["one", "two"] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
+        c.args(["run", "-q"]).current_dir(&dir).env_remove("PYTHON_CONFIG").env("PYTHON", python(name));
+        c.env("VOLTC", &e.voltc).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        assert_eq!(ok(c.output().unwrap(), "bolt run"), format!("{name}\n"), "bolt run");
+    }
+}
+
+#[test]
+fn odd_js() {
+    if !node_strips() {
+        eprintln!("node 22.13+ or JavaScriptCore isn't installed: skipping use js");
+        return;
+    }
+    odd("js", &[], &[]);
+}
+
+/// node that strips TypeScript's types, and JavaScriptCore
+fn node_strips() -> bool {
+    let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
+    strips && Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success())
+}
+
+#[test]
+fn odd_dotnet() {
+    let Some(dotnet) = local_tool("dotnet", "--version") else {
+        eprintln!("dotnet isn't installed: skipping use dotnet");
+        return;
+    };
+    odd("dotnet", &[], &[("DOTNET", &dotnet)]);
 }

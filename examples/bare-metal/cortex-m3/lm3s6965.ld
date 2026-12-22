@@ -16,5 +16,5 @@ SECTIONS {
   . = ALIGN(16);
   __heap_start = .;
   __stack_top = ORIGIN(RAM) + LENGTH(RAM);
-  __heap_end = __stack_top - 0x2000;
+  __heap_end = __stack_top - 0x4000;
 }

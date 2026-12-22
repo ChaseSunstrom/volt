@@ -1316,6 +1316,24 @@ attach fn ct_bool(this: checker&, e: expr&) -> compile_error!bool {
     }
 }
 
+// the wider of two float types; VOID, an untyped literal's, is the narrowest
+attach fn wider_float(this: checker&, a: u32, b: u32) -> u32 {
+    match (*this.t.get(a)) {
+        .FLOAT(x) => {
+            match (*this.t.get(b)) {
+                .FLOAT(y) => {
+                    if (y > x) {
+                        return b;
+                    }
+                },
+                default => {},
+            }
+            return a;
+        },
+        default => { return b; },
+    }
+}
+
 // a binary op on two values; an int meeting a float becomes a float, and any two values compare with
 // == and !=
 attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: span) -> compile_error!cval {
@@ -1330,16 +1348,21 @@ attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: sp
         .INT(x, ta) => {
             match (b) {
                 .INT(y, tb) => { return this.ct_int_op(op, x, ta, y, tb, span); },
-                .FLOAT(f, tb, q) => { return this.ct_binop(op, ct_int_float(x, ta, VOID), copy b, span); },
+                .FLOAT(f, tb, q) => { return this.ct_binop(op, ct_int_float(x, ta, tb), copy b, span); },
                 default => {},
             }
         },
         .FLOAT(x, ta, qx) => {
             match (b) {
                 .FLOAT(y, tb, qy) => {
-                    var t = ta;
-                    if (t == VOID) {
-                        t = tb;
+                    // each side in the type the operator works in, as at run time: the typed one's,
+                    // or the wider of two
+                    val t = this.wider_float(ta, tb);
+                    if (ta != t) {
+                        return this.ct_binop(op, ct_float(x, t, qx), copy b, span);
+                    }
+                    if (tb != t) {
+                        return this.ct_binop(op, copy a, ct_float(y, t, qy), span);
                     }
                     // both readings, each in its own precision (an f128's binary128 as run time
                     // rounds it, std::softfloat); ct_float keeps the one t has
@@ -1347,6 +1370,11 @@ attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: sp
                     if (op == binop::SUB) { return ct_float(x - y, t, std::softfloat::sub128(qx, qy)); }
                     if (op == binop::MUL) { return ct_float(x * y, t, std::softfloat::mul128(qx, qy)); }
                     if (op == binop::DIV) { return ct_float(x / y, t, std::softfloat::div128(qx, qy)); }
+                    if (op == binop::REM) {
+                        // (exact, so an f64's by way of binary128s is its own)
+                        val f = std::softfloat::rem128(std::softfloat::f64_to_f128(@bitcast<u64>(x)), std::softfloat::f64_to_f128(@bitcast<u64>(y)));
+                        return ct_float(quad_f64(f), t, std::softfloat::rem128(qx, qy));
+                    }
                     if (t == F128) {
                         // -1, 0, 1, or 2 for a NaN, which every test but != fails
                         val c = std::softfloat::cmp128(qx, qy);
@@ -1365,7 +1393,7 @@ attach fn ct_binop(this: checker&, op: binop, var a: cval, var b: cval, span: sp
                     if (op == binop::GE) { return cval::BOOL(x >= y); }
                     return fails(span, "this operator doesn't work on floats");
                 },
-                .INT(y, tb) => { return this.ct_binop(op, copy a, ct_int_float(y, tb, VOID), span); },
+                .INT(y, tb) => { return this.ct_binop(op, copy a, ct_int_float(y, tb, ta), span); },
                 default => {},
             }
         },
@@ -1609,29 +1637,19 @@ fn ct_num(x: i128, t: u32) -> std::string {
     return num(x);
 }
 
-// a compile-time integer of type t as an f64 (a u128's bits read unsigned)
-fn ct_int_f64(x: i128, t: u32) -> f64 {
-    if (t == int_id(int_ty::U128) && x < 0) {
-        return @cast<f64>(@cast<u128>(x));
-    }
-    return @cast<f64>(x);
-}
-
 // integer x (of type from) as a float of type t, each reading rounded from x itself
 fn ct_int_float(x: i128, from: u32, t: u32) -> cval {
-    var q = std::softfloat::i128_to_f128(x);
-    if (from == int_id(int_ty::U128) && x < 0) {
-        q = std::softfloat::u128_to_f128(false, @cast<u128>(x));
-    }
-    return ct_float(ct_int_f64(x, from), t, q);
+    val (f, q) = int_float(x, from == int_id(int_ty::U128), t);
+    return ct_float(f, t, q);
 }
 
 // a float value of type t from its f64 reading f and binary128 reading q: an untyped one (VOID) keeps
-// both, an f128 is q (f becomes q narrowed, as a conversion to f64 would give), and a narrower float
-// is f (q becomes f widened), so a conversion between types reads the right one
+// both, an f128 is q, an f32 or f16 is q rounded to it (f becomes q narrowed, as a conversion to f64
+// would give), and an f64 is f (q becomes f widened), so a conversion between types reads the right one
 fn ct_float(f: f64, t: u32, q: u128) -> cval {
-    if (t == F128) {
-        return cval::FLOAT(@bitcast<f64>(std::softfloat::f128_to_f64(q)), t, q);
+    if (t == F128 || t == F32 || t == F16) {
+        val own = round_quad(q, t);
+        return cval::FLOAT(quad_f64(own), t, own);
     }
     if (t == VOID) {
         return cval::FLOAT(f, t, q);
@@ -1836,6 +1854,66 @@ fn cvals_eq(a: std::vec<cval>&, b: std::vec<cval>&) -> bool {
     return true;
 }
 
+// @cast at compile time, by run time's rules: a bool or a plain enum's variant is its number, and a
+// number is false when it's 0, or the variant that has it
+attach fn ct_cast(this: checker&, var v: cval, to: u32, span: span) -> compile_error!cval {
+    if (this.ct_type_of(&v) == to) {
+        return v;
+    }
+    var n: cval? = null;
+    match (v) {
+        .BOOL(b) => {
+            if (b) {
+                n = cval::INT(1, VOID);
+            } else {
+                n = cval::INT(0, VOID);
+            }
+        },
+        .VARIANT(t, name, p) => {
+            val eid = this.enum_of(t);
+            if (p == null && eid != null) {
+                val e = this.ei(eid ?? 0);
+                n = cval::INT(*e.values.at(this.variant_index(eid ?? 0, name) ?? 0), int_id(e.tag));
+            }
+        },
+        default => {},
+    }
+    if (n) {
+        v = copy n;
+    }
+    match (copy *this.t.get(to)) {
+        .BOOL => {
+            match (v) {
+                .INT(x, t) => { return cval::BOOL(x != 0); },
+                .FLOAT(x, t, q) => {
+                    if (t == F128) {
+                        return cval::BOOL((q << 1) != 0);
+                    }
+                    return cval::BOOL(x != 0.0);
+                },
+                default => {},
+            }
+        },
+        .ENUM(e) => {
+            if (!this.ei(e).has_payload) {
+                match (try this.ct_convert(copy v, int_id(this.ei(e).tag), true, span)) {
+                    .INT(x, t) => {
+                        for (i) in 0..this.ei(e).values.len {
+                            if (*this.ei(e).values.at(i) == x) {
+                                return cval::VARIANT(to, *this.ei(e).names.at(i), null);
+                            }
+                        }
+                        return fail(span, fmt2("{} has no variant whose number is {}", this.ty_name(to), ct_num(x, t)));
+                    },
+                    default => {},
+                }
+            }
+        },
+        default => {},
+    }
+    return this.ct_convert(move v, to, true, span);
+}
+
 // an explicit conversion (`as`); with unchecked (@cast) an int wraps to fit and a float truncates
 attach fn ct_convert(this: checker&, v: cval, to: u32, unchecked: bool, span: span) -> compile_error!cval {
     val tt = copy *this.t.get(to);
@@ -1898,6 +1976,69 @@ attach fn ct_convert(this: checker&, v: cval, to: u32, unchecked: bool, span: sp
         default => {},
     }
     return this.ct_coerce(move v, to, span);
+}
+
+// @bitcast of a number: its bits, read as the number type to of the same size
+attach fn ct_bitcast(this: checker&, v: cval&, to: u32, span: span) -> compile_error!cval {
+    val from = this.ct_type_of(v);
+    val n = this.num_bits(from);
+    if (n == 0 || this.num_bits(to) == 0) {
+        return fail(span, fmt2("@bitcast from {} to {} doesn't run at compile time, only between numbers", this.ty_name(from), this.ty_name(to)));
+    }
+    if (n != this.num_bits(to)) {
+        return fail(span, fmt2("@bitcast needs types of one size, not {} and {}", this.ty_name(from), this.ty_name(to)));
+    }
+    var bits: u128 = 0;
+    match (*v) {
+        .INT(x, t) => { bits = @cast<u128>(wrap_bits(x, n, false)); },
+        .FLOAT(x, t, q) => {
+            if (n == 16) {
+                bits = std::softfloat::f128_to_f16(std::softfloat::f64_to_f128(@bitcast<u64>(x)));
+            } else if (n == 32) {
+                bits = @bitcast<u32>(@cast<f32>(x));
+            } else if (n == 64) {
+                bits = @bitcast<u64>(x);
+            } else {
+                bits = q;
+            }
+        },
+        default => {},
+    }
+    val k = this.t.int_of(to);
+    if (k) {
+        return cval::INT(wrap_bits(@cast<i128>(bits), n, k.signed()), to);
+    }
+    var wide = bits; // as an f128
+    var mant: u32 = 112; // its type's fraction bits
+    if (n == 16) {
+        wide = std::softfloat::f16_to_f128(@cast<u16>(bits));
+        mant = 10;
+    } else if (n == 32) {
+        val x: f64 = @bitcast<f32>(@cast<u32>(bits));
+        wide = std::softfloat::f64_to_f128(@bitcast<u64>(x));
+        mant = 23;
+    } else if (n == 64) {
+        wide = std::softfloat::f64_to_f128(@cast<u64>(bits));
+        mant = 52;
+    }
+    val f = @bitcast<f64>(std::softfloat::f128_to_f64(wide));
+    // a constant is a number, not its bits: of the NaNs it can be, only the plain one
+    val plain = ((@cast<u128>(1) << (n - mant)) - 1) << (mant - 1);
+    if (f != f && bits != plain) {
+        return fails(span, NAN_BITS);
+    }
+    return ct_float(f, to, wide);
+}
+
+val NAN_BITS: str = "a NaN with a sign or payload can't be a compile-time constant: @bitcast it when the program runs";
+
+// how many bits a number type has (0: any other type)
+attach fn num_bits(this: checker&, t: u32) -> u32 {
+    match (*this.t.get(t)) {
+        .INT(k) => { return k.bits(); },
+        .FLOAT(b) => { return b; },
+        default => { return 0; },
+    }
 }
 
 // the variable an assignment place is rooted at
@@ -2578,6 +2719,24 @@ attach fn ct_for_body(this: checker&, f: for_loop&, item: cval, i: usize) -> com
 
 // whether v matches p, binding names into the current scope
 attach fn ct_pat(this: checker&, p: pat&, v: cval&) -> compile_error!bool {
+    match (*v) {
+        .OPT(t, x) => {
+            // (as pat_code: a pattern for the value in it)
+            if (this.in_value(p, this.t.opt_inner(t) ?? VOID)) {
+                if (x == null) {
+                    return false;
+                }
+                val pv: cval& = x.value;
+                return this.ct_pat(p, pv);
+            }
+        },
+        .NULL => {
+            if (this.in_value(p, VOID)) {
+                return false;
+            }
+        },
+        default => {},
+    }
     match (p.kind) {
         .WILD => { return true; },
         .BIND_REF(n) => {
@@ -3507,6 +3666,8 @@ attach fn ct_members(this: checker&, ms: std::vec<body_member>&, fields: std::ve
                     val lit = this.ct_lit(&f.fallback, t);
                     if (lit) {
                         f.fallback = copy lit;
+                    } else {
+                        f.fallback = this.ct_named_default(&f.fallback) ?? copy f.fallback;
                     }
                 }
                 put(fields, move f);
@@ -3564,6 +3725,31 @@ attach fn ct_members(this: checker&, ms: std::vec<body_member>&, fields: std::ve
                 }
             },
         }
+    }
+}
+
+// a default @field_default(T, f.name) that isn't a number, bool or str: with the type and name it has
+// now, which the literals that take the default can't see (none for any other default)
+attach fn ct_named_default(this: checker&, e: expr&) -> expr? {
+    match (e.kind) {
+        .BUILTIN(n, g, a) => {
+            if (n != "field_default" || a == null || a.value.len != 2) {
+                return null;
+            }
+            val args = &a.value;
+            val t = this.ct_ty_arg(args.at(0), this.ct_top().env) catch return null;
+            val x = this.garg_value(args.at(1)) catch return null;
+            match (this.ct_expr(x, STR) catch return null) {
+                .STR(s) => {
+                    var given: std::vec<garg> = {};
+                    put(&given, garg::TYPE({ kind: type_kind::RESOLVED(t), span: e.span }));
+                    put(&given, garg::EXPR({ kind: expr_kind::STR(copy s), span: x.span }));
+                    return { kind: expr_kind::BUILTIN(n, {}, move given), span: e.span };
+                },
+                default => { return null; },
+            }
+        },
+        default => { return null; },
     }
 }
 
@@ -3760,6 +3946,65 @@ fn cfg_matches(set: str, want: str, key_only: bool) -> bool {
     return set == want || (key_only && set.len > want.len && set[0..want.len] == want && set[want.len] == '=');
 }
 
+// the type of an expression with no value at compile time (over a global var, say), checked for it
+// alone in env, where the running compile-time code's names are constants
+attach fn runtime_type(this: checker&, x: expr&, env: u32) -> compile_error!u32 {
+    var cx = new_cx(VOID, env, 0);
+    for (s&) in this.ct_top().scopes.items() {
+        put(&cx.scopes, { consts: copy *s });
+    }
+    var frames: std::vec<ct_frame> = {};
+    swap(&this.cx, &cx);
+    swap(&this.ct, &frames);
+    val r = this.expr(x, null);
+    swap(&this.ct, &frames);
+    swap(&this.cx, &cx);
+    return (try r).ty;
+}
+
+// @typeof(x): compile-time values have types; runtime expressions are type checked (not run)
+attach fn ct_typeof(this: checker&, x: expr&, env: u32) -> compile_error!u32 {
+    if (this.ct.len == 1 && !this.is_ct_expr(x)) {
+        match (x.kind) {
+            .PATH(p) => {
+                if (p.is_single() && this.ct_lookup(p.segs.at(0).name) == null) {
+                    val l = this.lookup_local(p.segs.at(0).name);
+                    if (l) {
+                        return l.ty;
+                    }
+                }
+            },
+            default => {},
+        }
+        // a runtime expression is checked for its type only, as the running fn's code: nothing
+        // runs, and what it would move isn't moved
+        if (env == this.cx.env) {
+            val before = copy this.cx.moved;
+            var frames: std::vec<ct_frame> = {};
+            swap(&this.ct, &frames);
+            val r = this.expr(x, null);
+            swap(&this.ct, &frames);
+            this.cx.moved = copy before;
+            val rt = r catch |e| {
+                if (this.typeof_stuck) {
+                    return copy e;
+                }
+                // (or one of compile-time values only)
+                val c = this.ct_expr(x, null) catch return copy e;
+                return this.ct_type_of(&c);
+            };
+            return rt.ty;
+        }
+    }
+    val v = this.ct_expr(x, null) catch |e| {
+        if (this.typeof_stuck) {
+            return copy e;
+        }
+        return this.runtime_type(x, env);
+    };
+    return this.ct_type_of(&v);
+}
+
 // @embed, @typeinfo, @typeid, @typeof, @compile_error, @cfg, @attaches, @sizeof, @alignof, @cast and @panic at
 // compile time
 attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: std::vec<garg>&, want: u32?, span: span) -> compile_error!cval {
@@ -3818,38 +4063,17 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
             return fails(span, "@typeof(x) takes one value");
         }
         val x = try this.garg_value(args.at(0));
-        // compile-time values have types; runtime expressions are type checked (not run)
-        if (this.ct.len == 1 && !this.is_ct_expr(x)) {
-            match (x.kind) {
-                .PATH(p) => {
-                    if (p.is_single() && this.ct_lookup(p.segs.at(0).name) == null) {
-                        val l = this.lookup_local(p.segs.at(0).name);
-                        if (l) {
-                            return cval::TYPE(l.ty);
-                        }
-                    }
-                },
-                default => {},
-            }
-            // a runtime expression is checked for its type only, as the running fn's code: nothing
-            // runs, and what it would move isn't moved
-            if (env == this.cx.env) {
-                val before = copy this.cx.moved;
-                var frames: std::vec<ct_frame> = {};
-                swap(&this.ct, &frames);
-                val r = this.expr(x, null);
-                swap(&this.ct, &frames);
-                this.cx.moved = copy before;
-                val rt = r catch |e| {
-                    // (or one of compile-time values only)
-                    val c = this.ct_expr(x, null) catch return copy e;
-                    return cval::TYPE(this.ct_type_of(&c));
-                };
-                return cval::TYPE(rt.ty);
-            }
+        if (this.typeof_stuck || this.typeofs >= 100) {
+            this.typeof_stuck = true;
+            return fails(span, "this type is worked out from itself (@typeof nests over 100 deep)");
         }
-        val v = try this.ct_expr(x, null);
-        return cval::TYPE(this.ct_type_of(&v));
+        this.typeofs += 1;
+        val t = this.ct_typeof(x, env);
+        this.typeofs -= 1;
+        if (this.typeofs == 0) {
+            this.typeof_stuck = false;
+        }
+        return cval::TYPE(try t);
     }
     if (name == "cfg") {
         // @cfg(KEY) / @cfg(KEY, VALUE): was --cfg KEY[=VALUE] given for the package this is written in,
@@ -4001,7 +4225,27 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
                 }
             },
         }
-        return this.ct_convert(move v, to, true, span);
+        return this.ct_cast(move v, to, span);
+    }
+    if (name == "bitcast") {
+        if (gargs.len != 1 || args.len != 1) {
+            return fails(span, "@bitcast<T>(x)");
+        }
+        val to = try this.garg_type_env(gargs.at(0), env);
+        val v = try this.ct_expr(try this.garg_value(args.at(0)), null);
+        return this.ct_bitcast(&v, to, span);
+    }
+    if (name == "field_default") {
+        if (args.len != 2) {
+            return fails(span, FIELD_DEFAULT_ARGS);
+        }
+        val t = try this.ct_ty_arg(args.at(0), env);
+        val n = try this.garg_value(args.at(1));
+        val d = try this.default_field(t, try this.ct_expr(n, STR), n.span, span);
+        if (d.f.fallback == null) {
+            return this.ct_zero(d.f.ty, span); // an optional's null
+        }
+        return this.ct_default(d.sid, &d.f, span);
     }
     if (name == "panic") {
         return fails(span, "@panic reached at compile time");
@@ -4276,7 +4520,16 @@ attach fn cval_text(this: checker&, v: cval&) -> std::string {
             return S("false");
         },
         .INT(n, k) => { return num(n); },
-        .FLOAT(f, k, q) => { return std::format("{}", f); },
+        .FLOAT(f, k, q) => {
+            if (k == F32) {
+                return std::format("{}", @cast<f32>(f));
+            } else if (k == F16) {
+                return std::format("{}", @cast<f16>(f));
+            } else if (k == F128) {
+                return std::format("{}", @bitcast<f128>(q));
+            }
+            return std::format("{}", f);
+        },
         .STR(s) => { return fmt("\"{}\"", copy s); },
         .FN(i) => { return S(this.fi(i).name); },
         .TYPE(t) => { return this.ty_name(t); },

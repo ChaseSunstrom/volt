@@ -348,7 +348,7 @@ fn parse_cnum(s: str, long32: bool) -> cnum? {
             return null;
         }
         if (end < t.len && t[end] == 'f') {
-            return cfloat32(f);
+            return cfloat32(@cast<f64>(strtof(num.c_str(), null))); // (rounded once, as C does)
         }
         return cfloat(f);
     }
@@ -794,7 +794,7 @@ struct cdecls {
     var_aliases: std::vec<cdefine> = {}; // #define NAME other_name (macOS's stderr is __stderrp)
     hidden_vars: std::vec<cvar> = {};    // variables with reserved names, which only an alias reaches
     hidden_fns: std::vec<cvar> = {};     // functions with reserved names and their result types
-    call_macros: std::vec<cdefine> = {}; // #define NAME (f(args)) (UCRT's stdout): read through C
+    macros: std::map<str, str> = {};     // every #define $CC has once the headers are read: NAME(args) body
     probes: std::vec<str> = {};          // the object-like #defines left and the statics, which libclang works out (cfill.volt)
     statics: std::map<str, bool> = {};   // the variables the header defines, and thread_local ones: no symbol to name
     reads: std::vec<cread> = {};         // the ones it made neither a constant nor a type
@@ -806,7 +806,8 @@ struct cdecls {
 struct cread {
     name: str;
     ty: ctype;
-    how: str; // r: read; a: the pointer C makes of an array or a function; l: a place
+    how: str; // r: read; a: the pointer C makes of an array or a function; l: a place; d: as a double;
+              // k: a pointer to constant compound literals, which a static object keeps
 }
 
 // a made-up tag for an anonymous struct or enum: prefix and a number
@@ -1264,6 +1265,7 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
                 }
             }
             if (this.is("{")) {
+                val body = this.i;
                 if (!this.enumerators(tag)) {
                     return null;
                 }
@@ -1286,9 +1288,7 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
                         }
                     }
                 }
-                for (k) in at_enum..to {
-                    e.small = e.small || is_id(&this.t[k], "packed") || is_id(&this.t[k], "__packed__");
-                }
+                e.small = says_packed(this.t[at_enum..body]) || says_packed(this.t[this.i..to]);
             }
             base = ctype::ENUM(tag);
             continue;
@@ -1392,6 +1392,22 @@ attach fn specs_in(this: cparser&, stat: bool&) -> ctype? {
         return ctype::PRIM("u64");
     }
     return ctype::PRIM("i64");
+}
+
+// is packed among t's attributes: __attribute__((packed)), [[gnu::packed]]? (Any other packed is a
+// name of the header's)
+fn says_packed(t: ctok[..]) -> bool {
+    var depth: i32 = 0;
+    for (k&) in t {
+        if (is_p(k, "(") || is_p(k, "[")) {
+            depth += 1;
+        } else if (is_p(k, ")") || is_p(k, "]")) {
+            depth -= 1;
+        } else if (depth == 2 && (is_id(k, "packed") || is_id(k, "__packed__"))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // `{ int a; char b[4]; ... }` of struct or union `tag`. A bitfield or a member Volt can't read
@@ -1855,6 +1871,11 @@ attach fn params(this: cparser&, variadic: bool&) -> std::vec<cparam>? {
     return out;
 }
 
+// is a struct's or enum's tag a name C programs write (not made up, nor the C library's own)?
+fn public_tag(tag: str) -> bool {
+    return tag.len > 0 && tag[0] != '#' && tag[0] != '_';
+}
+
 // one top-level declaration (the tokens up to its `;`, or up to a function body)
 attach fn top(this: cparser&) -> void {
     val first = this.peek_id() ?? "";
@@ -1890,6 +1911,13 @@ attach fn top(this: cparser&) -> void {
         this.d.unread = this.d.unread || this.t.len > 0;
         return;
     }
+    var is_const = false;
+    var is_volatile = false;
+    for (t&) in this.t[0..this.i] {
+        is_const = is_const || is_id(t, "const") || is_id(t, "__const");
+        is_volatile = is_volatile || is_id(t, "volatile") || is_id(t, "__volatile__");
+    }
+    is_const = is_const && !is_volatile;
     loop {
         if (this.peek() == null || this.is(";")) {
             return;
@@ -1902,31 +1930,56 @@ attach fn top(this: cparser&) -> void {
         var dc = got ?? return;
         val name = dc.name ?? return;
         if (this.eat("=")) {
-            if (is_constexpr) {
-                val v = const_eval(this.t[this.i..this.t.len], this.d);
-                if (v) {
-                    this.d.env.put(name, v);
-                    put(&this.d.consts, { name: name, v: v });
-                    return;
+            val from = this.i;
+            while (this.peek() != null && !this.is(",") && !this.is(";")) {
+                if (this.is("(") || this.is("[") || this.is("{")) {
+                    this.skip_group();
+                } else {
+                    this.i += 1;
                 }
             }
-            if (!starts_with(name, "__")) {
+            // a constant: constexpr, or a const number (static const int LIMIT = 8;)
+            var v: cnum? = null;
+            if (is_constexpr) {
+                v = const_eval(this.t[from..this.i], this.d);
+            } else if (is_const) {
+                val tn = this.d.number_type(&dc.ty) ?? "";
+                if (tn.len > 0 && prim_bytes(tn) <= 8) {
+                    val x = const_eval(this.t[from..this.i], this.d);
+                    if (x) {
+                        v = cast_num(x, tn);
+                    }
+                }
+            }
+            if (v) {
+                this.d.env.put(name, v);
+                put(&this.d.consts, { name: name, v: v });
+            } else if (!starts_with(name, "__")) {
                 this.d.own_var(name);
             }
-            return;
+            if (!this.eat(",")) {
+                return;
+            }
+            continue;
         }
         if (this.d.kr) {
             this.kr_params(&dc);
         }
         if (is_typedef) {
-            // (through the typedefs it's written with: glibc's typedef __sigset_t sigset_t)
+            // (through the typedefs it's written with, glibc's typedef __sigset_t sigset_t, unless the
+            // tag's a name of its own: union sigval is sigval, whatever its __sigval_t is called)
+            var direct = true;
+            match (dc.ty) {
+                .NAMED(n) => { direct = false; },
+                default => {},
+            }
             match (*(this.d.chase(&dc.ty) ?? &dc.ty)) {
                 .STRUCT(tag) => {
                     // the struct's Volt name: its first public typedef (FILE, not __FILE)
                     val e = this.d.typedef_of.get(tag);
                     if (e == null) {
                         this.d.typedef_of.put(tag, name);
-                    } else if (starts_with(*e, "__") && !starts_with(name, "__")) {
+                    } else if (starts_with(*e, "__") && !starts_with(name, "__") && (direct || !public_tag(tag))) {
                         *e = name;
                     }
                 },
@@ -1934,7 +1987,7 @@ attach fn top(this: cparser&) -> void {
                     val e = this.d.enum_typedef_of.get(tag);
                     if (e == null) {
                         this.d.enum_typedef_of.put(tag, name);
-                    } else if (starts_with(*e, "__") && !starts_with(name, "__")) {
+                    } else if (starts_with(*e, "__") && !starts_with(name, "__") && (direct || !public_tag(tag))) {
                         *e = name;
                     }
                 },
@@ -2674,7 +2727,8 @@ attach fn citem(this: cmapper&, k: item_kind) -> item {
 // what a header import yields: the Volt items, and the #include lines the generated C needs
 struct c_imported {
     items: std::vec<item> = {};
-    includes: std::vec<std::string> = {};
+    includes: std::vec<std::string> = {}; // ...and the C c_items adds after them
+    part: u32 = 0;                        // where that C goes (c_parts)
     statics: std::vec<str> = {}; // the static functions (defined by the headers)
     // what's called per use (cuse.volt): function-like macros and varargs functions needing a
     // wrapper, and what mapping a probed type takes (the declarations, the names given)
@@ -2772,7 +2826,8 @@ extern "C" fn free(p: void*) -> void;
 extern "C" fn strlen(s: cstr) -> usize;
 
 // the --cc arguments the preprocessor needs too, to find and read headers: -I, -D, -U (joined to
-// their value or before it) and -isystem, -iquote, -idirafter, -include (and the argument after them)
+// their value or before it) and -isystem, -iquote, -idirafter, -include (and the argument after them);
+// and the two that say whether char is signed, which '\xff' is read by
 fn preprocessor_flags(cc_args: std::vec<str>&) -> std::vec<str> {
     var out: std::vec<str> = {};
     var i: usize = 0;
@@ -2784,20 +2839,12 @@ fn preprocessor_flags(cc_args: std::vec<str>&) -> std::vec<str> {
                 put(&out, *cc_args.at(i + 1));
             }
             i += 1;
-        } else if (a.len > 2 && a[0] == '-' && (a[1] == 'I' || a[1] == 'D' || a[1] == 'U')) {
+        } else if (a == "-funsigned-char" || a == "-fsigned-char" || (a.len > 2 && a[0] == '-' && (a[1] == 'I' || a[1] == 'D' || a[1] == 'U'))) {
             put(&out, a);
         }
         i += 1;
     }
     return out;
-}
-
-// record rt's member Volt calls n: n itself, or the keyword c_vname gave a _
-fn c_member_name(rt: clang::CXType, n: str) -> str {
-    if (n.len > 1 && n[n.len - 1] == '_' && is_keyword(n[0..n.len - 1]) && field_layout(rt, n).0 == 0) {
-        return n[0..n.len - 1];
-    }
-    return n;
 }
 
 // the structs with members Volt can't read (a bitfield, a type it can't parse), and any whose
@@ -2829,7 +2876,7 @@ attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usiz
                         var big: i64 = 0;
                         var most: i64 = 1;
                         for (f&) in sd.fields.items() {
-                            val (fsize, falign) = field_layout(rt, c_member_name(rt, f.name));
+                            val (fsize, falign) = field_layout(rt, f.c_name ?? f.name);
                             big = if (fsize > big) fsize else big;
                             most = if (falign > most) falign else most;
                         }
@@ -2861,7 +2908,7 @@ attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usiz
                 var same = true; // Volt's own offsets (each field at the next multiple of its alignment)
                 var own_end: u64 = 0;
                 for (f&) in sd.fields.items() {
-                    val cn = c_member_name(rt, f.name);
+                    val cn = f.c_name ?? f.name;
                     var n = S(cn);
                     val bits = clang::clang_Type_getOffsetOf(rt, n.c_str());
                     val (fsize, falign) = field_layout(rt, cn);
@@ -3152,8 +3199,9 @@ fn include_path(l: str) -> str? {
     return l[10..l.len - 1];
 }
 
-// read `headers` (local ones next to dir, others from the system) into Volt items
-attach fn import_headers(this: checker&, headers: std::vec<std::string>&, dir: str?, span: span) -> compile_error!c_imported {
+// read `headers` (local ones next to dir, others from the system) into Volt items; their C is unit's
+// (none: Volt's own)
+attach fn import_headers(this: checker&, headers: std::vec<std::string>&, dir: str?, unit: u32?, span: span) -> compile_error!c_imported {
     var res: c_imported = {};
     var src: std::string = {};
     var built: std::string = {}; // the #include lines Volt's C and the per-use probes have (kept_header's copies)
@@ -3197,13 +3245,14 @@ attach fn import_headers(this: checker&, headers: std::vec<std::string>&, dir: s
         // (a header that asks for glibc's extensions itself: Volt's C has to before it includes any other)
         this.c_first = "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE 1\n#endif\n";
     }
+    res.part = this.c_part_for(unit, built.as_str());
     var d: cdecls = {};
     d.long32 = contains(mtext, "#define __SIZEOF_LONG__ 4\n");
     parse_decls(dtext, &d);
     try this.c_macros(&d, mtext);
     this.c_items(&d, &res, span);
     // what its per-use calls map types with (import_c says where it is: c_per_use)
-    put(&this.c_ctxs, { ns: 0, src: move built, standard: this.c_import_std, keep: false, kept: 0, d: move d, names: copy res.names, c_names: copy res.c_names, enum_names: copy res.enum_names, enum_ints: copy res.enum_ints, complex: copy res.complex, cf32: res.cf32, cf64: res.cf64 });
+    put(&this.c_ctxs, { ns: 0, src: move built, standard: this.c_import_std, part: res.part, d: move d, names: copy res.names, c_names: copy res.c_names, enum_names: copy res.enum_names, enum_ints: copy res.enum_ints, complex: copy res.complex, cf32: res.cf32, cf64: res.cf64 });
     res.ctx = this.c_ctxs.len - 1;
     return res;
 }
@@ -3313,6 +3362,7 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
         while (n < rest.len && (c_is_alnum(rest[n]) || rest[n] == '_')) {
             n += 1;
         }
+        d.macros.put(rest[0..n], rest);
         val body = rest[n..rest.len];
         if (body.len > 0 && body[0] == '(') {
             if (n > 0 && rest[0] != '_') {
@@ -3404,15 +3454,8 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
             break;
         }
     }
-    // the others that are a call of a function (UCRT's #define stdout (__acrt_iob_func(1))): read
-    // through a C function each (c_items)
-    for (df&) in defs.items() {
-        if (known.get(df.name) == null && !starts_with(df.name, "_") && called_in(df.body.items()) != null) {
-            put(&d.call_macros, copy *df);
-        }
-    }
-    // and what's left of the rest is libclang's to work out: casts to pointers, calls of other
-    // macros, types, places (errno)
+    // and what's left of the rest is libclang's to work out: casts to pointers, calls (UCRT's
+    // #define stdout (__acrt_iob_func(1)), another macro's), types, places (errno)
     var bodies: std::map<str, usize> = {};
     for (i) in 0..defs.len {
         bodies.put(defs.at(i).name, i);
@@ -3423,7 +3466,7 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
         }
         if (df.body.len == 0) {
             d.whys.put(df.name, "the header defines it as nothing");
-        } else if (whole_c(&defs, &bodies, df.body.items(), 0)) {
+        } else if (whole_c(&defs, &bodies, df.body.items(), 0, false)) {
             put(&d.probes, df.name);
         } else {
             d.whys.put(df.name, "it's a macro whose text is no expression or type by itself");
@@ -3432,8 +3475,10 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
 }
 
 // could a macro's body be an expression or a type by itself: its brackets close, it has no ; or
-// assembler, and it doesn't start as a declaration does (extern "C" {)? The macros it names the same
-fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32) -> bool {
+// assembler, no comma between two of them (640, 480), and it doesn't start as a declaration does
+// (extern "C" {)? The macros it names the same (inside: in brackets of the macro naming it, where a
+// comma is fine)
+fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32, inside: bool) -> bool {
     var open: i32 = 0;
     for (i) in 0..t.len {
         match (t[i]) {
@@ -3445,7 +3490,7 @@ fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..],
                     if (open < 0) {
                         return false;
                     }
-                } else if (p == ";") {
+                } else if (p == ";" || (p == "," && open == 0 && !inside)) {
                     return false;
                 }
             },
@@ -3454,7 +3499,7 @@ fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..],
                     return false;
                 }
                 val at = bodies.get(n);
-                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1)) {
+                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1, inside || open > 0)) {
                     return false;
                 }
             },
@@ -3462,35 +3507,6 @@ fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..],
         }
     }
     return open == 0;
-}
-
-// the function a macro body calls when the body is that call, maybe parenthesized: f(...) or (f(...))
-fn called_in(t: ctok[..]) -> str? {
-    var a: usize = 0;
-    var b = t.len;
-    if (b >= 2 && is_p(&t[0], "(") && is_p(&t[b - 1], ")")) {
-        a = 1;
-        b -= 1;
-    }
-    if (b < a + 3 || !is_p(&t[a + 1], "(") || !is_p(&t[b - 1], ")")) {
-        return null;
-    }
-    // the call's parentheses close only at its end (not f(x) + g(y))
-    var depth: u32 = 0;
-    for (k) in a + 1..b {
-        if (is_p(&t[k], "(")) {
-            depth += 1;
-        } else if (is_p(&t[k], ")")) {
-            depth -= 1;
-            if (depth == 0 && k != b - 1) {
-                return null;
-            }
-        }
-    }
-    match (t[a]) {
-        .ID(x) => { return x; },
-        default => { return null; },
-    }
 }
 
 // a C name as Volt declares it: a Volt keyword's gets a _ (in_, error_, match_), as a C++ one's does
@@ -3538,20 +3554,9 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         m.names.put(s.tag, name);
         c_names.put(s.tag, c);
     }
-    var renamed: std::map<str, bool> = {}; // members Volt names with a _ (c_items' fields)
-    for (s&) in d.structs.items() {
-        if (s.fields) {
-            for (f&) in s.fields.items() {
-                if (is_keyword(f.name) && renamed.get(f.name) == null) {
-                    renamed.put(f.name, true);
-                    // Volt's C names the member as Volt does
-                    put(&res.includes, fmt2("#define {}_ {}", S(f.name), S(f.name)));
-                }
-            }
-        }
-    }
     // an anonymous struct or union typing a named field is OUTER_FIELD: a typedef of the field's
-    // __typeof__ in the generated C (outer ones first, so nested ones can name them)
+    // __typeof__ in the generated C (outer ones first, so nested ones can name them), called
+    // volt_tN_OUTER_FIELD (N: FIELD's length), which no header's own name is, nor another field's
     loop {
         var progress = false;
         for (s&) in d.structs.items() {
@@ -3569,17 +3574,11 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 continue;
             }
             taken.put(name, true);
-            var td = S("typedef __typeof__(((");
-            td.append(*outer_c);
-            td.append(" *)0)->");
-            td.append(link.field);
-            td.append(") ");
-            td.append(name);
-            td.push(';');
-            put(&res.includes, move td);
+            val cn = this.intern(fmt2("volt_t{}_{}", unum(@cast<u64>(link.field.len)), S(name)));
+            put(&res.includes, fmt3("typedef __typeof__((({} *)0)->{}) {};", S(*outer_c), S(link.field), S(cn)));
             m.names.put(s.tag, name);
-            c_names.put(s.tag, name);
-            d.typedefs.put(name, ctype::STRUCT(s.tag));
+            c_names.put(s.tag, cn);
+            d.typedefs.put(cn, ctype::STRUCT(s.tag));
             progress = true;
         }
         if (!progress) {
@@ -3686,7 +3685,8 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         }
     }
     // each bitfield's accessors: C reads and writes it, so neither backend needs its bits (but a
-    // name the header declares itself, its own accessor often, stays the header's)
+    // name the header declares itself, its own accessor often, stays the header's). To C they're
+    // volt_bf_NAME, which no header imported after this one has
     var declared: std::map<str, u8> = {};
     for (df&) in d.fns.items() {
         declared.put(df.name, 1);
@@ -3695,7 +3695,7 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         declared.put(dv.name, 1);
     }
     for (dm) in d.fn_macros.items() {
-        declared.put(dm, 1); // (a function-like #define would expand inside the accessor)
+        declared.put(dm, 1);
     }
     var protos = S("");
     for (s&) in d.structs.items() {
@@ -3712,14 +3712,14 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                             var fg = fmt2("{}_get_{}", S(*name), S(f.name));
                             var fs = fmt2("{}_set_{}", S(*name), S(f.name));
                             if (declared.get(fg.as_str()) == null && d.env.get(fg.as_str()) == null) {
-                                var get = fmt3("static inline {} {}(const {} *s, size_t i)", copy et, copy fg, S(*c));
+                                var get = fmt3("static inline {} volt_bf_{}(const {} *s, size_t i)", copy et, copy fg, S(*c));
                                 protos.append(get.as_str());
                                 protos.append(";\n");
                                 get.append(fmt(" {{ return s->{}[i]; }}", S(f.name)).as_str());
                                 put(&res.includes, move get);
                             }
                             if (declared.get(fs.as_str()) == null && d.env.get(fs.as_str()) == null) {
-                                var set = fmt3("static inline void {}({} *s, size_t i, {} v)", copy fs, S(*c), copy et);
+                                var set = fmt3("static inline void volt_bf_{}({} *s, size_t i, {} v)", copy fs, S(*c), copy et);
                                 protos.append(set.as_str());
                                 protos.append(";\n");
                                 set.append(fmt(" {{ s->{}[i] = v; }}", S(f.name)).as_str());
@@ -3737,14 +3737,14 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 sname.append("_set_");
                 sname.append(f.bit_name);
                 if (declared.get(gname.as_str()) == null && d.env.get(gname.as_str()) == null) {
-                    var get = fmt3("static inline {} {}(const {} *s)", S(ty), copy gname, S(*c));
+                    var get = fmt3("static inline {} volt_bf_{}(const {} *s)", S(ty), copy gname, S(*c));
                     protos.append(get.as_str());
                     protos.append(";\n");
                     get.append(fmt(" {{ return s->{}; }}", S(f.bit_name)).as_str());
                     put(&res.includes, move get);
                 }
                 if (declared.get(sname.as_str()) == null && d.env.get(sname.as_str()) == null) {
-                    var set = fmt3("static inline void {}({} *s, {} v)", copy sname, S(*c), S(ty));
+                    var set = fmt3("static inline void volt_bf_{}({} *s, {} v)", copy sname, S(*c), S(ty));
                     protos.append(set.as_str());
                     protos.append(";\n");
                     set.append(fmt(" {{ s->{} = v; }}", S(f.bit_name)).as_str());
@@ -3777,7 +3777,8 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 // a vector wider than 16 bytes: C may align it below its size (AArch64 to 16), so
                 // libclang lays the struct out (lay_out_partial)
                 wide = wide || m.wide_vector(&f.ty);
-                put(&fields, { name: this.c_vname(f.name), ty: t ?? @panic("ty"), fallback: null, vis: vis::PUBLIC, span: span });
+                val vn = this.c_vname(f.name);
+                put(&fields, { name: vn, ty: t ?? @panic("ty"), fallback: null, vis: vis::PUBLIC, span: span, c_name: if (vn != f.name) f.name else null });
             }
         }
         put(&res.items, m.citem(item_kind::STRUCT({ name: *name, spec: null, fields: move fields, is_extern: true, is_comptime: false, c_name: *c, c_partial: partial || wide, c_union: s.is_union })));
@@ -3915,7 +3916,7 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         val ret = rt ?? continue;
         var c_name: str? = null;
         if (va || wrap) {
-            put(&wraps, w ?? continue);
+            this.c_put_wrap(&wraps, res.part, f.name, w ?? continue);
             val cn = this.intern(fmt2("volt_c{}_{}", S(if (va) "v" else "w"), S(f.name)));
             put(&res.statics, cn);
             c_name = cn;
@@ -3924,11 +3925,14 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
             // its structs by pointer, for the LLVM backend (the C backend calls f itself)
             var s = m.shim(f, &c_names) ?? S("");
             if (s.len() > 0) {
-                put(&wraps, move s);
+                this.c_put_wrap(&wraps, res.part, f.name, move s);
                 this.c_shims.put(f.name, true);
             }
         }
-        val vn = this.c_vname(f.name);
+        var vn = this.c_vname(f.name);
+        if (starts_with(f.name, "volt_bf_")) {
+            vn = f.name[8..f.name.len];
+        }
         if (vn != f.name && c_name == null) {
             c_name = f.name;
         }
@@ -4016,46 +4020,6 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
         val pt: pat = { kind: pat_kind::BIND(a.name), span: span };
         put(&res.items, m.citem(item_kind::GLOBAL({ mutable: true, is_comptime: false, is_static: false, pat: pt, ty: move t, init: null, span: span, c_name: target })));
     }
-    // a #define that's a call of a function (UCRT's stdout is (__acrt_iob_func(1))): a global of the
-    // function's result type, read by a static C function returning the macro (C expands it there),
-    // unless the header has something by the macro's name
-    for (cm&) in d.call_macros.items() {
-        val callee = called_in(cm.body.items()) ?? continue;
-        var ret: ctype* = null;
-        for (f&) in d.fns.items() {
-            if (f.name == callee) {
-                ret = &f.ret;
-            }
-        }
-        for (f&) in d.hidden_fns.items() {
-            if (f.name == callee) {
-                ret = &f.ty;
-            }
-        }
-        val rt = ret ?? continue;
-        if (seen_fns.get(cm.name) != null || taken.get(cm.name) != null || m.needs_wrap(rt)) {
-            continue;
-        }
-        var own = false;
-        for (v&) in d.vars.items() {
-            own = own || v.name == cm.name;
-        }
-        if (own) {
-            continue;
-        }
-        val t = m.ty_of(rt) ?? continue;
-        val text = m.c_text(rt, &c_names) ?? continue;
-        var read = S(cm.name);
-        if (spelled_ptr(rt)) {
-            read = fmt("(void *)({})", S(cm.name));
-        }
-        val getter = this.intern(fmt("volt_cm_{}", S(cm.name)));
-        put(&res.includes, fmt3("static __inline__ {} {}(void) {{ return {}; }}", copy text, S(getter), move read));
-        put(&res.statics, getter);
-        put(&res.items, m.citem(item_kind::FN({ name: getter, spec: null, params: {}, c_varargs: false, ret: copy t, body: null, is_async: false, is_comptime: false, extern_abi: C_HEADER, is_export: false, is_attach: false, c_name: getter })));
-        val pt: pat = { kind: pat_kind::BIND(cm.name), span: span };
-        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: move t, init: null, span: span, c_name: null, c_get: getter })));
-    }
     // a #define C reads each time it's used (c_macro_read)
     for (r&) in d.reads.items() {
         if (seen_fns.get(r.name) != null || taken.get(r.name) != null || (seen_vars.get(r.name) != null && r.how != "a")) {
@@ -4074,7 +4038,7 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
             },
         }
         val pt: pat = { kind: pat_kind::BIND(this.c_vname(r.name)), span: span };
-        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: t ?? continue, init: null, span: span, c_name: null, c_get: this.intern(fmt2("#{}:{}", S(how), S(r.name))) })));
+        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: t ?? continue, init: null, span: span, c_name: null, c_get: this.intern(fmt2("{}:{}", S(how), S(r.name))) })));
     }
     // constants, of their C types (an int's: i32, u32, i64 or u64; a double's f64); a negative value is
     // `-literal`
@@ -4143,6 +4107,20 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
     res.complex = copy m.complex;
     res.cf32 = m.cf32;
     res.cf64 = m.cf64;
+}
+
+// function f's wrapper for part at, unless its unit has one: another header declaring f as well, its
+// parameters under other names
+attach fn c_put_wrap(this: checker&, wraps: std::vec<std::string>&, at: u32, f: str, w: std::string) -> void {
+    var key = S(f);
+    val unit = this.c_parts.at(@cast<usize>(at)).unit;
+    if (unit) {
+        key.append(fmt(" {}", unum(@cast<u64>(unit))).as_str());
+    }
+    if (this.c_wraps.get(key.as_str()) == null) {
+        this.c_wraps.put(this.intern(move key), true);
+        put(wraps, move w);
+    }
 }
 
 // base, with _ added while a header's type has the name (a header's own cf64)
@@ -4289,11 +4267,12 @@ attach fn c_unit_for(this: checker&, s: str) -> u32 {
     return @cast<u32>(this.c_units.len - 1);
 }
 
-// an item of an import kept out of Volt's C (unit u): a function is reached through a pointer the
-// unit defines (weak for one the headers only declare: one nothing defines panics when called, as
-// the unit's constructor points it at a stub), a global by its symbol, and a struct is laid out
+// an item of an import kept out of Volt's C, if imp's is: a function is reached through a pointer
+// the unit defines (weak for one the headers only declare: one nothing defines panics when called,
+// as the unit's constructor points it at a stub), a global by its symbol, and a struct is laid out
 // by Volt
-attach fn keep_out(this: checker&, it: item&, imp: c_imported&, u: u32, span: span) -> compile_error!void {
+attach fn keep_out(this: checker&, it: item&, imp: c_imported&, span: span) -> compile_error!void {
+    val u = this.c_parts.at(@cast<usize>(imp.part)).unit ?? return;
     var name: str = "";
     match (it.kind) {
         .FN(f&) => { name = f.c_name ?? f.name; },
@@ -4320,7 +4299,7 @@ attach fn keep_out(this: checker&, it: item&, imp: c_imported&, u: u32, span: sp
             stat = true;
         }
     }
-    val text = this.c_unit_text.at(@cast<usize>(u));
+    val text = &this.c_parts.at(@cast<usize>(imp.part)).used;
     if (!stat) {
         text.append(fmt("#pragma weak {}\n", S(name)).as_str());
     }
@@ -4358,6 +4337,319 @@ fn const_key(e: expr?) -> std::string {
     }
 }
 
+// One set of C headers' C, in Volt's own C or a unit kept out of it: the #include lines, the C the
+// import adds, and what the program's uses do (the functions reading its macros, making its per-use
+// calls). It comes before the next set's #includes, which may give the same macro another body
+struct c_part {
+    unit: u32?;                             // the kept unit; none: Volt's own C
+    src: std::string;                       // the #include lines
+    lines: std::vec<std::string> = {};      // they and what the import adds, but what an earlier part has
+    used: std::string = {};
+}
+
+fn same_unit(a: u32?, b: u32?) -> bool {
+    return (a == null) == (b == null) && (a ?? 0) == (b ?? 0);
+}
+
+// the part of the headers src includes in unit: an earlier import's of the same ones, or a new one
+attach fn c_part_for(this: checker&, unit: u32?, src: str) -> u32 {
+    for (i) in 0..this.c_parts.len {
+        val p = this.c_parts.at(i);
+        if (same_unit(p.unit, unit) && p.src.as_str() == src) {
+            return @cast<u32>(i);
+        }
+    }
+    put(&this.c_parts, { unit: unit, src: S(src) });
+    return @cast<u32>(this.c_parts.len - 1);
+}
+
+// an import's C into its part, less the lines an import before it in the unit has
+attach fn c_put_part(this: checker&, imp: c_imported&) -> void {
+    val at = @cast<usize>(imp.part);
+    val unit = this.c_parts.at(at).unit;
+    for (inc&) in imp.includes.items() {
+        var have = false;
+        for (p&) in this.c_parts.items() {
+            if (!same_unit(p.unit, unit)) {
+                continue;
+            }
+            for (l&) in p.lines.items() {
+                have = have || l.as_str() == inc.as_str();
+            }
+        }
+        if (!have) {
+            put(&this.c_parts.at(at).lines, copy *inc);
+        }
+    }
+}
+
+// it's a function of part `at`: its pointer goes there (c_unit_c). A kept unit's are keep_out's
+attach fn c_put_fn(this: checker&, it: item&, at: u32) -> void {
+    if (this.c_parts.at(@cast<usize>(at)).unit != null) {
+        return;
+    }
+    match (it.kind) {
+        .FN(f&) => { this.c_fn_part.put(f.c_name ?? f.name, at); },
+        default => {},
+    }
+}
+
+// is a C import's C in Volt's own?
+attach fn c_in_own(this: checker&) -> bool {
+    for (p&) in this.c_parts.items() {
+        if (p.unit == null) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the part of Volt's own C that declares header function h (a shim's: volt_cs_NAME)
+attach fn c_ptr_part(this: checker&, h: str) -> usize? {
+    val of = this.c_fn_part.get(if (starts_with(h, "volt_cs_")) h[8..h.len] else h) ?? return null;
+    return @cast<usize>(*of);
+}
+
+attach fn c_ptr_def(this: checker&, h: str) -> std::string {
+    return fmt2("VOLT_PTR_LINKAGE void *{} = (void *){};\n", this.c_ptr(h), S(h));
+}
+
+// unit's parts (none: Volt's own C's), each with the pointers to its functions in hdr after it
+// (header_fn's: a later header may define a macro of the function's name)
+attach fn c_unit_c(this: checker&, unit: u32?, hdr: std::vec<str>&) -> std::string {
+    var out = S("");
+    for (i) in 0..this.c_parts.len {
+        val p = this.c_parts.at(i);
+        if (!same_unit(p.unit, unit)) {
+            continue;
+        }
+        // (the headers before it have these as macros, which its own declarations aren't about)
+        val clashes = this.c_clashes(i, true);
+        for (n) in clashes.items() {
+            out.append(fmt2("#pragma push_macro(\"{}\")\n#undef {}\n", S(n), S(n)).as_str());
+        }
+        for (l&) in p.lines.items() {
+            out.append(l.as_str());
+            out.push('\n');
+        }
+        out.append(p.used.as_str());
+        for (h) in hdr.items() {
+            if ((this.c_ptr_part(h) ?? this.c_parts.len) == i) {
+                out.append(this.c_ptr_def(h).as_str());
+            }
+        }
+        for (n) in clashes.items() {
+            out.append(fmt("#pragma pop_macro(\"{}\")\n", S(n)).as_str());
+        }
+    }
+    for (h) in hdr.items() {
+        if (this.c_ptr_part(h) == null) {
+            out.append(this.c_ptr_def(h).as_str());
+        }
+    }
+    return out;
+}
+
+// what C headers declare: functions and their parameters, variables, types, members, enumerators
+fn c_declares(d: cdecls&) -> std::vec<str> {
+    var names: std::vec<str> = {};
+    for (f&) in d.fns.items() {
+        put(&names, f.name);
+        for (p&) in f.params.items() {
+            put(&names, p.name ?? continue);
+        }
+    }
+    for (v&) in d.vars.items() {
+        put(&names, v.name);
+    }
+    for (v&) in d.hidden_vars.items() {
+        put(&names, v.name);
+    }
+    for (n) in d.typedef_order.items() {
+        put(&names, n);
+    }
+    for (s&) in d.structs.items() {
+        put(&names, s.tag);
+        if (s.fields) {
+            for (f&) in s.fields.items() {
+                put(&names, f.name);
+            }
+        }
+    }
+    for (e&) in d.enums.items() {
+        put(&names, e.tag);
+        for (n) in e.names.items() {
+            put(&names, n);
+        }
+    }
+    return names;
+}
+
+// the names part `at` declares that other headers of its unit have as macros, and its own don't.
+// earlier: only those before it
+attach fn c_clashes(this: checker&, at: usize, earlier: bool) -> std::vec<str> {
+    var out: std::vec<str> = {};
+    var done: std::map<str, bool> = {};
+    for (k) in 0..this.c_ctxs.len {
+        val x = this.c_ctxs.at(k);
+        if (@cast<usize>(x.part) != at || !this.c_other_macros(k)) {
+            continue;
+        }
+        val names = c_declares(&x.d);
+        for (j) in 0..this.c_ctxs.len {
+            val y = this.c_ctxs.at(j);
+            if (!this.c_beside(k, j) || (earlier && y.part > x.part)) {
+                continue;
+            }
+            for (n) in names.items() {
+                if (y.d.macros.get(n) != null && x.d.macros.get(n) == null && done.get(n) == null) {
+                    done.put(n, true);
+                    put(&out, n);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// #undefs for the end of the parts in Volt's own C (macros: c_own_macros): what the C backend names
+// after them, which a header has as a macro, but another's has as a declaration
+attach fn c_undefs(this: checker&, macros: std::map<str, bool>&) -> std::string {
+    var out = S("");
+    // the members of the C backend's own types
+    val own: str[26] = { "a", "v", "u", "c", "f0", "f1", "f2", "f3", "m0", "m1", "v0", "v1", "v2", "v3", "has", "ptr", "len", "lo", "hi", "tag", "err", "fn", "env", "ret", "state", "cancel" };
+    for (n) in own {
+        if (macros.get(n) != null) {
+            out.append(fmt("#undef {}\n", S(n)).as_str());
+        }
+    }
+    for (i) in 0..this.c_parts.len {
+        if (this.c_parts.at(i).unit != null) {
+            continue;
+        }
+        for (n) in this.c_clashes(i, false).items() {
+            if (!c_runtime_macro(n)) {
+                out.append(fmt("#undef {}\n", S(n)).as_str());
+            }
+        }
+    }
+    return out;
+}
+
+// a macro of the C library's that the runtime's C, which comes after the parts, uses
+fn c_runtime_macro(n: str) -> bool {
+    val used: str[10] = { "errno", "bool", "true", "false", "sa_sigaction", "sigemptyset", "va_start", "va_arg", "va_copy", "va_end" };
+    for (u) in used {
+        if (u == n) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// every macro the C imports in Volt's own C have
+attach fn c_own_macros(this: checker&) -> std::map<str, bool> {
+    var out: std::map<str, bool> = {};
+    for (x&) in this.c_ctxs.items() {
+        if (this.c_parts.at(@cast<usize>(x.part)).unit == null) {
+            for (m) in x.d.macros.iter() {
+                out.put(*m.key, true);
+            }
+        }
+    }
+    return out;
+}
+
+// are imports k and j in one unit, of different headers?
+attach fn c_beside(this: checker&, k: usize, j: usize) -> bool {
+    val a = this.c_ctxs.at(k).part;
+    val b = this.c_ctxs.at(j).part;
+    return a != b && same_unit(this.c_parts.at(@cast<usize>(a)).unit, this.c_parts.at(@cast<usize>(b)).unit);
+}
+
+// is import k beside another?
+attach fn c_other_macros(this: checker&, k: usize) -> bool {
+    for (j) in 0..this.c_ctxs.len {
+        if (this.c_beside(k, j)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the macros a C text reaches: those it names, those their bodies name...
+fn c_reached(d: cdecls&, text: str) -> std::vec<str> {
+    var out: std::vec<str> = {};
+    var seen: std::map<str, bool> = {};
+    var left: std::vec<str> = {};
+    put(&left, text);
+    while (left.len > 0) {
+        val t = *left.at(left.len - 1);
+        left.pop();
+        var i: usize = 0;
+        while (i < t.len) {
+            if (!c_is_alnum(t[i]) && t[i] != '_') {
+                i += 1;
+                continue;
+            }
+            val from = i;
+            while (i < t.len && (c_is_alnum(t[i]) || t[i] == '_')) {
+                i += 1;
+            }
+            val n = t[from..i];
+            val def = d.macros.get(n);
+            if (def == null || seen.get(n) != null) {
+                continue;
+            }
+            seen.put(n, true);
+            put(&out, n);
+            put(&left, *(def ?? continue));
+        }
+    }
+    return out;
+}
+
+// C text of import k's between #defines that give the macros it reaches their bodies in k's headers,
+// where an earlier import's changed them: k's own #include may be of a header read before those
+attach fn c_restored(this: checker&, k: usize, text: std::string) -> std::string {
+    var before = S("");
+    var after = S("");
+    val x = this.c_ctxs.at(k);
+    if (this.c_other_macros(k)) {
+        for (n) in c_reached(&x.d, text.as_str()).items() {
+            val def = *(x.d.macros.get(n) ?? continue);
+            var changed = false;
+            for (j) in 0..this.c_ctxs.len {
+                val y = this.c_ctxs.at(j);
+                changed = changed || (this.c_beside(k, j) && y.part < x.part && *(y.d.macros.get(n) ?? &def) != def);
+            }
+            if (changed) {
+                before.append(fmt3("#pragma push_macro(\"{}\")\n#undef {}\n#define {}\n", S(n), S(n), S(def)).as_str());
+                after.append(fmt("\n#pragma pop_macro(\"{}\")", S(n)).as_str());
+            }
+        }
+    }
+    before.append(text.as_str());
+    before.append(after.as_str());
+    return before;
+}
+
+// kept unit u's C
+attach fn c_kept_unit(this: checker&, u: u32) -> std::string {
+    var out = copy *this.c_unit_text.at(@cast<usize>(u));
+    val none: std::vec<str> = {};
+    out.append(this.c_unit_c(u, &none).as_str());
+    return out;
+}
+
+// the C name of header struct sid's field i, when Volt's is another (in_ for in)
+attach fn c_member(this: checker&, sid: u32, i: usize) -> str? {
+    match (this.item_of(this.si(sid).decl).kind) {
+        .STRUCT(d) => { return d.fields.at(i).c_name; },
+        default => { return null; },
+    }
+}
+
 // `use { "a.h", "b.h" } as alias;`: the headers' declarations as namespace alias
 attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, ns: u32, standard: str, span: span) -> compile_error!void {
     val file = this.files.at(@cast<usize>(span.file)).name;
@@ -4390,32 +4682,12 @@ attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, 
         }
     }
     this.c_import_std = std_name;
-    val imp = try this.import_headers(headers, dir, span);
-    val keep = c_gnu(std_name) != this.c_own_std();
-    var kept: u32 = 0;
-    if (keep) {
-        kept = this.c_unit_for(std_name);
+    var unit: u32? = null;
+    if (c_gnu(std_name) != this.c_own_std()) {
+        unit = this.c_unit_for(std_name);
     }
-    for (inc&) in imp.includes.items() {
-        if (keep) {
-            val text = this.c_unit_text.at(@cast<usize>(kept));
-            var line = copy *inc;
-            line.push('\n');
-            if (!contains(text.as_str(), line.as_str())) {
-                text.append(line.as_str());
-            }
-            continue;
-        }
-        var have = false;
-        for (x&) in this.c_includes.items() {
-            if (*x == inc.as_str()) {
-                have = true;
-            }
-        }
-        if (!have) {
-            put(&this.c_includes, this.intern(copy *inc));
-        }
-    }
+    val imp = try this.import_headers(headers, dir, unit, span);
+    this.c_put_part(&imp);
     val n = this.ns_child(ns, alias);
     for (it&) in imp.items.items() {
         var kind = 0;
@@ -4424,7 +4696,8 @@ attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, 
         match (it.kind) {
             .FN(f) => {
                 kind = 0;
-                key_name = f.name;
+                // (a bitfield's accessor isn't another header's function of its name)
+                key_name = this.intern(fmt2("{}={}", S(f.name), S(f.c_name ?? f.name)));
                 name = f.name;
             },
             .STRUCT(s) => {
@@ -4441,8 +4714,11 @@ attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, 
                         // (a constant with another value is another: each header's own VERSION)
                         if (l.init != null && l.c_name == null) {
                             key_name = this.intern(fmt2("{}={}", S(b), const_key(copy l.init)));
-                        } else if (starts_with(l.c_get ?? "", "#")) {
-                            key_name = this.intern(fmt2("{}#{}", S(b), unum(@cast<u64>(this.c_ctxs.len))));
+                        } else if (l.c_get != null) {
+                            key_name = this.intern(fmt2("{}#{}", S(b), unum(@cast<u64>(imp.part))));
+                        } else if (l.c_name != null) {
+                            // (#define NAME other_variable)
+                            key_name = this.intern(fmt2("{}={}", S(b), S(l.c_name ?? b)));
                         }
                     },
                     default => { continue; },
@@ -4452,6 +4728,11 @@ attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, 
                 kind = 3;
                 key_name = a;
                 name = a;
+                val x = imp.ctx;
+                if (x != null && this.c_ctxs.at(x ?? 0).d.macros.get(a) != null) {
+                    // (a type that's a macro: each header's own REAL)
+                    key_name = this.intern(fmt2("{}#{}", S(a), unum(@cast<u64>(imp.part))));
+                }
             },
             .ENUM(e) => {
                 kind = 4;
@@ -4484,11 +4765,12 @@ attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, 
                 names.put(name, this.new_list(nodes(d)));
             }
         } else {
-            this.c_imports.put(this.intern(move k), @cast<u32>(this.decls.len));
+            val made = @cast<u32>(this.decls.len);
+            this.c_imports.put(this.intern(move k), made);
+            this.c_ctx_at.put(made, imp.ctx ?? 0);
             var mine = copy *it;
-            if (keep) {
-                try this.keep_out(&mine, &imp, kept, span);
-            }
+            this.c_put_fn(&mine, imp.part);
+            try this.keep_out(&mine, &imp, span);
             put(&this.owned_items, bx(move mine));
             val kept = this.owned_items.at(this.owned_items.len - 1);
             this.importing_c = true;
@@ -4497,5 +4779,5 @@ attach fn import_c(this: checker&, headers: std::vec<std::string>&, alias: str, 
             try r;
         }
     }
-    try this.c_per_use(&imp, n, keep, kept, span);
+    try this.c_per_use(&imp, n, span);
 }

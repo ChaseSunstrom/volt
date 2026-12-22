@@ -213,7 +213,11 @@ impl Checker {
                 if for_ints {
                     return err(span, format!("{{:{kind}}} formats integers, not {name}"));
                 }
-                Ok(format!("{}((void*)VOLT_E, (double)({c}), {}, {pad}, {}, {}); ", self.rt_fn("volt_fmt_f")?, (b == 32) as i32, sp.prec, sp.ty))
+                if b == 128 && self.runtime_impls.contains_key("volt_fmt_f128") {
+                    return Ok(format!("{}((void*)VOLT_E, {c}, {pad}, {}, {}); ", self.rt_fn("volt_fmt_f128")?, sp.prec, sp.ty));
+                }
+                let narrow = [64, 32, 16].iter().position(|x| *x == b).unwrap_or(0);
+                Ok(format!("{}((void*)VOLT_E, (double)({c}), {narrow}, {pad}, {}, {}); ", self.rt_fn("volt_fmt_f")?, sp.prec, sp.ty))
             }
             t => {
                 let text = match t {
@@ -270,6 +274,10 @@ impl Checker {
                 }
             }
             Ty::Float(32) => format!("{}((void*)VOLT_E, (float)({c})); ", self.rt_fn("volt_print_f32")?),
+            // (std's own: an f16 as the f64 that holds it, and an f128 as it is, which C has no cast to a
+            // double from where it's a vector of its bits)
+            Ty::Float(16) if self.runtime_impls.contains_key("volt_print_f16") => format!("{}((void*)VOLT_E, (double)({c})); ", self.rt_fn("volt_print_f16")?),
+            Ty::Float(128) if self.runtime_impls.contains_key("volt_print_f128") => format!("{}((void*)VOLT_E, {c}); ", self.rt_fn("volt_print_f128")?),
             Ty::Float(_) => format!("{}((void*)VOLT_E, (double)({c})); ", self.rt_fn("volt_print_f64")?),
             Ty::Bool => format!("volt_out(VOLT_E, \"%s\", ({c}) ? \"true\" : \"false\"); "),
             Ty::Str => format!("volt_print_str(VOLT_E, {c}); "),

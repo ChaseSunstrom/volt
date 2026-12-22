@@ -9,6 +9,9 @@ struct clang_tu {
     index: void*;
     tu: clang::CXTranslationUnitImpl*;
     code: i32 = 0; // libclang's CXErrorCode when it made no unit
+    head: std::string = {}; // the start of its main file, before the text asked for: its headers, when it
+                            // couldn't read them precompiled
+    pch: std::string = {};  // or the file of the precompiled ones it reads
 }
 
 attach fn delete(this: clang_tu&) -> void {
@@ -121,8 +124,9 @@ fn clang_sysroot() -> std::string? {
 var c_view: std::vec<std::string> = {};
 var cxx_view: std::vec<std::string> = {};
 
-// compiler_view of $CXX (cxx) or $CC, found once a process, on Windows and Linux; nothing elsewhere. What
-// libclang parses with, and so what clang++ precompiles a module it reads with (module_pcm)
+// compiler_view of $CXX (cxx) or $CC, found once a process, on Windows and Linux; elsewhere only what the
+// command itself defines and includes (CXX="c++ -DNDEBUG"). What libclang parses with, and so what
+// clang++ precompiles a module it reads with (module_pcm)
 fn libclang_view(cxx: bool) -> std::vec<std::string> {
     var view: std::vec<std::string> = {};
     comptime if (@cfg("os", "windows") || @cfg("os", "linux")) {
@@ -136,6 +140,16 @@ fn libclang_view(cxx: bool) -> std::vec<std::string> {
                 c_view = compiler_view(false);
             }
             view = copy c_view;
+        }
+    } else {
+        var given: std::vec<str> = {};
+        if (cxx) {
+            cxx_command(&given);
+        } else {
+            c_command(&given);
+        }
+        for (f&) in preprocessor_flags(&given).items() {
+            put(&view, S(*f));
         }
     }
     return view;
@@ -247,16 +261,30 @@ fn clang_parse(name: str, text: str, args: std::vec<str>&) -> clang_tu {
 
 // clang_parse with these CXTranslationUnit options
 fn clang_parse_opts(name: str, text: str, args: std::vec<str>&, opts: u32) -> clang_tu {
-    var tu = clang_parse_once(name, text, args, opts);
+    val p = headers_in(args);
+    if (p == null) {
+        return clang_parse_once(name, text, args, opts, null);
+    }
+    var tu = clang_parse_once(name, text, args, opts, if (p->lost) p else null);
+    if (!tu.drop_unread() || p->lost) {
+        return tu;
+    }
     // a build running alongside may empty the cache of precompiled headers (save_headers), and each
-    // parse opens its own: those are made again
-    for (k) in 0..3 {
-        val p = lost_headers(args);
-        if (p == null || (tu.tu != null && tu.first_error() == null) || !save_headers(&*p)) {
+    // parse opens its own: clang gives no unit without them. They're made again (or that build has
+    // already), and when they still can't be read (a file others hold open on Windows, a full disk) the
+    // headers themselves are
+    for (k) in 0..2 {
+        if ((k == 1 || !std::fs::exists(p->path.as_str())) && !save_headers(&*p)) {
             break;
         }
-        tu = clang_parse_once(name, text, args, opts);
+        tu = clang_parse_once(name, text, args, opts, null);
+        if (!tu.drop_unread()) {
+            return tu;
+        }
     }
+    p->lost = true;
+    tu = clang_parse_once(name, text, args, opts, p);
+    tu.drop_unread();
     return tu;
 }
 
@@ -266,14 +294,15 @@ struct saved_headers {
     dir: std::string;
     text: std::string;
     args: std::vec<std::string>;
+    lost: bool = false; // the file can't be read, nor made again: they're read as text from then on
 }
 var saved_heads: std::vec<saved_headers> = {};
 
-// the precompiled headers args read, when their file is gone
-fn lost_headers(args: std::vec<str>&) -> saved_headers* {
+// the precompiled headers args read
+fn headers_in(args: std::vec<str>&) -> saved_headers* {
     for (h&) in saved_heads.items() {
         for (a) in args.items() {
-            if (a == h.path.as_str() && !std::fs::exists(a)) {
+            if (a == h.path.as_str()) {
                 return h;
             }
         }
@@ -281,7 +310,9 @@ fn lost_headers(args: std::vec<str>&) -> saved_headers* {
     return null;
 }
 
-fn clang_parse_once(name: str, text: str, args: std::vec<str>&, opts: u32) -> clang_tu {
+// one parse; with `heads`, the headers args have precompiled are read as text instead, at the start of
+// the main file
+fn clang_parse_once(name: str, text: str, args: std::vec<str>&, opts: u32, heads: saved_headers*) -> clang_tu {
     var owned: std::vec<std::string> = {};
     val res = clang_resource_dir();
     if (res) {
@@ -301,29 +332,95 @@ fn clang_parse_once(name: str, text: str, args: std::vec<str>&, opts: u32) -> cl
         put(&owned, copy *v);
     }
     for (a&) in args.items() {
-        put(&owned, S(*a));
+        if (heads == null || (*a != "-include-pch" && *a != heads->path.as_str())) {
+            put(&owned, S(*a));
+        }
     }
     var argv: std::vec<cstr?> = {};
     for (o&) in owned.items() {
         put(&argv, o.c_str());
     }
     var n = S(name);
-    var t = S(text);
+    var head: std::string = {};
+    var pch: std::string = {};
+    var how = opts;
+    if (heads != null) {
+        head = copy heads->text;
+        head.push('\n');
+        how |= 260; // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse: read once
+    } else {
+        val p = headers_in(args);
+        if (p != null) {
+            pch = copy p->path;
+            lose_headers(pch.as_str());
+        }
+    }
+    var t = copy head;
+    t.append(text);
     var file: clang::CXUnsavedFile = { Filename: n.c_str(), Contents: t.c_str(), Length: @cast<u32>(t.len()) };
     val index = clang::clang_createIndex(0, 0);
     var tu: clang::CXTranslationUnitImpl* = null;
-    val code = clang::clang_parseTranslationUnit2(index, n.c_str(), argv.ptr, @cast<i32>(argv.len), &file, 1, opts, &tu);
-    return { index: index, tu: tu, code: @cast<i32>(code) };
+    val code = clang::clang_parseTranslationUnit2(index, n.c_str(), argv.ptr, @cast<i32>(argv.len), &file, 1, how, &tu);
+    return { index: index, tu: tu, code: @cast<i32>(code), head: move head, pch: move pch };
+}
+
+// for Volt's tests: VOLT_TEST_LOSE_PCH=K removes the precompiled headers just before the K-th parse
+// that reads them, as another build could, and =K+ puts a file clang can't read there, then and before
+// each one after
+var pch_reads: usize = 0;
+fn lose_headers(path: str) -> void {
+    pch_reads += 1;
+    val want = std::process::env("VOLT_TEST_LOSE_PCH") ?? return;
+    val on = ends_with(want, "+");
+    var k: usize = 0;
+    for (c) in want {
+        k = if (c >= '0' && c <= '9') k * 10 + @cast<usize>(c - '0') else k;
+    }
+    if (pch_reads == k || (on && pch_reads > k)) {
+        std::eprintln("precompiled headers lost before parse {}", pch_reads);
+        std::fs::remove_file(path) catch |e| {};
+        if (on) {
+            std::fs::write_file(path, "") catch |e| {};
+        }
+    }
+}
+
+// takes the unit away when clang made one without a file it was to read: what it says of a class then
+// (no, it can't be made) isn't an answer
+attach fn drop_unread(this: clang_tu&) -> bool {
+    if (this.tu == null) {
+        return true;
+    }
+    var gone = false;
+    for (i) in 0..clang::clang_getNumDiagnostics(this.tu) {
+        val d = clang::clang_getDiagnostic(this.tu, i);
+        if (clang::clang_getDiagnosticSeverity(d) == 4) {
+            // (not those of the code: templates too deep, too many errors)
+            val what = cx_str(clang::clang_getDiagnosticSpelling(d));
+            gone = gone || ends_with(what.as_str(), "file not found") || contains(what.as_str(), "precompiled") || contains(what.as_str(), "PCH");
+        }
+        clang::clang_disposeDiagnostic(d);
+    }
+    if (gone) {
+        clang::clang_disposeTranslationUnit(this.tu);
+        this.tu = null;
+        this.code = 4;
+    }
+    return gone;
 }
 
 // the unit again with its main file now this text: one made with a precompiled preamble
 // (CXTranslationUnit_PrecompiledPreamble) reuses it while the leading #include lines stay the same;
 // false when clang couldn't
 attach fn reparse(this: clang_tu&, name: str, text: str) -> bool {
+    if (this.pch.len() > 0) {
+        lose_headers(this.pch.as_str());
+    }
     var n = S(name);
-    var t = S(text);
+    var t = copy this.head;
+    t.append(text);
     var file: clang::CXUnsavedFile = { Filename: n.c_str(), Contents: t.c_str(), Length: @cast<u32>(t.len()) };
-    return clang::clang_reparseTranslationUnit(this.tu, 1, &file, clang::clang_defaultReparseOptions(this.tu)) == 0;
+    return clang::clang_reparseTranslationUnit(this.tu, 1, &file, clang::clang_defaultReparseOptions(this.tu)) == 0 && !this.drop_unread();
 }
 
 // every error clang reported, each with its notes, one a line: in clang's words, with the place
@@ -361,15 +458,19 @@ attach fn error_lines(this: clang_tu&, main: str) -> std::vec<u32> {
     if (this.tu == null) {
         return out;
     }
+    var before: u32 = 0;
+    for (c) in this.head.as_str() {
+        before += if (c == '\n') 1 else 0;
+    }
     val n = clang::clang_getNumDiagnostics(this.tu);
     for (i) in 0..n {
         val d = clang::clang_getDiagnostic(this.tu, i);
         if (clang::clang_getDiagnosticSeverity(d) >= 3) {
-            put_main_line(&out, d, main);
+            put_main_line(&out, d, main, before);
             val notes = clang::clang_getChildDiagnostics(d);
             for (j) in 0..clang::clang_getNumDiagnosticsInSet(notes) {
                 val note = clang::clang_getDiagnosticInSet(notes, j);
-                put_main_line(&out, note, main);
+                put_main_line(&out, note, main, before);
                 clang::clang_disposeDiagnostic(note);
             }
         }
@@ -378,12 +479,12 @@ attach fn error_lines(this: clang_tu&, main: str) -> std::vec<u32> {
     return out;
 }
 
-fn put_main_line(out: std::vec<u32>&, d: clang::CXDiagnostic, main: str) -> void {
+fn put_main_line(out: std::vec<u32>&, d: clang::CXDiagnostic, main: str, before: u32) -> void {
     var f: clang::CXFile = null;
     var line: u32 = 0;
     clang::clang_getExpansionLocation(clang::clang_getDiagnosticLocation(d), &f, &line, null, null);
-    if (f != null && ends_with(cx_str(clang::clang_getFileName(f)).as_str(), main)) {
-        put(out, line);
+    if (f != null && ends_with(cx_str(clang::clang_getFileName(f)).as_str(), main) && line > before) {
+        put(out, line - before);
     }
 }
 
@@ -468,8 +569,14 @@ fn cx_str(s: clang::CXString) -> std::string {
     return out;
 }
 
+// a declaration's name; none for one without (newer libclang spells those "(unnamed struct at FILE:4:3)",
+// "(anonymous namespace)")
 fn cursor_name(c: clang::CXCursor) -> std::string {
-    return cx_str(clang::clang_getCursorSpelling(c));
+    val name = cx_str(clang::clang_getCursorSpelling(c));
+    if (starts_with(name.as_str(), "(")) {
+        return S("");
+    }
+    return name;
 }
 
 // a declaration's unified symbol resolution: the same for it across parses and redeclarations
@@ -517,6 +624,22 @@ attach fn included_files(this: clang_tu&) -> std::vec<std::string> {
         clang::clang_getInclusions(this.tu, volt_clang_inclusion, @cast<void*>(&out));
     }
     return out;
+}
+
+// the visitor behind read_files: a line for each file into the string `data` points to
+extern "C" fn volt_clang_read_file(f: clang::CXFile, stack: clang::CXSourceLocation*, n: u32, data: void*) -> void {
+    val out = @cast<std::string*>(data);
+    out->append(cx_str(clang::clang_getFileName(f)).as_str());
+    out->push('\n');
+}
+
+// every file the translation unit read, however deep, a line each
+attach fn read_files(this: clang_tu&) -> std::string {
+    var out: std::string = {};
+    if (this.tu != null) {
+        clang::clang_getInclusions(this.tu, volt_clang_read_file, @cast<void*>(&out));
+    }
+    return copy out;
 }
 
 struct user_files {

@@ -33,5 +33,6 @@ of `voltc/src` and std, and keeps it). That holds as long as `voltc/src`, and th
 uses, are written in what stage 0 compiles: a feature added since stays out of them. The tests
 build stage1 with stage 0 whenever `voltc/src` or std changes, so code stage 0 can't compile fails
 there first. The site's generator (`site/gen`) is under the same rule, since the Pages workflow
-builds it with stage 0. A builtin attribute std puts on its own declarations is the one change
-stage 0 still takes: it has to know the name to accept it (and ignores it), as with `@invalidates`.
+builds it with stage 0. Stage 0 still takes two changes. One is the name of a builtin attribute std
+puts on its own declarations, which it has to know to accept (and ignores), as with `@invalidates`.
+The other is a fix to code it already compiles, when the C it writes is wrong on some system.

@@ -34,7 +34,8 @@ namespace time {
         ns: i64; // nanoseconds since some fixed point (boot, usually)
     }
 
-    // C's struct timespec: seconds and nanoseconds, two 64-bit fields on 64-bit systems
+    // C's struct timespec: seconds and nanoseconds, two 64-bit fields on 64-bit systems (and in the
+    // kernel's calls on 32-bit Linux, which std uses there: see platform::syscall)
     public struct timespec {
         sec: i64;
         nsec: i64;
@@ -68,7 +69,9 @@ namespace time {
     // without an OS, a program that reads the clock doesn't link, as with any missing C function)
     fn clock(id: i32) -> i64 {
         var t: timespec = { sec: 0, nsec: 0 };
-        comptime if (!@cfg("os", "windows")) {
+        comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+            platform::syscall(403, id, @cast<void*>(&t)); // clock_gettime64
+        } else if (!@cfg("os", "windows")) {
             clock_gettime(id, &t);
         }
         return t.sec * 1000000000 + t.nsec;
@@ -88,6 +91,16 @@ namespace time {
             return (@cast<i64>(ticks) - 116444736000000000) * 100;
         } else {
             return clock(0); // CLOCK_REALTIME, 0 everywhere
+        }
+    }
+
+    fn c_sleep(want: timespec*, left: timespec*) -> i32 {
+        comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+            return @cast<i32>(platform::syscall(407, 1, 0, @cast<void*>(want), @cast<void*>(left))); // clock_nanosleep_time64, CLOCK_MONOTONIC
+        } else if (@cfg("os", "windows")) {
+            return 0; // (sleep has Windows' own)
+        } else {
+            return nanosleep(want, left);
         }
     }
 
@@ -113,7 +126,7 @@ namespace time {
             var want: timespec = { sec: d.ns / 1000000000, nsec: d.ns % 1000000000 };
             var left: timespec = { sec: 0, nsec: 0 };
             // interrupted by a signal (EINTR): sleep what's left
-            while (nanosleep(&want, &left) != 0 && platform::interrupted()) {
+            while (c_sleep(&want, &left) != 0 && platform::interrupted()) {
                 want = left;
             }
         }

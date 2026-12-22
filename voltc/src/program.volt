@@ -177,7 +177,8 @@ attach fn check_uses(this: checker&) -> void {
 // trait's fns and a block's aren't looked at: two traits may each give a type a fn of one name)
 attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
     val f = this.fn_decl_of(d) ?? return;
-    if (this.dl(d).parent != null) {
+    // (one whose C++ calls clang works out where they're made has no signature of its own)
+    if (this.dl(d).parent != null || this.cpp_call_attr(d) != null) {
         return;
     }
     var same: std::vec<u32> = {};
@@ -186,17 +187,18 @@ attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
     } else {
         same = this.named(&this.ns(this.dl(d).ns).names, f.name);
     }
+    val of = this.static_of(d) ?? NO_TY;
     for (o) in same.items() {
         if (o >= d || this.dl(o).ns != this.dl(d).ns || this.dl(o).parent != null) {
             continue;
         }
         val g = this.fn_decl_of(o) ?? continue;
-        if (g.body == null || g.spec != null || g.is_comptime || g.is_export || g.params.len != f.params.len || this.fn_generics(o).len > 0) {
+        // (a method and a fn, or static fns of two types, are called in ways that tell them apart)
+        if (g.is_attach != f.is_attach || (this.static_of(o) ?? NO_TY) != of || this.cpp_call_attr(o) != null || g.body == null || g.spec != null || g.is_comptime || g.is_export || g.params.len != f.params.len || this.fn_generics(o).len > 0) {
             continue;
         }
         val j = this.fn_inst(o, {}, this.item_of(o).span) catch |e| { continue; }; // (said already)
-        // (a static fn's receiver isn't among its parameters)
-        var eq = this.fi(i).ret == this.fi(j).ret && (this.static_of(d) ?? NO_TY) == (this.static_of(o) ?? NO_TY);
+        var eq = this.fi(i).ret == this.fi(j).ret;
         for (k) in 0..this.fi(i).params.len {
             eq = eq && k < this.fi(j).params.len && this.fi(i).params.at(k).ty == this.fi(j).params.at(k).ty;
         }

@@ -370,6 +370,7 @@ fn digit_value(c: u8) -> u32 {
 }
 
 extern "C" fn strtod(s: cstr, end: void*) -> f64;
+extern "C" fn strtof(s: cstr, end: void*) -> f32;
 
 // reads an int or float literal at src[*ip] and moves *ip past it. Takes 0x/0b/0o prefixes and drops `_`;
 // with int_only (right after a `.`) it never reads a fraction or exponent. start is where the literal
