@@ -32,7 +32,7 @@ public:
 typedef enum { RED, GREEN = 4 } color;
 inline color next(color c) { return c == RED ? GREEN : RED; }
 // names something else has: a struct's, a macro's, and two that are one in Volt
-struct stat { int size; };
-enum { stat = 5, val, val_ };
+struct tally { int size; };
+enum { tally = 5, val, val_ };
 enum { twice = 2, thrice };
 #define twice(x) ((x) * 2)
