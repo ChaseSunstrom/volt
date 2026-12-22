@@ -548,16 +548,19 @@ fn bindings_names() {
     let want = "1 1 1\ntrue 4 é\n3 3 7\n0\n";
     bindings("python", "names.py");
     bindings("pyi", "names.pyi");
-    write("use.py", "import names\nwith names.session('é') as s:\n    print(names.names_live(), s.close_(), s.token().close() or names.names_live())\n    print(str(s.in_(1)).lower(), s.self(), s.toString())\nprint(names.len_('one'), names.print(2), names.enumerate_(5))\nassert names.names_say('len') == 'len' and names.names_list([1, 2]) == [1, 2]\nassert names.names_event(names.event(at=5, kind=names.lambda_.on)).at == 5\nassert names.names_huge(names.huge.most) == names.huge.most and names.names_huge(None) is None\nprint(names.names_live())\n");
+    write("use.py", "import names\nwith names.session('é') as s:\n    print(names.names_live(), s.close_(), s.token().close() or names.names_live())\n    print(str(s.in_(1)).lower(), s.self(), s.toString())\nprint(names.len_('one'), names.print(2), names.enumerate_(5))\nassert names.names_say('len') == 'len' and names.names_list([1, 2]) == [1, 2]\nassert names.names_event(names.event(at=5, kind=names.lambda_.on)).at == 5\nassert names.names_huge(names.huge.most) == names.huge.most and names.names_huge(None) is None\nwith names.session('x') as s, s.client() as c:\n    assert (c.close__(), c.close_(), c.from__(), c.from_(), c.int(5), c.str('y')) == (1, 2, 3, 4, 5, 'y')\nprint(names.names_live())\n");
     assert_eq!(at("", Path::new("python3"), &["-W", "error", "use.py"]), want, "Python");
     at("", Path::new("python3"), &["-c", "import ast; ast.parse(open('names.pyi', encoding='utf-8').read())"]);
+    if let Some(mypy) = tool("mypy", "--version") {
+        at("", &mypy, &["names.pyi"]);
+    }
     match node_include() {
         Some(inc) => {
             bindings("node", "names_node.c");
             bindings("js", "names.js");
             bindings("ts", "names.d.ts");
             ok(run(Command::new("cc").args(["-shared", "-fPIC", "-Wall", "-Werror", "-I", &inc]).args(MODULE_FLAGS).arg(e.dir.join("names_node.c")).args(["-L", &dir, "-lnames", &format!("-Wl,-rpath,{dir}"), "-o"]).arg(e.dir.join("names.node"))), "cc names_node.c");
-            write("use.js", "const n = require('./names.js');\nconst s = new n.session('é');\nconsole.log(n.names_live(), s.close_(), (s.token().close(), n.names_live()));\nconsole.log(s.in(1), s.self(), s.toString());\nconsole.log(Number(n.len('one')), n.print(2), n.enumerate(5));\nif (n.names_level(n.level.low, n.mode.write) !== n.level.high || n.names_huge(null) !== null) throw 1;\nif (n.names_huge(n.huge.most) !== n.huge.most || n.names_least(n.least.min) !== n.least.min || n.names_small(n.small.below) !== -1) throw 2;\ns.close();\nconsole.log(n.names_live());\n");
+            write("use.js", "const n = require('./names.js');\nconst s = new n.session('é');\nconsole.log(n.names_live(), s.close_(), (s.token().close(), n.names_live()));\nconsole.log(s.in(1), s.self(), s.toString());\nconsole.log(Number(n.len('one')), n.print(2), n.enumerate(5));\nif (n.names_level(n.level.low, n.mode.write) !== n.level.high || n.names_huge(null) !== null) throw 1;\nif (n.names_huge(n.huge.most) !== n.huge.most || n.names_least(n.least.min) !== n.least.min || n.names_small(n.small.below) !== -1) throw 2;\nconst c = s.client();\nif (c.close__() !== 1 || c.close_() !== 2) throw 3;\nc.close();\ns.close();\nconsole.log(n.names_live());\n");
             assert_eq!(at("", Path::new("node"), &["use.js"]), want, "JavaScript");
             if let Some(tsc) = tool("tsc", "--version") {
                 at("", &tsc, &["--noEmit", "--strict", "--target", "esnext", "--module", "nodenext", "--types", "", "names.d.ts"]);
@@ -687,7 +690,7 @@ fn bindings_header_layouts() {
     assert!(h.contains("take(hl_c_holder h)") && h.contains("void *p;"), "{h}");
 }
 
-const SHAPES_OUT: &str = "biggest 9 1.5\naccount bea 300\nvisit 301 get 301\nclosed 301 1\ncircle of area 3\ncircle gone\ngrown 27\nsquare 9 square of area 9\nhey!\ntry 4 OVERDRAWN\nopened 25\nclosed 2\n42 hello, volt\nowners 2 ann bobby\nrichest 9 after 6 10\nopened 2 dee\nroster ann bo ann bo ann! bo!\nor ann! bo! ann! bo! OVERDRAWN OVERDRAWN\nsquares 4 16 sum 30\njoined a-b-c total 3\nhello, ann; hello, nobody\nnick 1 ann 0\nopen_if 1 1\nclose_if 0 -1\nclose_all 2\nsome 2\nrows 6\narrays 12 13 11 2.5 1.5 2 3 4\ntagged 41 5 20 7 8 127\nlists closed 7\ncircle gone\n";
+const SHAPES_OUT: &str = "biggest 9 1.5\naccount bea 300\nvisit 301 get 301\nclosed 301 1\ncircle of area 3\ncircle gone\ngrown 27\nsquare 9 square of area 9\nhey!\ntry 4 OVERDRAWN\nopened 25\nclosed 2\n42 hello, volt\nowners 2 ann bobby\nrichest 9 after 6 10\nopened 2 dee\nroster ann bo ann bo ann! bo!\nor ann! bo! ann! bo! OVERDRAWN OVERDRAWN\nsquares 4 16 sum 30\njoined a-b-c total 3\nhello, ann; hello, nobody\nnick 1 ann 0\nopen_if 1 1\nclose_if 0 -1\nclose_all 2\nsome 2\nstop pier 7 1 total 16\nrows 6\narrays 12 13 11 2.5 1.5 2 3 4\ntagged 41 5 20 7 8 127\nlists closed 7\ncircle gone\n";
 
 #[test]
 fn bindings_shapes() {

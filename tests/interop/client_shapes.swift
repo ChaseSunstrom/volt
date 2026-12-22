@@ -97,6 +97,10 @@ func lists() {
     print("close_all", close_all(ab))
     var some: [Int64?] = [1, nil, 3]
     print("some", count_some(&some))
+    let pier = stop(name: "pier", at: 4)
+    let next = stop_after(pier, 3)!
+    var stops: [stop?] = [pier, nil, pier]
+    print("stop", next.name, next.at, stop_after(nil, 3) == nil ? 1 : 0, "total", stops_total(&stops))
     var rows: [[Int64]] = [[1, 2], [3]]
     print("rows", total_rows(&rows))
     let rot = rotated([11, 12, 13]), sw = swapped([1.5, 2.5]), bu = bumped([1, 2, 3])

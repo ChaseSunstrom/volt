@@ -73,6 +73,9 @@ static void lists() {
     std::printf("close_all %lld\n", (long long)shapelib::close_all(std::move(ab)));
     std::vector<shapelib::opt_i64> some{{1, true}, {0, false}, {3, true}};
     std::printf("some %lld\n", (long long)shapelib::count_some(some));
+    auto next = shapelib::stop_after(shapelib::stop{"pier", 4}, 3).value();
+    std::vector<shapelib::opt_stop> stops{{{"pier", 4}, true}, {{}, false}, {{"pier", 4}, true}};
+    std::printf("stop %s %d %d total %lld\n", std::string(next.name.view()).c_str(), next.at, !shapelib::stop_after(std::nullopt, 3), (long long)shapelib::stops_total(stops));
     std::vector<int64_t> r1{1, 2}, r2{3};
     shapelib::slice_i64 rr[] = {r1, r2};
     std::printf("rows %lld\n", (long long)shapelib::total_rows(rr));
