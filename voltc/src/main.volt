@@ -141,8 +141,9 @@ var json_errors: bool = false;
 fn die(msg: std::string) -> never {
     if (json_errors) {
         val none: std::vec<source_file> = {};
+        var mark: line_mark = {};
         val d: diag = { span: NO_SPAN, msg: move msg };
-        std::eprintln("{}", render_json(&none, &d));
+        std::eprintln("{}", render_json(&none, &mark, &d));
     } else {
         std::eprintln("voltc: {}", msg);
     }

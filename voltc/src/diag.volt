@@ -53,16 +53,67 @@ fn byte_col(text: str, at0: usize) -> usize {
     return at - i;
 }
 
-// line n (1-based) of a text, without its line break
-fn text_line(text: str, n: usize) -> str {
-    var line: usize = 1;
-    var i: usize = 0;
-    while (i < text.len && line < n) {
-        if (text[i] == '\n') {
-            line += 1;
-        }
+// a line of one of the files, found while showing a report: where it starts and which it is (1-based).
+// Diagnostics come in source order, so the next place is looked for from the last one: from the file's
+// top each time, a report took the square of its length
+struct line_mark {
+    file: u32 = 0;
+    lo: usize = 0;
+    line: usize = 1;
+}
+
+// go one line down (false at the last one), or up
+attach fn down(this: line_mark&, text: str) -> bool {
+    var i = this.lo;
+    while (i < text.len && text[i] != '\n') {
         i += 1;
     }
+    if (i >= text.len) {
+        return false;
+    }
+    this.lo = i + 1;
+    this.line += 1;
+    return true;
+}
+
+attach fn up(this: line_mark&, text: str) -> void {
+    var i = this.lo - 1; // its '\n'
+    while (i > 0 && text[i - 1] != '\n') {
+        i -= 1;
+    }
+    this.lo = i;
+    this.line -= 1;
+}
+
+// the 1-based line and column (in characters, a tab is one) of byte offset at in a file
+attach fn place(this: line_mark&, files: std::vec<source_file>&, file: u32, at0: u32) -> (line: usize, col: usize) {
+    val text = files.at(@cast<usize>(file)).text;
+    if (this.file != file) {
+        *this = { file: file };
+    }
+    val at = if (@cast<usize>(at0) < text.len) @cast<usize>(at0) else text.len;
+    while (this.lo > at) {
+        this.up(text);
+    }
+    var next = *this;
+    while (next.down(text) && next.lo <= at) {
+        *this = next;
+    }
+    return { line: this.line, col: text_pos(text[this.lo..], at - this.lo).col };
+}
+
+// line n (1-based, one that place gave) of a file, without its line break
+attach fn text_line(this: line_mark&, files: std::vec<source_file>&, file: u32, n: usize) -> str {
+    val text = files.at(@cast<usize>(file)).text;
+    if (this.file != file) {
+        *this = { file: file };
+    }
+    while (this.line > n) {
+        this.up(text);
+    }
+    while (this.line < n && this.down(text)) {
+    }
+    val i = this.lo;
     var j = i;
     while (j < text.len && text[j] != '\n') {
         j += 1;
@@ -178,10 +229,9 @@ fn paint(out: std::string&, color: bool, style: str, part: str) -> void {
 }
 
 // `file:line:col` of a span's start
-fn span_loc(files: std::vec<source_file>&, sp: span) -> std::string {
-    val f = files.at(@cast<usize>(sp.file));
-    val p = text_pos(f.text, @cast<usize>(sp.lo));
-    var s = S(f.name);
+fn span_loc(files: std::vec<source_file>&, mark: line_mark&, sp: span) -> std::string {
+    val p = mark.place(files, sp.file, sp.lo);
+    var s = S(files.at(@cast<usize>(sp.file)).name);
     s.push(':');
     s.append_uint(@cast<u64>(p.line));
     s.push(':');
@@ -207,7 +257,7 @@ struct mark_row {
 
 // the human format: the message, then per file the source lines with their underlines, then the
 // help lines
-fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::string {
+fn render_human(files: std::vec<source_file>&, mark: line_mark&, d: diag&, color: bool) -> std::string {
     var tone = RED;
     if (d.warning) {
         tone = YELLOW;
@@ -251,7 +301,7 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
     var w: usize = 1;
     var first_w = true;
     for (s&) in spans.items() {
-        val n = digits(text_pos(files.at(@cast<usize>(s.file)).text, @cast<usize>(s.lo)).line);
+        val n = digits(mark.place(files, s.file, s.lo).line);
         if (first_w || n > w) {
             w = n;
             first_w = false;
@@ -275,7 +325,7 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
         out.append(pad.as_str());
         paint(&out, color, BLUE, "┌─");
         out.push(' ');
-        out.append(span_loc(files, *spans.at(first)).as_str());
+        out.append(span_loc(files, mark, *spans.at(first)).as_str());
         out.push('\n');
         out.append(pad.as_str());
         paint(&out, color, BLUE, "│");
@@ -288,8 +338,8 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
             }
             val lo = @cast<usize>(s.lo);
             val hi = @cast<usize>(s.hi);
-            val p0 = text_pos(text, lo);
-            val line_text = text_line(text, p0.line);
+            val p0 = mark.place(files, f, s.lo);
+            val line_text = mark.text_line(files, f, p0.line);
             val line_start = lo - byte_col(text, lo);
             var a = lo - line_start;
             if (a > line_text.len) {
@@ -297,7 +347,7 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
             }
             val start = width(line_text[0..a]);
             var end = width(line_text);
-            if (text_pos(text, hi).line == p0.line) {
+            if (mark.place(files, f, s.hi).line == p0.line) {
                 var b = hi - line_start;
                 if (b > line_text.len) {
                     b = line_text.len;
@@ -338,7 +388,7 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
                 paint(&out, color, BLUE, num_s.as_str());
                 out.push(' ');
                 paint(&out, color, BLUE, "│");
-                val line = text_line(text, r.line);
+                val line = mark.text_line(files, f, r.line);
                 // (the line's first row starts leftmost)
                 from = if (r.start > LINE_MAX / 2 && width(line) > LINE_MAX) r.start - LINE_MAX / 4 else 0;
                 out.push(' ');
@@ -437,10 +487,10 @@ fn json_str(out: std::string&, s: str) -> void {
 }
 
 // "file":..,"line":..,"column":..,"end_line":..,"end_column":..
-fn json_place(out: std::string&, files: std::vec<source_file>&, s: span) -> void {
+fn json_place(out: std::string&, files: std::vec<source_file>&, mark: line_mark&, s: span) -> void {
     val f = files.at(@cast<usize>(s.file));
-    val a = text_pos(f.text, @cast<usize>(s.lo));
-    val b = text_pos(f.text, @cast<usize>(s.hi));
+    val a = mark.place(files, s.file, s.lo);
+    val b = mark.place(files, s.file, s.hi);
     out.append("\"file\":");
     json_str(out, f.name);
     out.append(",\"line\":");
@@ -453,14 +503,14 @@ fn json_place(out: std::string&, files: std::vec<source_file>&, s: span) -> void
     out.append_uint(@cast<u64>(b.col));
 }
 
-fn render_json(files: std::vec<source_file>&, d: diag&) -> std::string {
+fn render_json(files: std::vec<source_file>&, mark: line_mark&, d: diag&) -> std::string {
     var out = S("{\"severity\":\"");
     out.append(kind_of_diag(d));
     out.append("\",\"message\":");
     json_str(&out, d.msg.as_str());
     out.push(',');
     if (!same_span(d.span, NO_SPAN)) {
-        json_place(&out, files, d.span);
+        json_place(&out, files, mark, d.span);
         out.push(',');
     }
     out.append("\"labels\":[");
@@ -469,7 +519,7 @@ fn render_json(files: std::vec<source_file>&, d: diag&) -> std::string {
             out.push(',');
         }
         out.push('{');
-        json_place(&out, files, d.labels.at(i).span);
+        json_place(&out, files, mark, d.labels.at(i).span);
         out.append(",\"message\":");
         json_str(&out, d.labels.at(i).msg.as_str());
         out.push('}');
@@ -485,14 +535,14 @@ fn render_json(files: std::vec<source_file>&, d: diag&) -> std::string {
     return out;
 }
 
-fn render_diag(files: std::vec<source_file>&, d: diag&, format: u8, color: bool) -> std::string {
+fn render_diag(files: std::vec<source_file>&, mark: line_mark&, d: diag&, format: u8, color: bool) -> std::string {
     if (format == FORMAT_JSON) {
-        return render_json(files, d);
+        return render_json(files, mark, d);
     }
     if (format == FORMAT_SHORT) {
         var s: std::string = {};
         if (!same_span(d.span, NO_SPAN)) {
-            s.append(span_loc(files, d.span).as_str());
+            s.append(span_loc(files, mark, d.span).as_str());
             s.append(": ");
         }
         s.append(kind_of_diag(d));
@@ -500,13 +550,14 @@ fn render_diag(files: std::vec<source_file>&, d: diag&, format: u8, color: bool)
         s.append(d.msg.as_str());
         return s;
     }
-    return render_human(files, d, color);
+    return render_human(files, mark, d, color);
 }
 
 // every diagnostic of a run, in order, up to `limit` errors (0: no limit), then (human format,
 // several errors) how many there were
 fn report(files: std::vec<source_file>&, diags: std::vec<diag>&, format: u8, color: bool, limit: usize) -> std::string {
     var out: std::string = {};
+    var mark: line_mark = {};
     var errors: usize = 0;
     var shown: usize = 0;
     for (d&) in diags.items() {
@@ -520,7 +571,7 @@ fn report(files: std::vec<source_file>&, diags: std::vec<diag>&, format: u8, col
         if (out.len() > 0 && format == FORMAT_HUMAN) {
             out.push('\n');
         }
-        out.append(render_diag(files, d, format, color).as_str());
+        out.append(render_diag(files, &mark, d, format, color).as_str());
         out.push('\n');
     }
     if (errors > 1 && format == FORMAT_HUMAN) {

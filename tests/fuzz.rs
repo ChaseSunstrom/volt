@@ -188,6 +188,8 @@ fn checker_survives_extremes() {
     sources.push(("a 1 MB line".into(), format!("fn main() -> void {{ var x = 0; {}}}\n", "x = 1; ".repeat(150_000)).into_bytes(), ""));
     sources.push(("a 100 KB number".into(), format!("fn main() -> void {{ val x = {}; }}\n", "9".repeat(100_000)).into_bytes(), "too big"));
     sources.push(("many errors".into(), "fn f( -> void { }\n".repeat(20_000).into_bytes(), "aborting due to"));
+    let never_changed: String = (0..20_000).map(|i| format!("fn f{i}(var x: i32) -> i32 {{ return x; }}\n")).collect();
+    sources.push(("many warnings".into(), (never_changed + "fn main() -> void { }\n").into_bytes(), "warning"));
     sources.push(("NULs".into(), vec![0; 1000], "0x00"));
     sources.push(("Latin-1".into(), b"fn main() -> void { val x = \xe9; }\n".to_vec(), "isn't"));
     sources.push(("UTF-16".into(), b"\xff\xfef\0n\0 \0".to_vec(), "UTF-16"));
@@ -203,8 +205,9 @@ fn checker_survives_extremes() {
         std::fs::write(&f, text).unwrap();
         let o = common::run_for(Command::new(common::voltc()).arg("check").arg(&f).arg("--std").arg(Path::new(ROOT).join("std")), 60);
         let err = String::from_utf8_lossy(&o.stderr);
-        // (one asked nothing of may still have errors: most shapes aren't a program that makes sense)
-        if !matches!(o.code, Some(0) | Some(1)) || !err.contains(want) || (want.is_empty() && err.contains("nests more than")) || err.len() > 20_000 {
+        // (one asked nothing of may still have errors: most shapes aren't a program that makes sense. And
+        // errors are cut off at --error-limit, warnings aren't)
+        if !matches!(o.code, Some(0) | Some(1)) || !err.contains(want) || (want.is_empty() && err.contains("nests more than")) || (err.len() > 20_000 && *want != "warning") {
             let how = if o.timed_out { "takes over a minute".to_string() } else { format!("exits {:?}, {} bytes of errors", o.code, err.len()) };
             bad.push(format!("{what} ({}) {how}: {}", f.display(), err.chars().take(300).collect::<String>()));
         } else {
