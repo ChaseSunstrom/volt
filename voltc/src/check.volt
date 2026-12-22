@@ -1252,6 +1252,9 @@ attach fn lookup_path_ns(this: checker&, ns: u32, p: path&) -> found? {
                 } else if (i == 1) {
                     next = this.with_uses(next, ns, p.segs.at(0).name, seg);
                 }
+                if (i + 2 == p.segs.len) {
+                    next = this.consts_of(next, n, seg, p.last());
+                }
             },
             default => {},
         }
@@ -1260,10 +1263,44 @@ attach fn lookup_path_ns(this: checker&, ns: u32, p: path&) -> found? {
     return f;
 }
 
+// what namespace n has as `name`, for a path that goes on to `last`: when it's a type and a namespace
+// of its name beside it has a val `last` (which is no variant of the type), that namespace. So a
+// type's constants can be written type::NAME, as C++'s enum { N = 4 }; in a struct s is s::N
+attach fn consts_of(this: checker&, at: found?, n: u32, name: str, last: str) -> found? {
+    val f = at ?? return null;
+    val c = this.ns(n).children.get(name) ?? return f;
+    match (f) {
+        .DECLS(ds) => {
+            for (d&) in this.list(ds).items() {
+                match (this.item_of(*d).kind) {
+                    .ENUM(x) => {
+                        for (v&) in x.variants.items() {
+                            if (v.name == last) {
+                                return f;
+                            }
+                        }
+                    },
+                    default => {},
+                }
+            }
+        },
+        default => { return f; },
+    }
+    match (this.ns_member(*c, last, false) ?? return f) {
+        .DECLS(l) => {
+            match (this.item_of(*this.list(l).at(0)).kind) {
+                .GLOBAL(g) => { return found::NS(*c); },
+                default => { return f; },
+            }
+        },
+        default => { return f; },
+    }
+}
+
 // A path through the name of functions or types (ds) leads nowhere from them, but the namespace they
 // are in can have their name (`use { "greet.py" } as greet;`, with a def greet): greet::item in it is
 // the namespace's. Only a type's own names (its variants, attached fns) come first: x::y is the
-// namespace's when that y is a type and the type has no variant y
+// namespace's when that y is a type or a val and the type has no variant y
 attach fn around(this: checker&, ns: u32, p: path&, ds: u32) -> found? {
     var types = false;
     for (d&) in this.list(ds).items() {
@@ -1296,6 +1333,7 @@ attach fn around(this: checker&, ns: u32, p: path&, ds: u32) -> found? {
                             .ENUM(e) => { return found::NS(*c); },
                             .TRAIT(n, fs) => { return found::NS(*c); },
                             .ALIAS(n, t) => { return found::NS(*c); },
+                            .GLOBAL(g) => { return found::NS(*c); },
                             default => {},
                         }
                     }

@@ -57,6 +57,7 @@ fn main() -> void {
 | enum, enum class | enums with the same values and tag type (an unscoped enum's names are also constants beside it: `ns::ONE`); a name repeating an earlier one's value is a constant, not a variant (`ns::LAST`, or `ns::color_last` for an `enum class color`) |
 | a trivially copyable class or struct | a struct with C++'s size and layout: public fields by name (arrays too), the rest as padding |
 | any other class, and one with virtual methods | a [handle](#classes-held-by-handle) to an object C++ allocates |
+| an unnamed enum (`enum { LIMIT = 12 };`) | an integer constant per name, `ns::LIMIT`, of the type [C's import](/volt/interop/c/) gives it; one inside a class is `ns::ring::N`. A name something else in the header has (a struct, a macro) is left out |
 | a class or enum inside a class (`Outer::Inner`) | `Outer_Inner`, beside `Outer` (an unscoped enum's names stay in it: `Outer_Mode::Low`) |
 | constructors | `T::new(...)`, one per overload (a default argument adds an overload without it); `T::new()` for a class that declares none, when it can be made from nothing |
 | destructor, copy constructor | a `delete` hook (only when the class needs one) and a `copy` hook |

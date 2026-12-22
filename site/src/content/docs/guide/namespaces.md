@@ -36,6 +36,9 @@ fn main() -> void {
 Inside a namespace, its own names (and those of the namespaces around it) are reachable without a
 prefix.
 
+A namespace can have the name of a type beside it. Its `val`s are then the type's constants:
+`ring::SIZE`, with a `struct ring` and a `namespace ring { val SIZE: i32 = 4; }`.
+
 ## use
 
 `use a::b::c;` makes `c`'s members reachable through the first namespace of the path, `a`: so
