@@ -9404,6 +9404,13 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
         val a = g.param(pt, an.as_str(), j, &none);
         if (a == null && why == null) {
             why = fmt("{} has no Volt form yet", type_spelling(pt));
+            val hc = g.handle_of(pt);
+            if (hc) {
+                val tr = g.traits.get(hc.as_str());
+                if (tr != null && !tr->copyable && !tr->movable) {
+                    why = fmt("{} can't be copied or moved, so it isn't passed by value: pass a reference to it (&x)", type_spelling(pt));
+                }
+            }
         }
         if (a) {
             if (j > 0) {
