@@ -86,6 +86,33 @@ fn spec_sketch_parses() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// voltc parse --sexp prints the syntax tree of every program the goldens run, which between them use
+/// the whole grammar: an item a line, its brackets closed
+#[test]
+fn parse_prints_every_tree() {
+    let bin = common::voltc();
+    for f in files("tests/run").into_iter().chain(files("examples")) {
+        let out = Command::new(&bin).arg("parse").arg(&f).arg("--sexp").output().unwrap();
+        assert!(out.status.success(), "{}: {}", f.display(), String::from_utf8_lossy(&out.stderr));
+        let tree = String::from_utf8_lossy(&out.stdout);
+        // brackets outside "..." strings
+        let (mut depth, mut quoted, mut chars) = (0, false, tree.chars());
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if quoted => {
+                    chars.next();
+                }
+                '"' => quoted = !quoted,
+                '(' | '[' if !quoted => depth += 1,
+                ')' | ']' if !quoted => depth -= 1,
+                _ => {}
+            }
+        }
+        // (a program that only names another in its flags has none)
+        assert!((tree.starts_with('(') || tree.is_empty()) && depth == 0 && !quoted, "{}: the tree isn't whole ({depth} brackets left open):\n{tree}", f.display());
+    }
+}
+
 /// programs the LLVM backend can't lower (tests/llvm/c_partial_*.volt: a C struct only C can pass by
 /// value, through a C function pointer or a Volt fn handed to C) build through C by default, with a
 /// note naming the line, and print what they expect. They live outside tests/run, which bolt's

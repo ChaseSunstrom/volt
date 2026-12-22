@@ -20,8 +20,15 @@ if [ "$3" = detail ]; then
 fi
 # every run: how many tests passed, failed and were ignored in all, to compare systems (a system
 # that skips more than Linux does shows it here)
-total() { grep -aoE "[0-9]+ $1" "$log" | awk '{ n += $1 } END { print n + 0 }'; }
+total() { grep -a '^test result: ' "$log" | grep -oE "[0-9]+ $1" | awk '{ n += $1 } END { print n + 0 }'; }
 note notice tests "$(total passed) passed, $(total failed) failed, $(total ignored) ignored"
+# what the tests left out, by their own notes (cargo test -- --show-output prints a passing test's): a
+# toolchain this system doesn't have
+left=$(grep -aE '(^|: )skipp(ed|ing) |skipped \(no toolchain\) \["' "$log" | grep -av '^test ' | sed 's/.*; skipped (no toolchain)/no toolchain for the examples/' | sort -u | cut -c1-200 | head -c 3800 | oneline)
+[ -n "$left" ] && note notice "not tested here" "$left"
+# failures the tests know of and let pass (tests/common's known_failure)
+known=$(grep -a '^known failure: ' "$log" | sort -u | cut -c1-300 | head -10 | sed 's/^known failure: //' | oneline)
+[ -n "$known" ] && note warning "known failures" "$known"
 [ "${2:-failure}" = success ] && exit 0
 # tests cargo said had been running for over 60 seconds and that never reported: where a job killed at
 # its time limit was stuck (listed whatever the status, since a cancelled job's status isn't failure)
