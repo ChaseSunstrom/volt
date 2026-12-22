@@ -3396,3 +3396,13 @@ fn cpp_matrix() {
         assert_eq!(ok(e.voltc(&["run", "cpp_matrix.volt", "--backend", backend]), "voltc run cpp_matrix.volt"), "2 3 6 3\n3 2 5\n5\n3 3\n", "{backend}");
     }
 }
+
+#[test]
+fn cpp_derive7() {
+    // virtual methods called name and drop, which the fns the import makes a subclass from were
+    // called too ("'part_volt_name' is overloaded")
+    let e = Env::new("cpp-derive7");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_derive7.volt", "--backend", backend]), "voltc run cpp_derive7.volt"), "bolt 21 7\npart 3 2\n", "{backend}");
+    }
+}

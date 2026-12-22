@@ -6906,7 +6906,8 @@ attach fn director(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str, maps: st
             rty = S("void*"); // (a T& has no function-pointer form)
         }
         this.line("<T: type>");
-        this.line(fmt4("fn {}_volt_{}({}) -> {} {{", S(vn), copy m.vname, move ps, move rty).as_str());
+        // (call_ apart from the subclass's own fns, C_volt_name and the like, whatever a method's name)
+        this.line(fmt4("fn {}_volt_call_{}({}) -> {} {{", S(vn), copy m.vname, move ps, move rty).as_str());
         this.depth += 1;
         this.line(fmt2("comptime if (@has_method(T, \"{}\", {}&)) {{", copy m.vname, S(vn)).as_str());
         this.depth += 1;
@@ -7001,7 +7002,7 @@ attach fn director(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str, maps: st
     var targs = S("decltype(&{&1}), &{&1}, decltype(&{&2}), &{&2}, decltype(&{&3}), &{&3}");
     for (k) in 0..maps.len {
         val m = maps.at(k);
-        lead.append(fmt3(", {}_volt_{}<T>, @has_method(T, \"{}\", ", S(vn), copy m.vname, copy m.vname).as_str());
+        lead.append(fmt3(", {}_volt_call_{}<T>, @has_method(T, \"{}\", ", S(vn), copy m.vname, copy m.vname).as_str());
         lead.append(fmt("{}&)", S(vn)).as_str());
         val fh = unum(@cast<u64>(4 + 2 * k));
         targs.append(fmt2(", decltype(&{{&{}}}), &{{&{}}}, {{=", copy fh, copy fh).as_str());
