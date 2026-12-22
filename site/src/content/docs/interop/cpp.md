@@ -653,12 +653,14 @@ as C++'s `f(x)` would: an `int&` parameter binds it, and a template's `S` (`S&` 
 `int*` parameter, or `template <class T> T deref(T* p)` deducing `T = int`, gets the address the
 reference holds, so C++ writes through to the Volt object. A call first reads all its reference
 arguments one way; when that fails, each is handed over as something that converts to both `T&` and
-`T*`, so one wanting an `int&` beside another wanting an `int*` works. So when a name has both
-`f(T&)` and `f(T*)`, `f(&x)` calls `f(T&)`; pass a Volt `T*` (`val p: i32* = &x;`) to call `f(T*)`.
+`T*`, so one wanting an `int&` beside another wanting an `int*` works. An object held by handle
+(`&w`) is read the same ways: the object, or its address where C++ wants a `Widget*`. So when a name has
+both `f(T&)` and `f(T*)`, `f(&x)` calls `f(T&)`; pass a Volt `T*` (`val p: i32* = &x;`) to call `f(T*)`.
 
 A Volt value that isn't a class (a number, a `bool`, a pointer, an enum) reaches clang as a
 temporary: `const int&`, `int&&` and `int` take it, and an `int&` doesn't, since C++ would change
-only a copy. `f(n)` for an `f(int&)` is an error naming the parameter; pass `&n`.
+only a copy. `f(n)` for an `f(int&)` is an error naming the parameter; pass `&n`. An enum the import
+declared is C++'s own enum there, not its integer.
 
 ### Volt types C++ has no type for
 

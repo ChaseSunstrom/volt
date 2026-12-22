@@ -9443,7 +9443,7 @@ attach fn cpp_call_attr(this: checker&, d: u32) -> str? {
 
 // the C++ type a value of Volt type t is handed to C++ as, in a call made per use: the one the
 // importer maps back to t (a str as a const std::string &, a reference as a C++ reference, a class
-// by value, a fn value as a std::function)
+// or an imported enum by value, a fn value as a std::function)
 attach fn cpp_probe_type(this: checker&, t: u32) -> std::string? {
     match (*this.t.get(t)) {
         .STR => { return S("const std::string &"); },
@@ -9456,6 +9456,26 @@ attach fn cpp_probe_type(this: checker&, t: u32) -> std::string? {
         },
         .FN_VAL(ps, r) => { return this.cpp_fn_type(t); },
         .CLOSURE(c) => { return this.cpp_fn_type(t); },
+        .ENUM(e) => {
+            // (the C++ enum it was imported from, which an integer doesn't convert to)
+            val q = this.cpp_enum_of(e);
+            if (q) {
+                return S(q);
+            }
+            return this.cpp_spell_m(t);
+        },
+        .PTR(x) => {
+            match (*this.t.get(x)) {
+                .ENUM(e) => {
+                    val q = this.cpp_enum_of(e);
+                    if (q) {
+                        return fmt("{} *", S(q));
+                    }
+                },
+                default => {},
+            }
+            return this.cpp_spell_m(t);
+        },
         .ARRAY(x, n) => {
             // an array as C++'s reference to one (the probe is libclang's: __typeof__ spells it), a
             // const one by value, which a const T(&)[N] parameter takes
@@ -9558,6 +9578,8 @@ attach fn probe_elem(this: checker&, x: u32) -> std::string? {
     match (*this.t.get(x)) {
         // (a str is a const std::string& as a parameter, a std::string as an element)
         .STR => { return S("std::string"); },
+        // (its integer: the wrapper copies a slice's elements as Volt has them)
+        .ENUM(e) => { return this.cpp_spell_m(x); },
         .SLICE(y) => {
             val e = this.probe_elem(y) ?? return null;
             return fmt("std::vector<{} >", move e);
@@ -9594,13 +9616,24 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
     val made = this.cpp_instance_as(k, expr, types, recv, value, tried, span) catch |e| {
         var ptrs = copy *types;
         var any = false;
+        // (an object held by handle by its address: its reference is C++'s object already)
+        var said = S(expr);
+        var either = S(expr);
         for (j) in 0..ptrs.len {
             if (recv && j == 0) {
                 continue;
             }
             match (*this.t.get(*ptrs.at(j))) {
                 .REF(x) => {
-                    if (!this.text_bound(x)) {
+                    if (this.is_cpp_handle(x)) {
+                        val hole = fmt("{{{}}}", unum(@cast<u64>(j)));
+                        val at = fmt("__builtin_addressof({})", copy hole);
+                        if (!contains(expr, at.as_str())) { // (not a C variadic call's, an address there)
+                            said = replace_all(said.as_str(), hole.as_str(), at.as_str());
+                            either = replace_all(either.as_str(), hole.as_str(), fmt("volt_either({})", copy at).as_str());
+                            any = true;
+                        }
+                    } else if (!this.text_bound(x)) {
                         *ptrs.at(j) = this.t.intern(tyk::PTR(x));
                         any = true;
                     }
@@ -9611,7 +9644,7 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
         if (!any) {
             return e;
         }
-        return this.cpp_instance_as(k, expr, &ptrs, recv, value, tried, span) catch |e2| {
+        return this.cpp_instance_as(k, said.as_str(), &ptrs, recv, value, tried, span) catch |e2| {
             // neither reading alone: each reference as the proxy that converts to both, so every
             // parameter takes the one it wants
             var mask: u64 = 0;
@@ -9621,7 +9654,7 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
                 }
             }
             this.cpp_either = mask;
-            val mixed = this.cpp_instance_as(k, expr, &ptrs, recv, value, tried, span) catch |e3| {
+            val mixed = this.cpp_instance_as(k, either.as_str(), &ptrs, recv, value, tried, span) catch |e3| {
                 this.cpp_either = 0;
                 return e;
             };
@@ -9630,6 +9663,14 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
         };
     };
     return made;
+}
+
+// is t a class held by handle?
+attach fn is_cpp_handle(this: checker&, t: u32) -> bool {
+    match (*this.t.get(t)) {
+        .STRUCT(s) => { return this.cpp_handle_of(s) != null; },
+        default => { return false; },
+    }
 }
 
 // cpp_instance; tried: the fn's try_ form instead (try_text), which makes the call in catch mode

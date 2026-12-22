@@ -2867,6 +2867,16 @@ fn cpp_peruse3() {
 }
 
 #[test]
+fn cpp_peruse_enum() {
+    // an imported enum in a call made per use (a macro's, a template's T, an auto result's) is C++'s
+    // enum, not its integer, and an object held by handle its address where C++ wants a pointer
+    let e = Env::new("cpp-peruse-enum");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_peruse_enum.volt", "--backend", backend]), "voltc run cpp_peruse_enum.volt"), "20 2\n2 4\n2 true\n2\n6 9\n", "{backend}");
+    }
+}
+
+#[test]
 fn cpp_freestanding() {
     // C++ with no standard library and no exceptions: the wrappers include no std header and catch
     // nothing (they check what the build has), and every kind of call still works; hosted too
