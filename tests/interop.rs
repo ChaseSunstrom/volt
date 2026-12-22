@@ -526,12 +526,14 @@ fn bindings_names() {
         }
         found
     };
+    // (C and C++ after the standard headers, and what macOS's define besides: names of theirs are macros)
+    let macros = "#include <assert.h>\n#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <signal.h>\n#include <stdio.h>\n#ifndef HUGE\n#define HUGE 1e500\n#endif\n#ifndef OVERFLOW\n#define OVERFLOW 3\n#endif\n#ifndef DOMAIN\n#define DOMAIN 1\n#endif\n#ifndef major\n#define major(x) ((int)((x) >> 24))\n#define minor(x) ((int)((x) & 0xffffff))\n#endif\n";
     bindings("c", "names.h");
-    write("c.c", "#include \"names.h\"\n");
+    write("c.c", &format!("{macros}#include \"names.h\"\n"));
     at("", Path::new("cc"), &["-Wall", "-Wextra", "-Werror", "-c", "c.c", "-o", "c.o"]);
     // (C++20 too, where clang wants a vector's element whole at its first use)
     bindings("cpp", "names.hpp");
-    write("cpp.cpp", "#include \"names.hpp\"\n");
+    write("cpp.cpp", &format!("{macros}#include \"names.hpp\"\n\nint use(names::session &s) {{\n    return names::minor_(1) + s.major_() + (int)names::constant::HUGE_ + (int)names::Domain::HUGE_;\n}}\n"));
     for (cxx, std) in [("c++", "-std=c++17"), ("c++", "-std=c++20"), ("clang++", "-std=c++20")] {
         if let Some(cxx) = tool(cxx, "--version") {
             at("", &cxx, &[std, "-Wall", "-Werror", "-c", "cpp.cpp", "-o", "cpp.o"]);

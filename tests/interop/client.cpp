@@ -37,7 +37,7 @@ int main() {
     } catch (const mathlib::error &e) {
         std::printf("error %s\n", e.code == mathlib::math_error::NEGATIVE ? "negative" : "?");
     }
-    std::printf("word %d %lld ", (int)mathlib::mathlib_ml_word(mathlib::ml_word::None), (long long)mathlib::mathlib_ml_word(mathlib::ml_word::HUGE));
+    std::printf("word %d %lld ", (int)mathlib::mathlib_ml_word(mathlib::ml_word::None), (long long)mathlib::mathlib_ml_word(mathlib::ml_word::HUGE_));
     try {
         mathlib::mathlib_ml_word(mathlib::ml_word::self);
     } catch (const mathlib::error &e) {
