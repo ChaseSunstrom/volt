@@ -44,8 +44,10 @@ Linux, macOS, FreeBSD and Windows, 64-bit, on x86-64 and ARM64, picked with
 | [`std::html`](/volt/std/html/) | text escaped for HTML, and templates (slots, loops, conditions) rendered from JSON values or checked against a type while compiling ([HTML templates](/volt/std/json-data/#html-templates)) |
 | [`std::base64`, `std::hex`](/volt/std/encoding/) | bytes as base64 (standard and URL-safe) or hex text, and back ([Encoding and hashing](/volt/std/encoding-hashing/)) |
 | [`std::digest`](/volt/std/digest/) | CRC-32, 64-bit FNV-1a and SHA-256 (in one call, or fed in pieces) ([Checksums and hashes](/volt/std/encoding-hashing/#checksums-and-hashes)) |
-| [`std::softfloat`](/volt/std/softfloat/) | IEEE 754 arithmetic, comparison and conversion on the bits of `f32`s and `f64`s with integer instructions only: what [bare metal](/volt/voltc/bare-metal/) cores without a floating-point unit use |
+| [`std::softfloat`](/volt/std/softfloat/) | IEEE 754 arithmetic, comparison and conversion on the bits of `f32`s, `f64`s and `f128`s with integer instructions only: what [bare metal](/volt/voltc/bare-metal/) cores without a floating-point unit use, and `f128` where [the C runtime has none](/volt/guide/basics/#f128) |
 | [`std::softint`](/volt/std/softint/) | division, 64-bit shifts and wide multiplies from 32-bit operations, for cores without them (a Cortex-M0); [`std/bare.volt`](/volt/std/bare/) hands them and the rest of a bare-metal program's runtime to the compiler, in place of C's |
+| [`std::func`](/volt/std/func/) | `func<F>`: a closure that owns what it captured, to return or keep ([Keeping a closure](/volt/guide/closures/#keeping-a-closure)) |
+| [`std::exec`](/volt/std/exec/) | `run_all`: several async frames run together on one thread ([Running frames together](/volt/guide/async/#running-frames-together)) |
 | [`std::testing`](/volt/std/testing/) | assertions that print the values they compared (`assert_eq`, `assert_near`, ...), and `run` for a file of tests ([Tests](/volt/bolt/testing/)) |
 
 ## Reaching the names
@@ -74,9 +76,9 @@ fn main() -> !void {
 A std binds what only the compiler can do through two attributes:
 
 - `@attributes([@intrinsic("println")])` on a body-less `fn` makes it a compiler builtin (the
-  formatted print functions, `format` and `write`) or, for a name starting with `volt_`, a function of the C runtime. The
-  runtime's functions include allocation, atomics, and threads with a wait and wake on a word, so
-  another std can build threads too.
+  formatted print functions, `format` and `write`) or, for a name starting with `volt_`, a function of
+  the C runtime. The runtime's functions include allocation, atomics, and threads with a wait and wake
+  on a word, so another std can build threads too.
 - `@attributes([@owns("ptr")])` on a struct makes it an owning pointer like `box`: it's used like a
   `T&`, and when it goes out of scope the value it points at is deleted first.
 
@@ -85,6 +87,6 @@ picks one per package; `voltc --std DIR` does it by hand.
 
 ## Documentation from source
 
-The reference pages (`std::io` and the rest) come from `voltc doc std`, which prints a package's declarations and their comments as
-JSON (the comment block directly above a declaration, or after a field on its line). Run it on your
-own packages with `voltc doc NAME --pkg NAME=DIR`.
+The reference pages (`std::io` and the rest) come from `voltc doc std`, which prints a package's
+declarations and their comments as JSON (the comment block directly above a declaration, or after a
+field on its line). Run it on your own packages with `voltc doc NAME --pkg NAME=DIR`.

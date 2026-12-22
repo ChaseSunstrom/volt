@@ -56,15 +56,19 @@ fn main() -> void {
 
 ## Running programs
 
-`run(argv)` starts a program, found on the `PATH` when `argv[0]` has no `/`, with the arguments
-after it, and waits for it. It gives the exit code, or 128 plus the signal that stopped it.
-`run_status(argv)` gives the two apart, an `exit_status` with its `code` (what `run` gives) and
-its `signal` (0 when it exited), so a program a `SIGSEGV` ended (`code` 139, `signal` 11) can be
-told from one that called `exit(139)` (`signal` 0).
-`capture(argv, input)` also feeds it `input` as its standard input and collects what it prints:
-an `output` with its `code` and `signal` (as `run_status` gives them), `out` and `err`. Both fail with `SPAWN_FAILED` when the program can't
-be started, as when it doesn't exist. Arguments go to the program as they are, with no shell in
-between, so nothing in them needs quoting.
+`run(argv)` starts a program, found on the `PATH` when `argv[0]` has no `/`, with the arguments after
+it, and waits for it. Arguments go to the program as they are, with no shell in between, so nothing in
+them needs quoting. There are three ways to call it:
+
+- `run(argv)` gives the exit code, or 128 plus the signal that stopped it.
+- `run_status(argv)` gives the two apart, an `exit_status` with its `code` (what `run` gives) and its
+  `signal` (0 when it exited), so a program a `SIGSEGV` ended (`code` 139, `signal` 11) can be told
+  from one that called `exit(139)` (`signal` 0).
+- `capture(argv, input)` also feeds it `input` as its standard input and collects what it prints: an
+  `output` with its `code` and `signal`, `out` and `err`.
+
+Each fails with `process_error::SPAWN_FAILED` when the program can't be started, as when it doesn't
+exist.
 
 ```volt
 use std::io;
@@ -88,10 +92,10 @@ fn main() -> !void {
 
 These run programs on Linux, macOS and FreeBSD (fork and exec) and on Windows (`CreateProcessA`,
 which looks for the program as Windows does: next to this one, in the working directory, in the
-system's directories, then on `PATH`, adding `.exe`). A Windows program gets one command line, not
-a list of arguments, so `run` and `capture` quote each argument the way the C runtime's parser reads
+system's directories, then on `PATH`, adding `.exe`). A Windows program gets one command line, not a
+list of arguments, so `run` and `capture` quote each argument the way the C runtime's parser reads
 them back; `std::process::windows_args(argv)` gives that line, for code that starts programs some
 other way. They refuse a `.bat` or `.cmd` (`SPAWN_FAILED`): those run through `cmd.exe`, which reads
 the line by its own rules, so an argument could become a command. To run one, start `cmd.exe /c`
-yourself and quote for it. The exit code of a program Windows ended (a crash) is its status, such as `-1073741819`
-for an access violation, not 128 + a signal.
+yourself and quote for it. The exit code of a program Windows ended (a crash) is its status, such as
+`-1073741819` for an access violation, not 128 + a signal.

@@ -12,9 +12,9 @@ order the text had them). It owns everything in it, from the allocator it was ma
 ## Reading
 
 `std::json::parse` reads a whole text: whitespace around the value is fine, anything else after it
-fails with `SYNTAX`, as does nesting deeper than 512. `get(key)` reaches an object's member and
-`at(i)` an array's element; either gives a `null` value when there's none, so a chain like
-`doc.get("a").at(0).get("b")` never fails, and its end says whether it found anything.
+fails with `json_error::SYNTAX`, as does nesting deeper than 512. `get(key)` reaches an object's
+member and `at(i)` an array's element; either gives a `null` value when there's none, so a chain
+like `doc.get("a").at(0).get("b")` never fails, and its end says whether it found anything.
 `as_str`, `as_num` and `as_bool` give the value when it's that kind, and null when it isn't:
 
 ```volt
@@ -95,11 +95,12 @@ A struct or enum that derives json (`@attributes([@derive(json)])`) builds its o
 `T::from_json(v)` reads one back: a struct's fields from the members of the same names (others are
 ignored), where a member that isn't there leaves the field's default (null for an optional), and an
 enum from its variant's name or `{"NAME": payload}`. Numbers have to fit: an integer field takes a
-whole number in its range. A JSON number is an `f64`, so an integer past 2^53 comes back rounded
-(as `to_json` wrote it), and a 64-bit type's largest values come back as its largest. Each type `to_json` knows has one too (`i32::from_json(v)`,
-`std::vec<point>::from_json(v)`), except `str`, which would point into the value: a text field read
-from JSON is a `std::string`. A value that doesn't fit fails with `std::json::decode_error::INVALID`,
-whose text says where: `.items[0].count: expected a u8, got 300`.
+whole number in its range. A JSON number is an `f64`, so an integer past 2^53 comes back rounded (as
+`to_json` wrote it), and a 64-bit type's largest values come back as its largest. Each type
+`to_json` knows has one too (`i32::from_json(v)`, `std::vec<point>::from_json(v)`), except `str`,
+which would point into the value: a text field read from JSON is a `std::string`. A value that
+doesn't fit fails with `std::json::decode_error::INVALID`, whose text says where:
+`.items[0].count: expected a u8, got 300`.
 
 ```volt
 use std::io;
@@ -146,11 +147,12 @@ from a JSON value as often as needed:
   array or object, or a number other than 0, and the second (optional) part when it isn't.
 
 A path is names joined by dots (`p.name`); its first name is a loop's variable or a member of the
-value. A template's text can't hold a `{{` of its own (a script's, say): give it as a value. `render` fails with `template_error::MISSING` for a slot or a loop the value doesn't have,
-`parse` with `template_error::SYNTAX` for a tag it can't read (an unclosed `{{for}}`, an `{{end}}`
-with nothing open, a path that isn't one) and `read` with `template_error::READ` for a file it can't
-read. `std::html::why()` then says which line and tag it came from (`line 3: {{p.title}}: no
-value`). The site's pages are templates like this (`site/theme`).
+value. A template's text can't hold a `{{` of its own (a script's, say): give it as a value.
+`render` fails with `template_error::MISSING` for a slot or a loop the value doesn't have, `parse`
+with `template_error::SYNTAX` for a tag it can't read (an unclosed `{{for}}`, an `{{end}}` with
+nothing open, a path that isn't one) and `read` with `template_error::READ` for a file it can't
+read. `std::html::why()` then says which line and tag it came from
+(`line 3: {{p.title}}: no value`). The site's pages are templates like this (`site/theme`).
 
 ```volt
 use std::io;

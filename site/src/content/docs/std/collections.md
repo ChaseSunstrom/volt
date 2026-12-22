@@ -27,10 +27,22 @@ Collections and algorithms don't use `==` and `<` directly. They call methods:
   `binary_search`, `min`, `max`, `heap`, `sorted_map`);
 - `hash(this: T&) -> u64` to place keys in `map` and `set`.
 
-std gives every type with `==` its `eq` and every type with `<` its `cmp` (numbers, `str` and
-pointers have both; `bool` has no `<`, so only `eq`), and `std::string` has all three. Optionals,
-slices and vecs have `eq` too, element by element. A type of your own attaches the ones it needs,
-and they're used instead:
+What std has already:
+
+| Type | `eq` | `cmp` | `hash` |
+| --- | --- | --- | --- |
+| `i8` to `i64`, `u8` to `u64`, `isize`, `usize` | yes | yes | yes |
+| other integers (`i128`, `u128`, `u24`...), floats | yes | yes | no |
+| pointers, by address | yes | `sort` only | no |
+| `str`, `std::string` | yes | yes | yes |
+| `bool` | yes | no | yes |
+| optionals and vecs | by what they hold | no | by what they hold |
+| slices | by what they hold | no | no |
+| your structs and enums | attached or derived (an enum without payloads has it) | attached | attached or derived |
+
+`@derive(eq, hash)` writes the two that make a struct or an enum a map's key (see
+[Derive](/volt/guide/comptime/#derive)). Attach your own where the meaning is yours, as an order is;
+it's used instead of std's:
 
 ```volt
 use std::io;
@@ -83,16 +95,21 @@ fn main() -> void {
 ```
 
 `binary_search` gives an index holding the value, or `null`; `lower_bound` gives where it would go.
-`min` and `max` return a pointer to the element, `null` for an empty slice.
+Both need the slice sorted (`is_sorted` says whether it is). `min` and `max` return a pointer to the
+element, `null` for an empty slice. `swap(i, j)` exchanges two elements.
 
 ## vec
 
-`v[i]` is element `i` (`i` a `usize`, as for `at`), a place like an array's: read it, assign to
-it, `+=` it, borrow it with `&v[i]`. An index past the end panics in a debug build and traps in a
-release one; `at(i)` is the same check, giving the `T&` itself. Besides `push` and `pop`, a vec
-edits in the middle: `insert`
-and `remove` move the elements after the index; `swap_remove` fills the hole with the last element
-instead, so it's O(1).
+`v[i]` is element `i` (a `usize`), a place like an array's: read it, assign to it, `+=` it, borrow it
+with `&v[i]`. An index past the end panics in a debug build and traps in a release one; `at(i)` is the
+same check, giving the `T&` itself. `first` and `last` give a pointer, `null` when there's none.
+`v.len` is the length, and `v.items()` the elements as a slice.
+
+`push` and `pop` work at the end. In the middle, `insert` and `remove` move the elements after the
+index; `swap_remove` fills the hole with the last element instead, so it's O(1). `extend` appends a
+slice, `resize(n, value)` grows to `n` with copies of `value` or shrinks, `truncate(n)` only shrinks,
+and `clear` empties it, keeping its memory. What needs memory can fail, so `push`, `insert`, `extend`
+and `resize` return an error union to `try`.
 
 ```volt
 use std::io;
