@@ -3919,6 +3919,24 @@ fn cpp_unnamed_enum() {
 }
 
 #[test]
+fn cpp_variadic() {
+    // a function with C's ... takes more than the parameters it names, as C reads each argument; what C
+    // would misread is an error, not garbage
+    let e = Env::new("cpp-variadic");
+    let want = "27\n3 volt 1.50 x 1099511627776\n4\na|bc\n4\n5 none\n24 0\n2 1 2\n3 4-5\n2 !!up\n5 plain\n42\n3 -1\n6 5\ntitle -1 10\n401 302 -1\n3\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_variadic.volt", "--backend", backend]), "voltc run cpp_variadic.volt"), want, "{backend}");
+    }
+    let hpp = Path::new(ROOT).join("tests/interop/cpp_variadic.hpp");
+    for (arg, said) in [("s", "C varargs can't take a str; pass a cstr"), ("j", "C varargs can't take a cpp::journal"), ("null", "give this one a type")] {
+        std::fs::write(e.dir.join("bad.volt"), format!("use {{ {hpp:?} }} as cpp;\nfn main() -> void {{\n    val s: str = \"slice\";\n    var j: cpp::journal = {{}};\n    cpp::fill(1, {arg});\n}}\n")).unwrap();
+        let o = e.voltc(&["check", e.dir.join("bad.volt").to_str().unwrap()]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains(said), "{arg}: {err}");
+    }
+}
+
+#[test]
 fn cpp_template_tag() {
     // a template's instance with an argument its Volt generic has no place for, or would give C++ back
     // as another type (a char as signed char), is a type of its own

@@ -3863,11 +3863,11 @@ attach fn cpp_targ_type(this: checker&, t: u32) -> std::string? {
 attach fn cpp_handle_method(this: checker&, sid: u32, r: tval, name: str, gargs: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
     val k = this.cpp_ctx_of(this.decls.at(@cast<usize>(this.si(sid).decl)).ns) ?? return fails(span, "this C++ class's import is gone");
     val callee = fmt(".{}", S(name));
-    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, r, gargs, args, want, span) catch |e| {
+    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, r, gargs, args, want, null, span) catch |e| {
         // x.try_m(...): m's call in catch mode, when the class has no try_m of its own (an error is
         // m's: why C++ can't make its call)
         if (starts_with(name, "try_")) {
-            return this.cpp_use_call(k, this.intern(fmt(".{}", S(name[4..name.len]))), false, true, name, r, gargs, args, want, span) catch |e2| {
+            return this.cpp_use_call(k, this.intern(fmt(".{}", S(name[4..name.len]))), false, true, name, r, gargs, args, want, null, span) catch |e2| {
                 return this.cpp_member_error(e2, sid, name[4..name.len]);
             };
         }
@@ -3919,14 +3919,14 @@ attach fn cpp_handle_static(this: checker&, sid: u32, name: str, gargs: std::vec
     if (name == "new") {
         callee = S(q); // T::new(...) is a constructor's call: T(...)
     }
-    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, null, gargs, args, want, span) catch |e| {
+    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, null, gargs, args, want, null, span) catch |e| {
         // Q::try_f(...), Q::try_new(...): in catch mode, when the class has no try_f of its own
         if (starts_with(name, "try_")) {
             var plain = fmt2("{}::{}", S(q), S(name[4..name.len]));
             if (name == "try_new") {
                 plain = S(q);
             }
-            return this.cpp_use_call(k, this.intern(move plain), false, true, name, null, gargs, args, want, span) catch |e2| {
+            return this.cpp_use_call(k, this.intern(move plain), false, true, name, null, gargs, args, want, null, span) catch |e2| {
                 return this.cpp_member_error(e2, sid, name[4..name.len]);
             };
         }
@@ -4042,14 +4042,17 @@ fn overloaded(c: clang::CXCursor) -> bool {
 
 attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool, fn_cursor: clang::CXCursor, ret: cpp_ret?, call: str, self_arg: str?, extra: str, tparams: std::vec<str>&, what: str, suffix: str?) -> void {
     var r: cpp_ret = { vty: S("void") };
+    val parms = params_of(fn_cursor);
+    // a C variadic one (printf's kind): given more than its parameters, clang types each call
+    val variadic = clang::clang_Cursor_isVariadic(fn_cursor) != 0 && clang::clang_getCursorKind(fn_cursor) != clang::CXCursor_Constructor;
+    val named: usize? = if (variadic) parms.len else null;
     if (ret) {
         r = copy ret;
     } else {
         // its result hangs on the call (auto, a template's): clang types each call
-        this.per_use(head, call, self_arg != null);
+        this.per_use_of(head, call, self_arg != null, named, "");
         return;
     }
-    val parms = params_of(fn_cursor);
     if (suffix == null && clang::clang_getCursorKind(fn_cursor) == clang::CXCursor_FunctionTemplate && ref_sibling(fn_cursor)) {
         // beside an S& / const S& overload an S or S&& one is the alias, so f(&x) calls the
         // reference one (the alias takes the C++ declaration's comment)
@@ -4120,7 +4123,7 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
             if (derive) {
                 this.line(fmt("// left out: a derive by {}", copy this.note).as_str());
             } else {
-                this.per_use(head, call, self_arg != null);
+                this.per_use_of(head, call, self_arg != null, named, "");
             }
             this.note = {};
             return;
@@ -4361,6 +4364,16 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
             this.out = move saved;
         }
         drop += 1;
+    }
+    if (variadic && suffix == null && r.volt.len() == 0) {
+        var params: std::string = {};
+        for (i) in 0..args.len {
+            if (i > 0 || has_params) {
+                params.append(", ");
+            }
+            params.append(fmt2("{}: {}", copy *names.at(i), copy args.at(i).vty).as_str());
+        }
+        this.per_use_of(head, call, self_arg != null, named, params.as_str());
     }
     // a std::map parameter written as its stdcxx handle: an overload taking a Volt std::map& too
     if (!this.volt_maps && suffix == null) {
@@ -8089,6 +8102,12 @@ fn constrained(c: clang::CXCursor) -> bool {
 // can't declare ahead: @cpp_call, so each call is worked out by clang where it's made (cpp_dyn_call).
 // method: call is "obj.f(", and what's called is ".f"
 attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
+    this.per_use_of(head, call, method, null, "");
+}
+
+// per_use; named: how many parameters a C variadic one names, "...2:" before its C++ (cpp_variadic),
+// and their Volt text, when they have one: the arguments they take are written for their types
+attach fn per_use_of(this: cpp_gen&, head: str, call: str, method: bool, named: usize?, params: str) -> void {
     var callee = S(call);
     if (ends_with(callee.as_str(), "(")) {
         callee = S(callee.as_str()[0..callee.len() - 1]);
@@ -8124,7 +8143,13 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
             callee = S(ms[dot - 1..ms.len]);
         }
     }
-    if (!this.first_time(head, "#per-use")) {
+    var once = S("#per-use");
+    val n = named;
+    if (n) {
+        callee = fmt2("...{}:{}", unum(@cast<u64>(n)), move callee);
+        once.append(unum(@cast<u64>(n)).as_str());
+    }
+    if (!this.first_time(head, once.as_str())) {
         return;
     }
     this.put_note();
@@ -8134,7 +8159,7 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
         this.line(this.class_gen.as_str());
     }
     this.line(fmt("@attributes([@cpp_call(\"{}\")])", copy callee).as_str());
-    this.line(fmt("{}) -> void {{}}", S(head)).as_str());
+    this.line(fmt2("{}{}) -> void {{}}", S(head), S(params)).as_str());
     // its try_ form, the call made in catch mode (cpp_dyn_call): written aside, for flush_aliases to
     // leave out when the header declares the name itself
     val th = try_named(head);
@@ -8144,7 +8169,7 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
         this.line(this.class_gen.as_str());
     }
     this.line(fmt("@attributes([@cpp_call(\"try:{}\")])", move callee).as_str());
-    this.line(fmt("{}) -> void {{}}", copy th).as_str());
+    this.line(fmt2("{}{}) -> void {{}}", copy th, S(params)).as_str());
     val ts = th.as_str();
     var at: usize = 0;
     while (at < ts.len && ts[at] != '(') {
@@ -8154,7 +8179,7 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
     while (from > 0 && ts[from - 1] != ' ') {
         from -= 1;
     }
-    put(&this.aliases, { key: this.fn_key(ts, "#per-use"), text: copy this.out, decl: S(ts[from..at]), taken: this.fn_key(ts, "#name") });
+    put(&this.aliases, { key: this.fn_key(ts, once.as_str()), text: copy this.out, decl: S(ts[from..at]), taken: this.fn_key(ts, "#name") });
     this.out = move saved;
 }
 
@@ -9441,6 +9466,69 @@ attach fn cpp_call_attr(this: checker&, d: u32) -> str? {
     return null;
 }
 
+// how many parameters a C variadic @cpp_call declaration names ("...2:printf"), if it's one: what a
+// call has after them goes through C's ...
+fn cpp_variadic(call: str) -> usize? {
+    val at = if (starts_with(call, "try:")) call[4..call.len] else call;
+    if (!starts_with(at, "...")) {
+        return null;
+    }
+    val colon = at.find(":") ?? return null;
+    return hole_index(at[3..colon]);
+}
+
+// a call of a name with a C variadic fn among its candidates. Without more arguments than one names it's
+// the fn declared with its parameters, when they have a Volt form. With more, C++ prefers an overload
+// without the ..., so the declared ones are tried first, and for the rest clang picks
+attach fn cpp_variadic_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
+    var dots: u32 = 0; // the one of the fewest parameters
+    var least = ~@cast<usize>(0);
+    var others: std::vec<u32> = {};
+    var declared: std::vec<u32> = {};
+    var fits = false;
+    for (c&) in cands.items() {
+        val attr = this.cpp_call_attr(*c);
+        val named = cpp_variadic(attr ?? "");
+        val takes = this.cpp_dyn_fits(*c, rv, static_ty);
+        if (named) {
+            if (takes && named < least) {
+                dots = *c;
+                least = named;
+            }
+            continue;
+        }
+        put(&others, *c);
+        fits = fits || takes;
+        if (attr == null && takes && this.arity_fits(*c, args.len)) {
+            put(&declared, *c);
+        }
+    }
+    if (args.len <= least && fits) {
+        return this.resolve_call(name, &others, rv, static_ty, explicit, args, want, span);
+    }
+    var pre: std::vec<tval?> = {};
+    if (declared.len == 0) {
+        return this.cpp_dyn_call(dots, name, rv, static_ty, explicit, args, &pre, want, span);
+    }
+    for (a&) in args.items() {
+        var waits = needs_context(a);
+        match (a.kind) {
+            .PATH(p&) => { waits = waits || this.names_fn(p); },
+            default => {},
+        }
+        if (waits) {
+            put(&pre, null);
+        } else {
+            put(&pre, try this.expr(a, null));
+        }
+    }
+    var rcopy = rv ?? vnew(0, 0);
+    val rp: tval* = if (rv != null) &rcopy else null;
+    return this.pick_call(name, &declared, rp, static_ty, explicit, &pre, args, want, span) catch |e| {
+        return this.cpp_dyn_call(dots, name, rv, static_ty, explicit, args, &pre, want, span);
+    };
+}
+
 // the C++ type a value of Volt type t is handed to C++ as, in a call made per use: the one the
 // importer maps back to t (a str as a const std::string &, a reference as a C++ reference, a class
 // or an imported enum by value, a fn value as a std::function)
@@ -10154,8 +10242,9 @@ attach fn cpp_range(this: checker&, t: u32, span: span) -> compile_error!bool {
 }
 
 // a call of an @cpp_call declaration (d): the C++ it names, with these arguments and explicit
-// template arguments, made per use (cpp_instance) and called like any fn
-attach fn cpp_dyn_call(this: checker&, d: u32, name: str, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
+// template arguments, made per use (cpp_instance) and called like any fn. pre: a C variadic call's
+// arguments already checked (cpp_variadic_call), if any
+attach fn cpp_dyn_call(this: checker&, d: u32, name: str, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, pre: std::vec<tval?>&, want: u32?, span: span) -> compile_error!tval {
     var callee = this.cpp_call_attr(d) ?? "";
     // a class template's static: its class as the type it's called through spells it (Bag<{t0}>::f
     // through Bag<i32> is Bag<int32_t>::f)
@@ -10199,13 +10288,101 @@ attach fn cpp_dyn_call(this: checker&, d: u32, name: str, rv: tval?, static_ty: 
     if (tried) {
         callee = callee[4..callee.len];
     }
+    val named = cpp_variadic(callee);
+    if (named) {
+        callee = callee[(callee.find(":") ?? 0) + 1..callee.len];
+    }
     // "#NAME" is a function-like macro: what it expands to comes back by value
     val macro = starts_with(callee, "#");
     if (macro) {
         callee = callee[1..callee.len];
     }
     val k = this.cpp_ctx_of(this.decls.at(@cast<usize>(d)).ns) ?? return fails(span, "this C++ name's import is gone");
-    return this.cpp_use_call(k, callee, macro, tried, name, rv, explicit, args, want, span);
+    var fixed: c_params? = null;
+    if (named) {
+        fixed = this.cpp_named_params(d, named, pre);
+    }
+    return this.cpp_use_call(k, callee, macro, tried, name, rv, explicit, args, want, fixed, span);
+}
+
+// the parameters a C variadic fn names: how many, and their Volt types when they all have one
+struct c_params {
+    n: usize;
+    types: std::vec<u32> = {};
+    pre: std::vec<tval?> = {}; // the call's arguments, those already checked
+}
+
+attach fn cpp_named_params(this: checker&, d: u32, n: usize, pre: std::vec<tval?>&) -> c_params {
+    var out: c_params = { n: n, pre: copy *pre };
+    val f = this.fn_decl_of(d) ?? return out;
+    val env = this.new_env({ ns: this.dl(d).ns });
+    for (p&) in f.params.items() {
+        if (p.name != "this" && p.ty != null) {
+            put(&out.types, this.resolve_type(&p.ty.value, env) catch |e| { return { n: n, pre: copy *pre }; });
+        }
+    }
+    return out;
+}
+
+// argument j (e, as hole n) of a call clang works out, of a C variadic fn when fixed is there
+attach fn cpp_call_arg(this: checker&, e: expr&, n: usize, j: usize, fixed: c_params?) -> compile_error!cpp_hole {
+    val f = fixed;
+    if (f) {
+        val want: u32? = if (j < f.types.len) *f.types.at(j) else null;
+        return this.cpp_variadic_arg(e, if (j < f.pre.len) *f.pre.at(j) else null, n, want, j >= f.n);
+    }
+    if (needs_context(e)) {
+        return fails(e.span, "C++ works this call out from its arguments' types: give this one a type (a typed val)");
+    }
+    return this.cpp_hole_arg(e, n);
+}
+
+// argument e (done: its value, when it's checked already) of a C variadic call, as hole n (want: its parameter's type, when that's known; extra:
+// it's past the named ones): a str literal is C's string, and one C would misread is an error
+attach fn cpp_variadic_arg(this: checker&, e: expr&, done: tval?, n: usize, want: u32?, extra: bool) -> compile_error!cpp_hole {
+    val none = needs_context(e);
+    if (none && want == null) {
+        return fails(e.span, "C++ works this call out from its arguments' types: give this one a type (a typed val)");
+    }
+    if (none) {
+        val v = try this.expr(e, want);
+        match (*this.t.get(want ?? v.ty)) {
+            .PTR(x) => {
+                if (this.is_cpp_handle(x)) {
+                    // (only null waits for such a type: Volt has no pointer to the object itself)
+                    return { v: vnew(VOIDPTR, this.ir.node(ir_kind::BITCAST(v.c), VOIDPTR)), text: S("__null") };
+                }
+            },
+            default => {},
+        }
+        return { v: try this.coerce(v, want ?? v.ty, e.span), text: fmt("{{{}}}", unum(@cast<u64>(n))) };
+    }
+    var h = try this.cpp_hole_of(done ?? try this.cpp_arg_raw(e), e, n);
+    if (extra || (h.v.ty == STR && h.v.lit != null)) {
+        h.v = try this.vararg_val(h.v, e.span);
+    }
+    if (!extra) {
+        return h;
+    }
+    var bad = false;
+    match (*this.t.get(h.v.ty)) {
+        .REF(x) => {
+            // (&x is its address, as C has it)
+            if (this.is_cpp_handle(x)) {
+                h.text = fmt("__builtin_addressof({{{}}})", unum(@cast<u64>(n)));
+            } else {
+                h.v.ty = this.t.intern(tyk::PTR(x));
+            }
+        },
+        .STRUCT(s) => { bad = this.is_cpp_handle(h.v.ty); },
+        .FN_VAL(ps, r) => { bad = true; },
+        .CLOSURE(c) => { bad = true; },
+        default => {},
+    }
+    if (bad) {
+        return fail(e.span, fmt("C varargs can't take a {}: C has no such value; pass its address (&x), or a plain function", this.ty_name(h.v.ty)));
+    }
+    return h;
 }
 
 // an argument of a call clang works out: a fn's name is its C function (a function pointer, which
@@ -10239,7 +10416,10 @@ struct cpp_hole {
 }
 
 attach fn cpp_hole_arg(this: checker&, e: expr&, n: usize) -> compile_error!cpp_hole {
-    val v = try this.cpp_arg_raw(e);
+    return this.cpp_hole_of(try this.cpp_arg_raw(e), e, n);
+}
+
+attach fn cpp_hole_of(this: checker&, v: tval, e: expr&, n: usize) -> compile_error!cpp_hole {
     val hole = fmt("{{{}}}", unum(@cast<u64>(n)));
     val sig = this.cpp_fn_cast(v.ty);
     if (sig) {
@@ -10387,7 +10567,7 @@ attach fn fn_ptr_form(this: checker&, t: u32, e: expr&) -> compile_error!void {
 
 // a call of callee (ns::f, or .m on rv) worked out per use in import k's headers (tried: its try_
 // form, the call made in catch mode)
-attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried: bool, name: str, rv: tval?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
+attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried: bool, name: str, rv: tval?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, fixed: c_params?, span: span) -> compile_error!tval {
     var targs = S("");
     if (explicit.len > 0) {
         targs.push('<');
@@ -10472,11 +10652,7 @@ attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried
     }
     var hs: std::vec<cpp_hole> = {};
     for (j) in 0..args.len {
-        val a = args.at(j);
-        if (needs_context(a)) {
-            return fails(a.span, "C++ works this call out from its arguments' types: give this one a type (a typed val)");
-        }
-        val h = try this.cpp_hole_arg(a, holes + j);
+        val h = try this.cpp_call_arg(args.at(j), holes + j, j, copy fixed);
         put(&types, h.v.ty);
         put(&pre, h.v);
         if (j > 0) {
