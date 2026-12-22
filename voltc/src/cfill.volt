@@ -262,6 +262,7 @@ enum c_reading {
     TYPE: ctype,         // a type
     VALUE: ctype,        // a value of this type C reads each time it's used
     POINTER: ctype,      // the same, C's pointer to an array or a function
+    KEPT: ctype,         // the same, of constant compound literals: C keeps them in a static object
     PLACE: ctype,        // the same, but a place that can be assigned (errno)
     NOTHING: std::string // none of these, and why
 }
@@ -386,16 +387,109 @@ attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, l
         decays = true;
     }
     val r = rt ?? return c_reading::NOTHING(fmt("it's a {}, which Volt has no type for", type_spelling(ct)));
-    // (a compound literal is a place too, but one of the C function's reading it: only numbers and
-    // pointers are places here)
+    // a pointer to what's gone once the C function reading it returns, unless it's constant literals,
+    // which outlive it in a static object
+    val dies = c_dies(*tv, false);
+    if (dies.what.len() > 0 && points(ct)) {
+        if (dies.fixed && !holds(ct) && u.errors.get(line + 1) == null) {
+            return c_reading::KEPT(move r);
+        }
+        return c_reading::NOTHING(fmt("it points to {}, which is gone once the C function reading it returns: make one in Volt", copy dies.what));
+    }
+    // (a compound literal is a place too, but one of that C function's: only numbers and pointers
+    // of the header's are places here)
     val scalar = ct.kind == clang::CXType_Pointer || ct.kind == clang::CXType_Enum || (ct.kind >= clang::CXType_Bool && ct.kind <= clang::CXType_Double);
     if (decays) {
         return c_reading::POINTER(move r);
     }
-    if (scalar && u.errors.get(line + 3) == null && clang::clang_isConstQualifiedType(t) == 0) {
+    val local = c_dies(*tv, true);
+    if (scalar && u.errors.get(line + 3) == null && clang::clang_isConstQualifiedType(t) == 0 && local.what.len() == 0) {
         return c_reading::PLACE(move r);
     }
     return c_reading::VALUE(move r);
+}
+
+// what C's own memory for one function call has, that a value pointing at it would leave with
+struct c_local {
+    what: std::string = {}; // ("": nothing)
+    fixed: bool = false;    // compound literals of const types only
+}
+
+// what in the C expression under c (a probe's __typeof__) is gone when the function evaluating it
+// returns, and its value may point at: a compound literal's address, or an array one; an array of a
+// struct returned by value; alloca's memory. held: c's own address is part of the value
+fn c_dies(c: clang::CXCursor, held: bool) -> c_local {
+    val k = clang::clang_getCursorKind(c);
+    val t = clang::clang_getCanonicalType(clang::clang_getCursorType(c));
+    val array = t.kind == clang::CXType_ConstantArray || t.kind == clang::CXType_IncompleteArray;
+    var on = held;
+    var found: c_local = {};
+    if (k == clang::CXCursor_CompoundLiteralExpr) {
+        if (held || array) {
+            // (an array's const is its elements', which clang has on either)
+            var e = t;
+            var fixed = clang::clang_isConstQualifiedType(e) != 0;
+            while (e.kind == clang::CXType_ConstantArray) {
+                e = clang::clang_getCanonicalType(clang::clang_getArrayElementType(e));
+                fixed = fixed || clang::clang_isConstQualifiedType(e) != 0;
+            }
+            found = { what: fmt("a compound literal ({})", type_spelling(t)), fixed: fixed };
+        }
+        on = false;
+    } else if (k == clang::CXCursor_InitListExpr) {
+        on = false;
+    } else if (k == clang::CXCursor_CallExpr) {
+        val f = cursor_name(c);
+        if (held && t.kind == clang::CXType_Record) {
+            return { what: fmt2("the {} {} returns", type_spelling(t), copy f) };
+        }
+        if (starts_with(f.as_str(), "__builtin_alloca") || f.as_str() == "alloca" || f.as_str() == "_alloca") {
+            return { what: S("alloca's memory") };
+        }
+        on = false;
+    } else if (k == clang::CXCursor_MemberRefExpr) {
+        on = held || array;
+    }
+    for (x&) in children(c).items() {
+        var under = on;
+        val xt = clang::clang_getCanonicalType(clang::clang_getCursorType(*x));
+        if (k == clang::CXCursor_UnaryOperator && t.kind == clang::CXType_Pointer) {
+            // (&x, not *p or p++)
+            under = clang::clang_equalTypes(clang::clang_getCanonicalType(clang::clang_getPointeeType(t)), xt) != 0;
+        } else if (xt.kind == clang::CXType_Pointer && k != clang::CXCursor_ParenExpr && k != clang::CXCursor_VarDecl) {
+            under = false; // (p->m, p[i]: where p points)
+        }
+        val g = c_dies(*x, under);
+        if (g.what.len() > 0) {
+            found.fixed = g.fixed && (found.fixed || found.what.len() == 0);
+            found.what = copy g.what;
+        }
+    }
+    return found;
+}
+
+// is t a pointer or an array, or a struct with one in it?
+fn points(t: clang::CXType) -> bool {
+    return t.kind == clang::CXType_Pointer || t.kind == clang::CXType_ConstantArray || t.kind == clang::CXType_IncompleteArray || holds(t);
+}
+
+// is t a struct or union with a pointer in it?
+fn holds(t: clang::CXType) -> bool {
+    if (t.kind != clang::CXType_Record) {
+        return false;
+    }
+    for (f&) in children(clang::clang_getTypeDeclaration(t)).items() {
+        if (clang::clang_getCursorKind(*f) == clang::CXCursor_FieldDecl) {
+            var x = clang::clang_getCanonicalType(clang::clang_getCursorType(*f));
+            while (x.kind == clang::CXType_ConstantArray) {
+                x = clang::clang_getCanonicalType(clang::clang_getArrayElementType(x));
+            }
+            if (x.kind == clang::CXType_Pointer || holds(x)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // the constant v is initialized with, when clang works it out as a number or a string
@@ -544,6 +638,7 @@ attach fn c_ask(this: checker&, d: cdecls&, res: c_imported&) -> c_unit? {
             },
             .VALUE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "r" }); },
             .POINTER(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "a" }); },
+            .KEPT(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "k" }); },
             .PLACE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "l" }); },
             .NOTHING(why) => { d.whys.put(n, this.intern(copy why)); },
         }

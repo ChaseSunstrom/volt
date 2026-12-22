@@ -295,6 +295,7 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
     var cts: std::vec<std::string> = {};
     var shown = S(""); // the call, as C types
     var rt: clang::CXType? = null;
+    var dies: c_local = {}; // what its result points at that won't outlive it
     var tu: clang_tu = { index: null, tu: null }; // (its types are read after the loop)
     // (with the macros $CC has first, then clang's own: c_probes)
     var callees: std::vec<str> = {};
@@ -352,11 +353,16 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         for (ch&) in children(clang::clang_getTranslationUnitCursor(tu.tu)).items() {
             if (clang::clang_getCursorKind(*ch) == clang::CXCursor_VarDecl && cursor_name(*ch).as_str() == "volt_r") {
                 rt = clang::clang_getPointeeType(clang::clang_getCursorType(*ch));
+                dies = c_dies(*ch, false);
             }
         }
         break;
     }
     val r = rt ?? return fails(span, "clang gave no type for the C call");
+    if (dies.what.len() > 0 && points(clang::clang_getCanonicalType(r))) {
+        val why = fmt2("{} points to {}, which is gone once the C function making the call returns", copy shown, copy dies.what);
+        return with_help(fail(span, move why), S("call what the macro calls, with memory of your own"));
+    }
     // its Volt and C result, through the import's names
     var m: cmapper = { d: &x.d, span: span };
     m.names = copy x.names;
@@ -565,6 +571,11 @@ attach fn c_macro_read(this: checker&, d: u32, get: str, span: span) -> compile_
         } else if (how == 'l') {
             ret.append(" *");
             read = fmt("&({})", S(name));
+        } else if (how == 'k') {
+            // (the literals are where the static object's initializer has them, not in the function)
+            ret = fmt("__typeof__(&*({}))", S(name));
+            read = fmt2("volt_ck{}_{}", unum(@cast<u64>(k)), S(name));
+            this.c_put_text(k, this.c_restored(k, fmt3("static {} {} = {};", copy ret, copy read, S(name))));
         }
         this.c_put_text(k, this.c_restored(k, fmt3("static __inline__ {} {}(void) {{ return {}; }}", move ret, S(cn), move read)));
         var rt = t;

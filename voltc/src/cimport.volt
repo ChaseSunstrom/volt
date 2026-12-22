@@ -806,7 +806,8 @@ struct cdecls {
 struct cread {
     name: str;
     ty: ctype;
-    how: str; // r: read; a: the pointer C makes of an array or a function; l: a place; d: as a double
+    how: str; // r: read; a: the pointer C makes of an array or a function; l: a place; d: as a double;
+              // k: a pointer to constant compound literals, which a static object keeps
 }
 
 // a made-up tag for an anonymous struct or enum: prefix and a number
