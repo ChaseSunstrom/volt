@@ -30,15 +30,17 @@ error: point has no field 'z'
 
 A misspelled name gets the closest real one as a suggestion; a name that's right but not in scope
 gets the path where it is (`println` alone: did you mean 'std::io::println'?; `std::assert`: did
-you mean 'std::testing::assert'?). An error inside a generic
+you mean 'std::testing::assert'?). Code written the way of another language (`int x = 5;`,
+`for i in xs {`, `a ? b : c`, `class`, `printf`) is told how Volt writes it. An error inside a generic
 function's instance labels the call that made it (`twice<bool> is instantiated here`). Checking
 doesn't stop at the first error: an error ends the function it's in, and the other functions are
 still checked. Parsing works the same way: a syntax error ends the item it's in (a function, a
 struct), and the parser picks up again at the next item, using the indentation to find it. So one
-run finds every independent error; it shows the first 20 in source order, and the summary line says
-how many there were. `--error-limit N` shows N instead (`0`: all of them). Warnings (using a
+run finds every independent syntax error or, once the text parses, every independent type error; it
+shows the first 20 in source order, and the summary line says how many there were.
+`--error-limit N` shows N instead (`0`: all of them). Warnings (using a
 `@deprecated` function, a `var` on a parameter the function never changes, the
-[reference warnings](/volt-bootstrap/guide/safety/#what-the-compiler-warns-about)) print the same
+[reference warnings](/volt/guide/safety/#what-the-compiler-warns-about)) print the same
 way and don't fail the build.
 
 ## Formats
@@ -59,6 +61,9 @@ app.volt:5:19: error: point has no field 'z'
 {"severity":"error","message":"point has no field 'z'","file":"app.volt","line":5,"column":19,"end_line":5,"end_column":22,"labels":[],"notes":["help: did you mean 'x'?"]}
 ```
 
+An error with no place in the source (a file that can't be read, a missing `main`) has no `file`,
+`line` or `column`.
+
 Each label has its own file, line, column and message. Lines and columns start at 1.
 
 ## Colour
@@ -71,5 +76,5 @@ std::vec<i64>`, only `i32` and `i64` light up, however long the rest of the type
 
 ## In editors
 
-The [language server](/volt-bootstrap/editors/lsp/) reports the same diagnostics as you type, and
+The [language server](/volt/editors/lsp/) reports the same diagnostics as you type, and
 the VS Code extension's `$volt` problem matcher links the human format to the code in build tasks.

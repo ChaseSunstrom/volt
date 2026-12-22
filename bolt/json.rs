@@ -59,7 +59,7 @@ impl Json {
 }
 
 pub fn parse(text: &str) -> Result<Json, String> {
-    let mut p = Parser { b: text.as_bytes(), i: 0 };
+    let mut p = Parser { b: text.as_bytes(), i: 0, depth: 0 };
     let v = p.value()?;
     p.ws();
     if p.i != p.b.len() {
@@ -68,9 +68,13 @@ pub fn parse(text: &str) -> Result<Json, String> {
     Ok(v)
 }
 
+/// arrays and objects this deep are refused instead of overflowing the stack
+const MAX_DEPTH: usize = 512;
+
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -90,6 +94,15 @@ impl Parser<'_> {
         self.err("an unknown word")
     }
     fn value(&mut self) -> Result<Json, String> {
+        if self.depth == MAX_DEPTH {
+            return self.err("arrays and objects too deep inside each other");
+        }
+        self.depth += 1;
+        let v = self.any();
+        self.depth -= 1;
+        v
+    }
+    fn any(&mut self) -> Result<Json, String> {
         self.ws();
         match self.b.get(self.i) {
             None => self.err("the end of the text"),
@@ -155,7 +168,14 @@ impl Parser<'_> {
                 while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
                     self.i += 1;
                 }
-                Ok(Json::Num(String::from_utf8_lossy(&self.b[s..self.i]).into_owned()))
+                let n = String::from_utf8_lossy(&self.b[s..self.i]).into_owned();
+                // (Rust reads 01, 1. and +1 too, which JSON doesn't have)
+                let whole = n.strip_prefix('-').unwrap_or(&n).split(['.', 'e', 'E']).next().unwrap_or("");
+                if n.parse::<f64>().is_err() || whole.is_empty() || whole.len() > 1 && whole.starts_with('0') || n.contains(".e") || n.contains(".E") || n.ends_with('.') {
+                    self.i = s;
+                    return self.err("a number that isn't one");
+                }
+                Ok(Json::Num(n))
             }
             Some(_) => self.err("an unexpected character"),
         }
@@ -179,27 +199,35 @@ impl Parser<'_> {
                         b'f' => out.push(12),
                         b'u' => {
                             let mut cp = self.hex4()?;
-                            // a surrogate pair is one character
+                            // a surrogate pair is one character (half of one is U+FFFD)
                             if (0xD800..0xDC00).contains(&cp) && self.b[self.i..].starts_with(b"\\u") {
+                                let after = self.i;
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF);
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                } else {
+                                    self.i = after;
+                                }
                             }
                             let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
                             let mut buf = [0u8; 4];
                             out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         }
-                        other => out.push(other),
+                        b'"' | b'\\' | b'/' => out.push(e),
+                        _ => return self.err("an unknown escape"),
                     }
                 }
+                _ if c < 0x20 => return self.err("a control character in a string"),
                 _ => out.push(c),
             }
         }
     }
     fn hex4(&mut self) -> Result<u32, String> {
         let Some(h) = self.b.get(self.i..self.i + 4) else { return self.err("a short \\u escape") };
+        let n = h.iter().try_fold(0, |n, c| Some(n * 16 + (*c as char).to_digit(16)?));
         self.i += 4;
-        u32::from_str_radix(std::str::from_utf8(h).unwrap_or("x"), 16).map_err(|_| "JSON: a bad \\u escape".to_string())
+        n.map_or_else(|| self.err("a bad \\u escape"), Ok)
     }
 }
 
@@ -215,5 +243,14 @@ mod tests {
         assert_eq!(v.get("b").and_then(|b| b.get("c")).and_then(Json::str), Some("x\"é😀"));
         assert!(parse("[1,").is_err());
         assert!(v.get("missing").is_none());
+        let s = |t: &str| parse(t).unwrap().str().unwrap().to_string();
+        assert_eq!(s(r#""\/\\\u0041\ud83d\ude00\ud83dA\ud83d\u0042""#), "/\\A\u{1F600}\u{FFFD}A\u{FFFD}B");
+        for bad in ["01", "1.", "-", "+1", "1e", ".5", "1.e3", "--1", "1.2.3", r#""\q""#, r#""\u+123""#, r#""\u12""#, "\"a\nb\"", "\"a", "{\"a\" 1}", "{a: 1}", "[1,]", "nul", "1 2", ""] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        for ok in ["0", "-0.5E+10", "10", "[]", "{}", " null "] {
+            assert!(parse(ok).is_ok(), "{ok}");
+        }
+        assert!(parse(&"[".repeat(1 << 20)).unwrap_err().contains("too deep"));
     }
 }

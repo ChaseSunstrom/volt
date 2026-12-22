@@ -6,7 +6,7 @@ sidebar:
 ---
 
 A comptime function can build a type and declare the functions that go with it (see
-[Types built at compile time](/volt-bootstrap/guide/comptime/#types-built-at-compile-time)). Each
+[Types built at compile time](/volt/guide/comptime/#types-built-at-compile-time)). Each
 section below shows code you'd otherwise write by hand, then a comptime function that writes it
 for any type or list you give it. Every program here runs in the site's tests.
 
@@ -473,10 +473,12 @@ fn main() -> void {
 // expect: commands: toggle brighter true 10 4096
 ```
 
-One call can write a lot. [examples/units.volt](https://github.com/ChaseSunstrom/volt-bootstrap/blob/main/examples/units.volt)
-gives `conversions` 40 units and their lengths in meters, and it attaches a fn to `f64` for every
-pair (`d.km_to_mi()`, 1560 of them) and declares `convert(v, "km", "mi")` over all of them:
-`voltc expand examples/units.volt` lists every fn the call declared. [examples/attach_anything.volt](https://github.com/ChaseSunstrom/volt-bootstrap/blob/main/examples/attach_anything.volt)
+One call can write a lot.
+[examples/units.volt](https://github.com/ChaseSunstrom/volt/blob/main/examples/units.volt) gives
+`conversions` 40 units and their lengths in meters, and it attaches a fn to `f64` for every pair
+(`d.km_to_mi()`, 1560 of them) and declares `convert(v, "km", "mi")` over all of them:
+`voltc expand examples/units.volt` lists every fn the call declared.
+[examples/attach_anything.volt](https://github.com/ChaseSunstrom/volt/blob/main/examples/attach_anything.volt)
 adds `str` and `std::vec<T>` and a field printer, and
-[attach-foreign](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/attach-foreign)
+[attach-foreign](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/attach-foreign)
 attaches fns to a C struct and C++ classes.

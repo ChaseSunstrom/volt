@@ -45,7 +45,7 @@ public attach fn push(this: std::heap<T, A>&, value: T) -> void {
     val x = @read(&xs[i]);
     while (i > 0) {
         val up = (i - 1) / 2;
-        if (x.cmp(&xs[up]) >= 0) {
+        if ((&x).cmp(&xs[up]) >= 0) {
             break;
         }
         @write(&xs[i], @read(&xs[up]));
@@ -74,10 +74,10 @@ public attach fn pop(this: std::heap<T, A>&) -> T? {
             break;
         }
         var c = l;
-        if (l + 1 < xs.len && xs[l + 1].cmp(&xs[l]) < 0) {
+        if (l + 1 < xs.len && (&xs[l + 1]).cmp(&xs[l]) < 0) {
             c = l + 1;
         }
-        if (xs[c].cmp(&last) >= 0) {
+        if ((&xs[c]).cmp(&last) >= 0) {
             break;
         }
         @write(&xs[i], @read(&xs[c]));

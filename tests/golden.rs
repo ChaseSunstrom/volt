@@ -3,7 +3,7 @@
 // in stderr, each `// reject-stderr: ` line must not; `// os: linux` runs it only on the systems named). tests/fail/*.volt: `voltc check` must fail with every `// error: ` substring in its stderr (and no `// reject-stderr: ` one).
 // voltc is stage 1: voltc/src built by the bootstrap compiler.
 mod common;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// the text after each `// key:` line of src (one leading space dropped)
@@ -15,7 +15,7 @@ fn directives(src: &str, key: &str) -> Vec<String> {
 }
 
 /// the .volt files directly in dir, sorted (none if it doesn't exist)
-fn files(dir: &str) -> Vec<std::path::PathBuf> {
+fn files(dir: &str) -> Vec<PathBuf> {
     let mut v: Vec<_> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir))
         .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "volt")).collect())
         .unwrap_or_default();
@@ -23,60 +23,61 @@ fn files(dir: &str) -> Vec<std::path::PathBuf> {
     v
 }
 
+/// a program run: its stdout, exit code and what its stderr has to say are its directives'
+fn runs_as_said(bin: &Path, f: &Path) -> Option<Result<(), String>> {
+    let src = std::fs::read_to_string(f).unwrap();
+    if !common::os_ok(&src) {
+        return None;
+    }
+    let want = directives(&src, "expect").join("\n");
+    // `// exit: 132|133`: any of them (a trap is SIGILL on x86-64, SIGTRAP on arm64)
+    let want_codes: Vec<i32> = directives(&src, "exit").first().map(|s| s.split('|').map(|c| c.trim().parse().unwrap()).collect()).unwrap_or(vec![0]);
+    let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    // a program that hangs (a release build reading out of bounds can) fails instead of stopping the run
+    let out = common::run_for(Command::new(bin).arg("run").arg(f).args(&flags), 120);
+    let got = String::from_utf8_lossy(&out.stdout);
+    let code = if out.timed_out { 124 } else { out.code.unwrap_or(-1) };
+    // Windows ends a crashed program with an NTSTATUS: the code a signal gives elsewhere
+    let code = match code as u32 {
+        0xC000001D => 132, // an illegal instruction (a trap): SIGILL
+        0x80000003 => 133, // a breakpoint: SIGTRAP
+        0xC0000409 => 134, // __fastfail, which abort is: SIGABRT
+        0xC0000005 => 139, // an access violation: SIGSEGV
+        _ => code,
+    };
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err_missing = directives(&src, "expect-stderr").iter().any(|w| !err.contains(w.as_str()))
+        || directives(&src, "reject-stderr").iter().any(|w| err.contains(w.as_str()));
+    if got.trim_end() == want.trim_end() && want_codes.contains(&code) && !err_missing {
+        return Some(Ok(()));
+    }
+    Some(Err(format!("{}: exit {code} (want {want_codes:?})\n--- want\n{want}\n--- got\n{got}\n--- stderr\n{err}", f.display())))
+}
+
+/// a program that must not check: every `// error:` text is in stderr, and no `// reject-stderr:` one
+fn fails_as_said(bin: &Path, f: &Path) -> Result<(), String> {
+    let src = std::fs::read_to_string(f).unwrap();
+    let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    let out = Command::new(bin).arg("check").arg(f).args(&flags).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let wants = directives(&src, "error");
+    let rejected = directives(&src, "reject-stderr").iter().any(|w| stderr.contains(w.as_str()));
+    if out.status.success() || wants.is_empty() || wants.iter().any(|w| !stderr.contains(w.as_str())) || rejected {
+        return Err(format!("{}: want errors {wants:?}\n--- stderr\n{stderr}", f.display()));
+    }
+    Ok(())
+}
+
 #[test]
 fn golden() {
     let bin = common::voltc();
-    let mut failures = Vec::new();
-    let mut count = 0;
-    // programs: run, then compare stdout and the exit code
-    for f in files("tests/run").into_iter().chain(files("examples")) {
-        let src = std::fs::read_to_string(&f).unwrap();
-        if !common::os_ok(&src) {
-            continue;
-        }
-        count += 1;
-        let want = directives(&src, "expect").join("\n");
-        // `// exit: 132|133`: any of them (a trap is SIGILL on x86-64, SIGTRAP on arm64)
-        let want_codes: Vec<i32> = directives(&src, "exit").first().map(|s| s.split('|').map(|c| c.trim().parse().unwrap()).collect()).unwrap_or(vec![0]);
-        let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
-        // a program that hangs (a release build reading out of bounds can) fails instead of stopping the run
-        let out = common::run_for(Command::new(&bin).arg("run").arg(&f).args(&flags), 120);
-        let got = String::from_utf8_lossy(&out.stdout);
-        let code = if out.timed_out { 124 } else { out.code.unwrap_or(-1) };
-        // Windows ends a crashed program with an NTSTATUS: the code a signal gives elsewhere
-        let code = match code as u32 {
-            0xC000001D => 132, // an illegal instruction (a trap): SIGILL
-            0x80000003 => 133, // a breakpoint: SIGTRAP
-            0xC0000409 => 134, // __fastfail, which abort is: SIGABRT
-            0xC0000005 => 139, // an access violation: SIGSEGV
-            _ => code,
-        };
-        let err = String::from_utf8_lossy(&out.stderr);
-        let err_missing = directives(&src, "expect-stderr").iter().any(|w| !err.contains(w.as_str()))
-            || directives(&src, "reject-stderr").iter().any(|w| err.contains(w.as_str()));
-        if got.trim_end() != want.trim_end() || !want_codes.contains(&code) || err_missing {
-            failures.push(format!(
-                "{}: exit {code} (want {want_codes:?})\n--- want\n{want}\n--- got\n{got}\n--- stderr\n{}",
-                f.display(),
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-    }
-    // programs that must not check: every `// error:` text must be in stderr
-    for f in files("tests/fail") {
-        count += 1;
-        let src = std::fs::read_to_string(&f).unwrap();
-        let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
-        let out = Command::new(&bin).arg("check").arg(&f).args(&flags).output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let wants = directives(&src, "error");
-        // (and no `// reject-stderr: ` text)
-        let rejected = directives(&src, "reject-stderr").iter().any(|w| stderr.contains(w.as_str()));
-        if out.status.success() || wants.is_empty() || wants.iter().any(|w| !stderr.contains(w.as_str())) || rejected {
-            failures.push(format!("{}: want errors {wants:?}\n--- stderr\n{stderr}", f.display()));
-        }
-    }
-    assert!(failures.is_empty(), "{} of {count} golden tests failed:\n\n{}", failures.len(), failures.join("\n\n"));
+    let programs: Vec<PathBuf> = files("tests/run").into_iter().chain(files("examples")).collect();
+    let refused = files("tests/fail");
+    let mut results: Vec<_> = common::each(&programs, |f| runs_as_said(&bin, f)).into_iter().flatten().collect();
+    results.extend(common::each(&refused, |f| fails_as_said(&bin, f)));
+    let count = results.len();
+    let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    assert!(count > 0 && failures.is_empty(), "{} of {count} golden tests failed:\n\n{}", failures.len(), failures.join("\n\n"));
 }
 
 /// test.volt, the language sketch, parses
@@ -84,6 +85,33 @@ fn golden() {
 fn spec_sketch_parses() {
     let out = Command::new(common::voltc()).args(["parse", "test.volt", "--sexp"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// voltc parse --sexp prints the syntax tree of every program the goldens run, which between them use
+/// the whole grammar: an item a line, its brackets closed
+#[test]
+fn parse_prints_every_tree() {
+    let bin = common::voltc();
+    for f in files("tests/run").into_iter().chain(files("examples")) {
+        let out = Command::new(&bin).arg("parse").arg(&f).arg("--sexp").output().unwrap();
+        assert!(out.status.success(), "{}: {}", f.display(), String::from_utf8_lossy(&out.stderr));
+        let tree = String::from_utf8_lossy(&out.stdout);
+        // brackets outside "..." strings
+        let (mut depth, mut quoted, mut chars) = (0, false, tree.chars());
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if quoted => {
+                    chars.next();
+                }
+                '"' => quoted = !quoted,
+                '(' | '[' if !quoted => depth += 1,
+                ')' | ']' if !quoted => depth -= 1,
+                _ => {}
+            }
+        }
+        // (a program that only names another in its flags has none)
+        assert!((tree.starts_with('(') || tree.is_empty()) && depth == 0 && !quoted, "{}: the tree isn't whole ({depth} brackets left open):\n{tree}", f.display());
+    }
 }
 
 /// programs the LLVM backend can't lower (tests/llvm/c_partial_*.volt: a C struct only C can pass by
@@ -99,8 +127,7 @@ fn llvm_falls_back_to_c() {
         let out = Command::new(common::voltc()).arg("run").arg(&f).output().unwrap();
         let (got, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let want = directives(&src, "expect").join("\n");
-        // on Windows C is the default backend, so there's nothing to fall back from and no note
-        let notes = cfg!(windows) || directives(&src, "expect-stderr").iter().all(|w| err.contains(w.as_str()));
+        let notes = directives(&src, "expect-stderr").iter().all(|w| err.contains(w.as_str()));
         assert!(out.status.success() && got.trim_end() == want.trim_end() && notes, "{}:\n--- want\n{want}\n--- got\n{got}\n--- stderr\n{err}", f.display());
     }
 }
@@ -144,6 +171,38 @@ fn golden_layout_targets() {
     let o = voltc(&["run", "tests/llvm/layout_i386.volt", "--no-std", "--backend", "c", "--cc", "-m32", "--cfg", "arch=x86", "--cfg", "pointer_bits=32"]);
     let got = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success() && got == "wide 12 4 / C 12 4\ndbl 16 4 / C 16 4\ni64 4 f64 4\n", "i386's layout:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// a 32-bit program with std on an OS: i386 Linux through C (--cc -m32), where the C library's own
+/// structs aren't the 64-bit systems' (files, folders, clocks, socket timeouts) and malloc may align to
+/// 8. And a C compiler of the other pointer width is refused, saying what to pass
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn hosted_32_bit() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = |file: &str, args: &[&str]| Command::new(common::voltc()).args(["run", file, "--std", "std", "--backend", "c", "--cfg", "arch=x86", "--cfg", "pointer_bits=32"]).args(args).current_dir(root).output().unwrap();
+    let o = run("tests/run/std_net.volt", &[]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("builds for another CPU or pointer width") && err.contains("--cc -m32"), "32-bit C with a 64-bit compiler: {err}");
+    let cc = std::env::var("CC").unwrap_or("cc".into());
+    let mut c = Command::new(cc);
+    c.args(["-m32", "-x", "c", "-", "-lm", "-o", "/dev/null"]).stdin(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let m32 = c.spawn().and_then(|mut c| {
+        use std::io::Write;
+        c.stdin.take().unwrap().write_all(b"#include <stdio.h>\nint main(void) { return printf(\"\"); }\n")?;
+        c.wait()
+    });
+    if !m32.is_ok_and(|s| s.success()) {
+        eprintln!("hosted_32_bit: no cc -m32 here, not run");
+        return;
+    }
+    for name in ["std_net", "std_net_edges", "std_os", "std_fs_edges", "std_fs_posix", "std_threads", "simd", "f16_f128_print", "f16_f128_math"] {
+        let file = format!("tests/run/{name}.volt");
+        let want = directives(&std::fs::read_to_string(root.join(&file)).unwrap(), "expect").join("\n");
+        let o = run(&file, &["--cc", "-m32"]);
+        let got = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && got.trim_end() == want.trim_end(), "{name} on i386:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+    }
 }
 
 /// packages precompiled with `voltc lib` and linked: same output as compiling them from source
@@ -268,11 +327,11 @@ fn f128_soft_c() {
     assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
     let text = String::from_utf8_lossy(&c.stdout);
     let prelude = include_str!("../runtime/prelude.h");
-    for op in ["volt_q_mul(", "volt_q_div(", "volt_q_gt(", "volt_q_hex(", "volt_q_from(f16, ", "volt_q_to(f64, ", "volt_q_to(i64, "] {
+    for op in ["volt_q_mul(", "volt_q_div(", "volt_q_gt(", "volt_q_hex(", "volt_q_from(f16, ", "volt_q_to(f64, ", "volt_f128_to_i64("] {
         assert!(text.matches(op).count() > prelude.matches(op).count(), "floats_wide's C has no {op}");
     }
     // f128_ops through both C compilers, natively and soft (golden runs them all through LLVM), and
-    // f128_exact's constants (T-0477): a native quad type reads volt_q_hex's text, the soft path its bits
+    // f128_exact's constants: a native quad type reads volt_q_hex's text, the soft path its bits
     let runs = [("floats_wide", "cc", true), ("softquad", "cc", true), ("f128_ops", "gcc", true), ("f128_ops", "clang", true), ("f128_ops", "gcc", false), ("f128_ops", "clang", false), ("f128_rem", "gcc", true), ("f128_rem", "clang", false), ("f128_exact", "gcc", false), ("f128_exact", "clang", false), ("f128_exact", "clang", true)];
     // Windows: PATH's clang is LLVM's own (MSVC's ABI and libraries) and its gcc another MinGW's, so
     // each runs through $CC, the program's compiler, the way a program builds there: natively on
@@ -314,6 +373,57 @@ fn u128_literals_c() {
     let got = String::from_utf8_lossy(&o.stdout);
     let want = directives(&std::fs::read_to_string(root.join(file)).unwrap(), "expect").join("\n");
     assert!(o.status.success() && got.trim_end() == want, "u128_literals in C printed:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// the debug info of a debug build names an enum's values, and a tagged union's, optional's, error
+/// union's and C union's members, which a debugger showed as "no data fields"
+#[test]
+fn debug_info_names_enums() {
+    let o = Command::new(common::voltc()).args(["emit-llvm", "tests/llvm/debug_info.volt", "--profiler"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let ir = String::from_utf8_lossy(&o.stdout);
+    let wants = [
+        "DW_TAG_enumeration_type, name: \"color\"",
+        "!DIEnumerator(name: \"GREEN\", value: 7, isUnsigned: true)",
+        "DW_TAG_enumeration_type, name: \"shape::tag\"",
+        "!DIEnumerator(name: \"RECT\", value: 2, isUnsigned: true)",
+        "DW_TAG_member, name: \"CIRCLE\"",
+        "DW_TAG_member, name: \"RECT\"",
+        "!DIEnumerator(name: \"BAD\"",
+        "DW_TAG_member, name: \"is_some\"",
+        "DW_TAG_member, name: \"error\"",
+        "DW_TAG_member, name: \"word\"",
+        "DW_TAG_member, name: \"real\"",
+    ];
+    let missing: Vec<_> = wants.iter().filter(|w| !ir.contains(*w)).collect();
+    assert!(missing.is_empty(), "debug_info.volt's IR lacks {missing:?}");
+}
+
+/// what C leaves undefined and Volt doesn't, through the C backend optimized by each C compiler (which
+/// take different liberties with it): the smallest int / -1, a float past an int's range, pointers of
+/// different types to the same memory, floats kept wider than their type. Golden runs these through
+/// LLVM
+#[test]
+fn undefined_in_c() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for cc in ["cc", "clang"] {
+        // (Windows: PATH's clang is LLVM's own, for MSVC's libraries: $CC is the one voltc builds with)
+        if cc != "cc" && (cfg!(windows) || Command::new(cc).arg("--version").output().is_err()) {
+            continue;
+        }
+        for prog in ["release_div_min", "cast_float_to_int", "pointer_cast_alias_c", "float_steps", "int_literal_float"] {
+            let file = format!("tests/run/{prog}.volt");
+            let want = directives(&std::fs::read_to_string(root.join(&file)).unwrap(), "expect").join("\n");
+            let mut voltc = Command::new(common::voltc());
+            voltc.args(["run", &file, "--backend", "c", "--release"]).current_dir(root);
+            if !cfg!(windows) {
+                voltc.env("CC", cc);
+            }
+            let o = voltc.output().unwrap();
+            let got = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && got.trim_end() == want, "{prog} in C ({cc} -O2) printed:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
 }
 
 /// tests/run/strings_multiline.volt saved with Windows line endings prints the same: a \r\n in a

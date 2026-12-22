@@ -1,6 +1,6 @@
 // a header kept out of Volt's C (its own standard, C89) whose functions nothing defines: the program
 // links and runs, and calling one panics naming it, the one called through a wrapper (a long double)
-// as the one called directly does (c_kept_undefined_plain.volt) (T-0320)
+// as the one called directly does (c_kept_undefined_plain.volt)
 // os: linux
 // (only ELF linkers take a weak reference to what nothing defines and leave it null: Mach-O's refuses
 // it, and COFF's wrapper callee is a plain reference)

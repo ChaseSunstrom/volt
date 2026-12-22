@@ -1,3 +1,5 @@
+// volt.h: C headers, the types, and the declarations of every function and global
+
 // ---------- types ----------
 
 typedef struct v_shape v_shape;

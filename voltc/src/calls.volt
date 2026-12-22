@@ -125,7 +125,6 @@ attach fn call(this: checker&, callee: expr&, args: std::vec<expr>&, want: u32?,
 
 // call through a value: a C fn pointer, a fn(...) value (its fn and env) or a closure
 attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span) -> compile_error!tval {
-    // an @owns struct holding a fn value (std::func), or a reference to one: called as that fn
     var f = f0;
     var held = f.ty;
     var place = f.c;
@@ -133,9 +132,17 @@ attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span
         .REF(x) => {
             held = x;
             place = this.ir.deref(f.c, x);
+            if (this.callable(x) && this.fn_holder(x) == null) {
+                // a reference to a closure or fn value: that one, where it is
+                f.ty = x;
+                f.c = place;
+                f.lv = true;
+                f.owner = null;
+            }
         },
         default => {},
     }
+    // an @owns struct holding a fn value (std::func), or a reference to one: called as that fn
     val hf = this.fn_holder(held);
     if (hf) {
         if (held == f.ty && !f.lv) {
@@ -198,7 +205,14 @@ attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span
     }
     val site = this.open_site(callee, ret);
     var vals: std::vec<tval> = {};
-    put(&vals, f);
+    if (kind == 2 && f.lv) {
+        // its body gets the closure by reference, as what it captured lives there
+        var at = vnew(this.t.ref_to(fty), this.ir.addr(f.c, this.t.ref_to(fty)));
+        at.pure = f.pure;
+        put(&vals, at);
+    } else {
+        put(&vals, f);
+    }
     for (i) in 0..args.len {
         val a = args.at(i);
         if (i < ps.len) {
@@ -246,8 +260,8 @@ attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span
         val fir = this.ci(closure).fn_ir;
         val pt = this.t.ref_to(fty);
         var all: std::vec<u32> = {};
-        if (vals.at(0).lv) {
-            put(&all, this.ir.addr(vals.at(0).c, pt));
+        if (f.lv) {
+            put(&all, vals.at(0).c);
             for (x&) in cs.items() {
                 put(&all, *x);
             }
@@ -362,9 +376,40 @@ attach fn cast_scalar(this: checker&, t: u32) -> bool {
         .CSTR => { return true; },
         .FN_PTR(a, b, c) => { return true; },
         .OPT(i) => { return this.t.is_niche(i); },
-        .ENUM(e) => { return this.ei(e).c_enum; }, // a C enum converts as its number
+        .ENUM(e) => { return !this.ei(e).has_payload; }, // (as its number)
         default => { return false; },
     }
+}
+
+val FIELD_DEFAULT_ARGS: str = "@field_default(T, \"name\") takes a struct type and a field's name";
+
+// a field a literal may leave out
+struct default_at {
+    sid: u32;
+    f: field_info;
+}
+
+// the field @field_default(t, name) is about; one with nothing to give is an error
+attach fn default_field(this: checker&, t: u32, name: cval, name_at: span, span: span) -> compile_error!default_at {
+    var fname = S("");
+    match (name) {
+        .STR(s) => { fname = copy s; },
+        default => { return fails(name_at, "@field_default(T, \"name\"): the name is a comptime string"); },
+    }
+    match (*this.t.get(t)) {
+        .STRUCT(sid) => {
+            for (f&) in (try this.struct_fields(sid, span)).items() {
+                if (f.name == fname.as_str()) {
+                    if (f.fallback == null && this.t.opt_inner(f.ty) == null && !this.t.is_ptr(f.ty)) {
+                        return fail(span, fmt2("{}'s field '{}' has no default", this.ty_name(t), move fname));
+                    }
+                    return { sid: sid, f: *f };
+                }
+            }
+        },
+        default => {},
+    }
+    return fail(span, fmt2("{} has no field '{}'", this.ty_name(t), move fname));
 }
 
 // The @builtins that generate code: sizeof, alignof, offsetof, cast, write, slice, read, volatile_read,
@@ -443,31 +488,12 @@ attach fn builtin(this: checker&, name: str, gargs: std::vec<garg>&, args_opt: s
     if (name == "field_default") {
         // @field_default(T, "name"): what a literal of struct T that leaves the field out gives it
         if (args.len != 2) {
-            return fails(span, "@field_default(T, \"name\") takes a struct type and a field's name");
+            return fails(span, FIELD_DEFAULT_ARGS);
         }
         val t = try this.garg_type(args.at(0));
         val n = try this.garg_value(args.at(1));
-        var fname = S("");
-        match (try this.ct_eval(n, null)) {
-            .STR(s) => { fname = copy s; },
-            default => { return fails(n.span, "@field_default(T, \"name\"): the name is a comptime string"); },
-        }
-        match (*this.t.get(t)) {
-            .STRUCT(sid) => {
-                val nf = (try this.struct_fields(sid, span)).len;
-                for (i) in 0..nf {
-                    val f = *(try this.struct_fields(sid, span)).at(i);
-                    if (f.name == fname.as_str()) {
-                        if (f.fallback == null && this.t.opt_inner(f.ty) == null && !this.t.is_ptr(f.ty)) {
-                            return fail(span, fmt2("{}'s field '{}' has no default", this.ty_name(t), move fname));
-                        }
-                        return this.field_default(sid, &f, span);
-                    }
-                }
-            },
-            default => {},
-        }
-        return fail(span, fmt2("{} has no field '{}'", this.ty_name(t), move fname));
+        val d = try this.default_field(t, try this.ct_eval(n, null), n.span, span);
+        return this.field_default(d.sid, &d.f, span);
     }
     if (name == "offsetof") {
         if (args.len != 2) {
@@ -510,12 +536,15 @@ attach fn builtin(this: checker&, name: str, gargs: std::vec<garg>&, args_opt: s
             },
             default => {},
         }
-        // a literal past i128's maximum is a u128 cast to one; one cast to f128 is read as one, as
-        // `as f128` and the compile-time @cast read it (T-0477)
-        if ((past_i128_lit(e) && to == int_id(int_ty::U128)) || to == F128) {
+        // a literal past i128's maximum is a u128 cast to one; literals cast to f128 are read as
+        // f128s, as `as f128` and the compile-time @cast read them
+        if ((past_i128_lit(e) && to == int_id(int_ty::U128)) || (to == F128 && only_literals(e))) {
             want = to;
         }
-        val v = try this.expr(e, want);
+        var v = try this.expr(e, want);
+        if (v.lit != null && (to == F32 || to == F16) && this.coercible(&v, to)) {
+            v = try this.coerce(v, to, span); // a literal is rounded once, not to an f64 first
+        }
         if (this.cast_scalar(v.ty) && this.cast_scalar(to)) {
             var r = vnew(to, this.ir.conv(v.c, to));
             r.pure = v.pure;

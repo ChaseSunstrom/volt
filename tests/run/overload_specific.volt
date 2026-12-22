@@ -1,5 +1,4 @@
 use std::io;
-use std::compare;
 // between generic versions that fit equally well, the more specific one wins: a generic type's own
 // eq and cmp beat std::compare's blanket <T> ones, wherever std calls them
 

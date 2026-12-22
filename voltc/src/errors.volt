@@ -29,26 +29,31 @@ attach fn error_coerce(this: checker&, v: tval, to: u32, span: span) -> compile_
             e = x;
             t = y;
         },
-        .ANYERR => { return retyped(&v, ANYERR, this.err_code(v.ty, v.c)); },
+        .ANYERR => { return retyped(&v, ANYERR, try this.just_code(&v)); },
         default => { return fails(span, "not an error union"); },
     }
     match (*this.t.get(v.ty)) {
         .ERR_UNION(x, y) => {
             val tmp = this.tmp_local("e", v.ty);
+            val code = this.eu_code(v.ty, tmp.c);
+            var pre = nodes(this.ir.decl(tmp.id, v.c));
+            if (!v.lv && (try this.needs_drop(x))) {
+                put(&pre, this.ir.if_(this.nonzero(code), try this.drop_err(x, tmp.c), null));
+            }
             var inits: std::vec<field_init> = {};
-            put(&inits, { field: 0, value: this.eu_code(v.ty, tmp.c) });
+            put(&inits, { field: 0, value: code });
             if (t != VOID) {
                 put(&inits, { field: 1, value: this.ir.field(tmp.c, 1, t) });
             }
             val agg = this.ir.node(ir_kind::AGG(move inits), to);
-            return with_prov(vnew(to, this.ir.seq(nodes(this.ir.decl(tmp.id, v.c)), agg, to)), &v);
+            return with_prov(vnew(to, this.ir.seq(move pre, agg, to)), &v);
         },
         default => {},
     }
     if (this.is_error_ty(v.ty) && (v.ty == e || e == ANYERR)) {
         var conv = v.c;
         if (v.ty != e) {
-            conv = this.err_code(v.ty, v.c);
+            conv = try this.just_code(&v);
         }
         var inits: std::vec<field_init> = {};
         put(&inits, { field: 0, value: conv });
@@ -63,6 +68,23 @@ attach fn error_coerce(this: checker&, v: tval, to: u32, span: span) -> compile_
     var inits: std::vec<field_init> = {};
     put(&inits, { field: 1, value: inner.c });
     return retyped(&inner, to, this.ir.node(ir_kind::AGG(move inits), to));
+}
+
+// error value v's code, all an `error` keeps of it: a payload v owned is deleted (a place's stays there)
+attach fn just_code(this: checker&, v: tval&) -> compile_error!u32 {
+    if (v.lv || !(try this.needs_drop(v.ty))) {
+        return this.err_code(v.ty, v.c);
+    }
+    val tmp = this.tmp_local("e", v.ty);
+    val d = try this.drop_fn(v.ty);
+    val drop_it = this.call_fn(d, nodes(this.ir.addr(tmp.c, this.t.ref_to(v.ty))), VOID);
+    return this.ir.seq(nodes2(this.ir.decl(tmp.id, v.c), drop_it), this.err_code(v.ty, tmp.c), ANYERR);
+}
+
+// deletes the error (of set e) that error union c holds; its code stays readable
+attach fn drop_err(this: checker&, e: u32, c: u32) -> compile_error!u32 {
+    val d = try this.drop_fn(e);
+    return this.call_fn(d, nodes(this.ir.addr(this.ir.field(c, 0, e), this.t.ref_to(e))), VOID);
 }
 
 // a call of the error return trace's runtime fn (volt_ert_origin, volt_ert_note) with span's site
@@ -111,7 +133,12 @@ attach fn try_expr(this: checker&, x: expr&, span: span) -> compile_error!tval {
     val out = this.ir.node(ir_kind::AGG(move inits), ret);
     val exit = this.fn_exit(out, move defers, this.ret_slot());
     // (the error passes up through this try: its return trace notes the site)
-    val pass = this.ir.block(nodes2(this.ert_call("volt_ert_note", span), exit));
+    var up = nodes(this.ert_call("volt_ert_note", span));
+    if (e != re && (try this.needs_drop(e))) {
+        put(&up, try this.drop_err(e, tmp.c)); // an `error` keeps the code only
+    }
+    put(&up, exit);
+    val pass = this.ir.block(move up);
     val stmts = nodes2(this.ir.decl(tmp.id, v.c), this.ir.if_(this.nonzero(code), pass, null));
     if (t == VOID) {
         return vnew(t, this.ir.seq(move stmts, null, t));
@@ -202,7 +229,7 @@ attach fn catch_inner(this: checker&, v: tval, e: u32, t: u32, cap: catch_cap*, 
     if (h.ty == VOID) {
         return fails(handler.span, "catch needs a value here, or a block that leaves (return/break)");
     }
-    val hv = try this.coerce(h, t, handler.span);
+    val hv = try this.take_into(h, t, handler.span); // (an owned local moves, only where the handler runs)
     val r = this.tmp_local("r", t);
     put(&arm, this.ir.assign(r.c, hv.c));
     extend(&arm, try this.scope_exit_code(top, top, false));
@@ -271,7 +298,7 @@ attach fn orelse(this: checker&, a: expr&, b: expr&, span: span) -> compile_erro
             },
         }
     }
-    val a0 = try this.expr(a, null);
+    val a0 = this.whole_place(a) ?? try this.expr(a, null);
     val av = try this.take(a0, a.span); // the payload comes out, so an owning optional moves
     if (this.t.is_ptr(av.ty)) {
         // p ?? x: a T* that isn't null is a T& (void* stays void*)
@@ -327,7 +354,7 @@ struct cond_code {
 
 // condition of if/while: bool, or an optional (present?). A local optional gets narrowed.
 attach fn cond(this: checker&, c: expr&) -> compile_error!cond_code {
-    val v = try this.expr(c, BOOL);
+    val v = this.whole_place(c) ?? try this.expr(c, BOOL);
     if (this.t.is_ptr(v.ty)) {
         // a pointer is true when it isn't null; a local T* narrows to a T& inside
         val test = this.ir.binary(binop_ir::NE, v.c, this.ir.node(ir_kind::NULLPTR, v.ty), BOOL);
@@ -355,6 +382,30 @@ attach fn cond(this: checker&, c: expr&) -> compile_error!cond_code {
     }
     val b = try this.coerce(v, BOOL, c.span);
     return { test: b.c, narrow: null };
+}
+
+// e as the whole optional or pointer it is, when an if or while around has narrowed it: the branch
+// may have changed it since, and tests it again (`if (cur)`, `cur ?? x`, `cur == null`). None for a
+// value that is itself a condition (a bool?'s bool)
+attach fn whole_place(this: checker&, e: expr&) -> tval? {
+    val key = this.place_key(e) ?? return null;
+    val l = this.lookup_local(key) ?? return null;
+    val c = l.orig_c ?? return null;
+    val t = this.t.ref_inner(l.ty) ?? l.ty;
+    if (t == BOOL || this.t.is_ptr(t) || this.t.opt_inner(t) != null) {
+        return null;
+    }
+    if (this.opts.lsp) {
+        this.lsp_local_use(c, key, l.orig_ty, e.span);
+    }
+    var v = vpure(l.orig_ty, c);
+    v.lv = true;
+    v.mutable = l.mutable;
+    v.ro = l.ro;
+    v.via = l.via;
+    v.root = l.root;
+    v.own = l.own;
+    return v;
 }
 
 // "x", "x.a.b", "this.next": places that narrowing can name
@@ -409,15 +460,7 @@ attach fn wrapper_field(this: checker&, b: tval&, name: str, span: span) -> comp
             if (b.lv) {
                 // a place: .value names the payload in place (a borrow: ownership stays put, and
                 // &x.value is its address)
-                val pt = this.t.ref_to(b.ty);
-                val o = this.tmp_local("o", pt);
-                val obj = this.ir.deref(o.c, b.ty);
-                var stmts = nodes(this.ir.decl(o.id, this.ir.addr(b.c, pt)));
-                val p = this.opt_parts(b.ty, obj);
-                put(&stmts, this.ir.if_(this.ir.unary(unop_ir::NOT, p.has, BOOL), this.on_bad("unwrapped a null value", loc), null));
-                val it = this.t.ref_to(inner);
-                val at = this.ir.seq(move stmts, this.ir.addr(p.value, it), it);
-                var r = vnew(inner, this.ir.deref(at, inner));
+                var r = vnew(inner, this.opt_place(b.ty, b.c, inner, span));
                 r.lv = true;
                 r.mutable = b.mutable;
                 return r;

@@ -57,8 +57,12 @@ In a `--release` build the default allocator keeps a free list per thread for ea
 class up to 256 bytes, cut from 64 KiB chunks. A small `box` or a short `vec` costs a load and a
 store instead of a trip through `malloc`, and needs no lock. A debug build instead stores each
 block's size in front of it and checks every `free` and `realloc` against it, since a free with the
-wrong size would corrupt a release build's lists. Freed small blocks stay on their thread's lists:
-the memory goes back to the program, not to the system.
+wrong size would corrupt a release build's lists.
+
+A freed small block goes on the list of the thread that freed it, wherever it was allocated. A
+thread keeps up to 128 KiB of each size; what it has past that, and all it has when it ends, any
+thread can use. So one thread can free what another allocates for as long as a program runs. The
+memory goes back to the program, not to the system.
 
 `arena`, `fixed_buffer` and `failing` hold state. You use them through the handle that
 `allocator()` returns, so every container shares that one state. They have to outlive everything

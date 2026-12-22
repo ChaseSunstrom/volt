@@ -21,7 +21,7 @@ drive frames yourself, and an event loop can be a library on top.
 
 A plain call of an async fn (without `async`) just runs it to the end. Resuming a frame that has
 finished, or awaiting one twice, stops the program (`panic: resumed a frame that already
-finished`), in release builds too.
+finished`, `panic: awaited a frame that was already awaited`), in release builds too.
 
 ```volt
 use std::io;
@@ -104,7 +104,7 @@ fn main() -> void {
 // expect: true true
 ```
 
-A frame waiting on a [Rust future](/volt-bootstrap/interop/rust-and-zig/#volt-calls-rust) is
+A frame waiting on a [Rust future](/volt/interop/rust-and-zig/#volt-calls-rust) is
 passed over until the future's waker fires, and while every unfinished frame waits, `run_all`
 sleeps until one is woken: no polling, no timer. `await` of such a frame sleeps the same way, and
 `resume` of it returns at once while it isn't done. On bare metal nothing runs a waker, so nothing
@@ -187,8 +187,8 @@ A string's or vec's text is in memory of its own, so a view of it moves safely.
 start code, C, an `extern "C" fn` pointer), they run their frame to the end, as a plain call does.
 A bodiless `extern` fn can't be async, since a C function has no frame. `suspend` can't go in a
 `match`, loop or block used as a value, or in a defer that a `break` or `continue` from inside an
-expression runs (`x ?? break`). An async fn can't start itself with `async` (its frame
-would hold itself), but it can call or `await` itself.
+expression runs (`x ?? break`). An async fn can't start itself with `async` (its frame would hold
+itself), but it can call or `await` itself.
 
 A Rust crate's `async fn` comes in as a Volt async fn: see
-[Volt calls Rust](/volt-bootstrap/interop/rust-and-zig/#volt-calls-rust).
+[Volt calls Rust](/volt/interop/rust-and-zig/#volt-calls-rust).

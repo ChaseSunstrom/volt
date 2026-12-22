@@ -27,6 +27,7 @@ use std::fmt;
 
 // what clang says of an imported class (see probe)
 struct cpp_traits {
+    unread: bool = false;       // clang couldn't say what it can do
     trivial: bool = false;      // trivially copyable: Volt holds it by value, else by handle
     destructible: bool = false; // its destructor can be called from outside, so Volt can own one
     copyable: bool = false;     // it can be made from a const& (it isn't abstract, its copy constructor is public)
@@ -85,9 +86,9 @@ struct cpp_gen {
     c: checker&;
     out: std::string = {};
     // the functions declared in the scope last asked about (a header's own try_f wins over the
-    // try_ form made for f): which scope, and their names
+    // try_ form made for f): which scope, and their names with how many have each
     sib_of: clang::CXCursor? = null;
-    sib_names: std::map<str, bool> = {};
+    sib_names: std::map<str, u32> = {};
     // the functions each namespace declares, all its blocks together, as "USR name" (read once)
     ns_read: bool = false;
     ns_names: std::map<str, bool> = {};
@@ -122,9 +123,14 @@ struct cpp_gen {
     forms: std::map<str, cpp_form> = {};
     variants: std::map<str, str> = {};
     pending: std::vec<std::string> = {};
-    inst_src: std::string = {};   // the headers and clang's arguments, for the instances' traits
-    inst_args: std::vec<str> = {};
-    inst_tu: clang_tu = { index: null, tu: null }; // where they're asked (its preamble the headers)
+    inst_src: std::string = {};   // the headers and clang's arguments, for the probes (once probe_head
+    inst_files: std::string = {}; // the files they came to (read_files)
+    enumerators: std::vec<unnamed_const> = {}; // unnamed enums', and macros' (add_enumerators)
+    in_field: bool = false;       // a field's type is asked for: where it is counts, not what C++ calls it
+    inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
+    head_asked: bool = false;
+    inst_opts: u32 = 260;         // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse
+    inst_tu: clang_tu = { index: null, tu: null }; // where the instances' traits and forms are asked
     classes: std::map<str, str> = {};
     // the classes and class templates prune left out (no Volt layout, no handle): nothing that names
     // one gets a form
@@ -177,6 +183,7 @@ struct cpp_gen {
     volt_maps: bool = false;
     // the Volt fns reading an override's argument (virt_reader), by its C++ type
     readers: std::map<str, str> = {};
+    with_modules: bool = false; // the headers import a C++20 module (import std;), or are one
     // a C++20 module's interface, read as its importers see it (kids): its file, and where its
     // export blocks are in it ([from, to) offsets)
     module_file: std::string = {};
@@ -185,6 +192,9 @@ struct cpp_gen {
     // a foreign template's instance by its leading arguments (map<int, int>) -> the whole type a
     // header wrote that way (its defaults filled in): what Volt's name for it stands for
     defaulted: std::map<str, str> = {};
+    // a template's first parameter with a default, by USR, when finding it took a look at every
+    // declaration of it (first_default)
+    late_defaults: std::map<str, usize?> = {};
     // what clang says of each class (C++ qualified names): one that isn't trivially copyable Volt
     // holds by handle
     traits: std::map<str, cpp_traits> = {};
@@ -276,7 +286,9 @@ attach fn skip(this: cpp_gen&, c: clang::CXCursor) -> bool {
 }
 
 // a declaration of the C++ library the use names (std_stems): a public name (no _Reserved one, no
-// __detail namespace) in a file implementing one of the named headers (<map>: bits/stl_map.h)
+// __detail namespace) in a file implementing one of the named headers: one with its name in it
+// (<map>: libstdc++'s bits/stl_map.h), or one in libc++'s directory for it (<charconv>:
+// __charconv/to_chars_integral.h, <locale>: __locale_dir/)
 attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     if (this.std_stems.len == 0) {
         return false;
@@ -292,7 +304,15 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     val full = f.as_str();
     var from: usize = 0;
     for (i) in 0..full.len {
-        if (full[i] == '/') {
+        if (full[i] == '/' || full[i] == '\\') {
+            if (starts_with(full[from..i], "__")) {
+                val dir = full[from + 2..i];
+                for (st&) in this.std_stems.items() {
+                    if (starts_with(dir, st.as_str()) && (dir.len == st.len() || dir[st.len()..dir.len] == "_dir")) {
+                        return true;
+                    }
+                }
+            }
             from = i + 1;
         }
     }
@@ -305,7 +325,99 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     return false;
 }
 
-// the C++ qualified name of a declaration: geo::Shape
+// the namespace, class or file c is declared in: an extern "C" block's declarations are the ones of
+// where the block is
+fn scope_of(c: clang::CXCursor) -> clang::CXCursor {
+    var up = clang::clang_getCursorSemanticParent(c);
+    while (clang::clang_getCursorKind(up) == clang::CXCursor_LinkageSpec) {
+        up = clang::clang_getCursorSemanticParent(up);
+    }
+    return up;
+}
+
+// is c a struct, class, union or enum?
+fn is_tag(c: clang::CXCursor) -> bool {
+    val k = clang::clang_getCursorKind(c);
+    return k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassDecl || k == clang::CXCursor_UnionDecl || k == clang::CXCursor_EnumDecl;
+}
+
+// a struct, class, union or enum something else in its scope has the name of (struct stat and stat();
+// struct foo { struct bar { int x; } bar; };), which is what C++ means by the plain name: what the
+// import writes calls the type by an alias, declared after the headers (volt_tag_stat)
+struct hidden_tag {
+    name: std::string; // qualified: foo::bar
+    alias: std::string;
+}
+
+// those of the program's imports so far (they share a C++ unit)
+// ponytail: one list for the process, so of two embedded VMs loading C++ imports by turns, one can lose
+// the other's; a list in each checker if that's ever met
+var hidden_tags: std::vec<hidden_tag> = {};
+
+fn hidden_as(name: str) -> str? {
+    for (h&) in hidden_tags.items() {
+        if (h.name.as_str() == name) {
+            return h.alias.as_str();
+        }
+    }
+    return null;
+}
+
+// a C++ type for what the import writes: as clang spells it, with a hidden tag by its alias
+fn cpp_type(t: clang::CXType) -> std::string {
+    val said = type_spelling(t);
+    var any = false;
+    for (h&) in hidden_tags.items() {
+        any = any || contains(said.as_str(), h.name.as_str());
+    }
+    if (!any) {
+        return said;
+    }
+    val s = said.as_str();
+    var out: std::string = {};
+    var i: usize = 0;
+    while (i < s.len) {
+        if (!ident_char(s[i])) {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        var j = i;
+        while (j < s.len && (ident_char(s[j]) || (s[j] == ':' && j + 2 < s.len && s[j + 1] == ':' && ident_char(s[j + 2])) || (s[j] == ':' && s[j - 1] == ':'))) {
+            j += 1;
+        }
+        // (not a part of a file's path: an unnamed type's spelling has where it is)
+        val path = i > 0 && (s[i - 1] == '/' || s[i - 1] == '\\' || s[i - 1] == '.' || s[i - 1] == '-' || s[i - 1] == ':');
+        val alias: str? = if (path || (j < s.len && (s[j] == '/' || s[j] == '\\'))) null else hidden_as(s[i..j]);
+        if (alias) {
+            val words: str[4] = { "struct ", "class ", "union ", "enum " };
+            for (word) in words {
+                if (ends_with(out.as_str(), word)) {
+                    out.bytes.len -= word.len;
+                }
+            }
+            out.append(alias);
+        } else {
+            out.append(s[i..j]);
+        }
+        i = j;
+    }
+    return out;
+}
+
+// text the import wrote as a person reads it: C++'s own names for the hidden tags
+fn as_shown(text: str) -> std::string {
+    var out = S(text);
+    for (h&) in hidden_tags.items() {
+        if (contains(out.as_str(), h.alias.as_str())) {
+            out = replace_all(out.as_str(), h.alias.as_str(), h.name.as_str());
+        }
+    }
+    return out;
+}
+
+// the C++ qualified name of a declaration: geo::Shape; none for an unnamed class or enum, or what's in
+// one (but an anonymous union's or struct's members are its class's). A hidden tag's is its alias
 fn cpp_qual(c: clang::CXCursor) -> std::string {
     var parts: std::vec<std::string> = {};
     var cur = c;
@@ -314,7 +426,11 @@ fn cpp_qual(c: clang::CXCursor) -> std::string {
         if (k == clang::CXCursor_TranslationUnit || clang::clang_Cursor_isNull(cur) != 0) {
             break;
         }
-        put(&parts, cursor_name(cur));
+        val name = cursor_name(cur);
+        if (name.len() == 0 && is_tag(cur) && (parts.len == 0 || clang::clang_Cursor_isAnonymousRecordDecl(cur) == 0)) {
+            return S("");
+        }
+        put(&parts, move name);
         cur = clang::clang_getCursorSemanticParent(cur);
     }
     var out: std::string = {};
@@ -328,6 +444,12 @@ fn cpp_qual(c: clang::CXCursor) -> std::string {
             out.append("::");
         }
         out.append(parts.at(i).as_str());
+    }
+    if (hidden_tags.len > 0 && is_tag(c)) {
+        val alias = hidden_as(out.as_str());
+        if (alias) {
+            return S(alias);
+        }
     }
     return out;
 }
@@ -343,14 +465,14 @@ fn std_template(t: clang::CXType) -> std::string? {
     if (clang::clang_Cursor_isNull(tmpl) != 0) {
         return null;
     }
-    var ns = clang::clang_getCursorSemanticParent(tmpl);
+    var ns = scope_of(tmpl);
     while (clang::clang_getCursorKind(ns) == clang::CXCursor_Namespace && clang::clang_Cursor_isInlineNamespace(ns) != 0) {
-        ns = clang::clang_getCursorSemanticParent(ns);
+        ns = scope_of(ns);
     }
     if (clang::clang_getCursorKind(ns) != clang::CXCursor_Namespace || cursor_name(ns).as_str() != "std") {
         return null;
     }
-    if (clang::clang_getCursorKind(clang::clang_getCursorSemanticParent(ns)) != clang::CXCursor_TranslationUnit) {
+    if (clang::clang_getCursorKind(scope_of(ns)) != clang::CXCursor_TranslationUnit) {
         return null;
     }
     return cursor_name(tmpl);
@@ -377,7 +499,11 @@ fn vname(n: str) -> std::string {
 
 attach fn line(this: cpp_gen&, text: str) -> void {
     push_n(&this.out, ' ', this.depth * 4);
-    this.out.append(text);
+    if (starts_with(text, "//")) {
+        this.out.append(as_shown(text).as_str());
+    } else {
+        this.out.append(text);
+    }
     this.out.push('\n');
 }
 
@@ -392,7 +518,7 @@ fn strip_const(s: str) -> str {
 
 // the Volt type of a C++ type, or none; tparams are the enclosing template's type parameters
 attach fn vtype(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&) -> std::string? {
-    val sp = type_spelling(t);
+    val sp = cpp_type(t);
     for (p&) in tparams.items() {
         if (strip_const(sp.as_str()) == *p) {
             return S(*p);
@@ -547,10 +673,15 @@ attach fn record_form(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
     // (tcur is this parse's: cursors may hold an earlier one's)
     var count = @cast<u32>(n);
     if (this.cursors.get(tq.as_str()) != null) {
-        val tps = template_params(defaults_decl(primary_of(tcur)), false) ?? return null;
+        val tps = this.template_params(this.named_decl(primary_of(tcur)), false) ?? return null;
         if (@cast<u32>(tps.len) < count) {
             count = @cast<u32>(tps.len);
         }
+    }
+    // (an instance handle's: Volt's generic has no place for the argument, or gives C++ back another
+    // instance, box<signed char> for a box<char>)
+    if (tparams.len == 0 && this.templates.get(tq.as_str()) != null && (!this.rest_defaults(t, count) || (!this.in_field && !this.round_trips(ct, 0)))) {
+        return null;
     }
     var out = S(*base);
     out.push('<');
@@ -608,14 +739,14 @@ attach fn handle_of(this: cpp_gen&, t: clang::CXType) -> std::string? {
         // complete there, so clang hasn't picked: the probe asks
         val pq = cpp_qual(primary_of(tc));
         if (this.specialized.get(pq.as_str()) != null && this.templates.get(pq.as_str()) != null) {
-            if (is_specialization(clang::clang_getTypeDeclaration(ct)) || this.special_instance(type_spelling(clang::clang_getUnqualifiedType(ct)).as_str())) {
-                return type_spelling(ct);
+            if (is_specialization(clang::clang_getTypeDeclaration(ct)) || this.special_instance(cpp_type(clang::clang_getUnqualifiedType(ct)).as_str())) {
+                return cpp_type(ct);
             }
         }
     }
     if (tr == null && clang::clang_Cursor_isNull(tc) == 0 && this.foreign_instance(t) && this.tmpl_handles.get(cpp_qual(tc).as_str()) != null) {
         // an instance of a class template held by handle (template_handle)
-        return type_spelling(ct);
+        return cpp_type(ct);
     }
     if (tr == null) {
         // a type with no Volt form of its own: an instance handle
@@ -627,7 +758,7 @@ attach fn handle_of(this: cpp_gen&, t: clang::CXType) -> std::string? {
             return null;
         }
         val vn = this.instance(ct) ?? return null;
-        return S(*(this.inst_cpp.get(type_spelling(clang::clang_getUnqualifiedType(ct)).as_str()) ?? return null));
+        return S(*(this.inst_cpp.get(cpp_type(clang::clang_getUnqualifiedType(ct)).as_str()) ?? return null));
     }
     if (tr->trivial) {
         return null;
@@ -662,7 +793,7 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
     if (!this.instancing || ct.kind != clang::CXType_Record) {
         return null;
     }
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     if (starts_with(sp.as_str(), "volt_m_") && hole_index(sp.as_str()[7..sp.len()]) != null) {
         // a mirror of a Volt type (cpp_mirror): that type, a generic of the mirror's name, not a handle
         return null;
@@ -675,8 +806,8 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
     // declarations reach only gets an instance for its own types (std's and other libraries' come
     // through calls made per use)
     val decl = clang::clang_getTypeDeclaration(ct);
-    // (one prune left out isn't held by handle either: a fn taking it is worked out per use, T-0634;
-    // nor an instance of a class template it left out, T-0638)
+    // (one prune left out isn't held by handle either: a fn taking it is worked out per use;
+    // nor an instance of a class template it left out)
     if (this.left_out.get(cpp_qual(decl).as_str()) != null) {
         return null;
     }
@@ -696,8 +827,15 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
         // is for its own reason (a type of no form). One with a value parameter (fixed<int, 3>) is:
         // record_form spells type arguments only
         val tc = clang::clang_getSpecializedCursorTemplate(decl);
-        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null && template_params(defaults_decl(tc), false) != null) {
-            return null;
+        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null) {
+            // (nor one with an argument past the generic's that isn't the default: val<int, 5> of
+            // template <class T, int Tag = 0>)
+            val tps = this.template_params(this.named_decl(tc), false);
+            if (tps) {
+                if (this.rest_defaults(ct, @cast<u32>(tps.len)) && this.round_trips(ct, 0)) {
+                    return null;
+                }
+            }
         }
     }
     val access = clang::clang_getCXXAccessSpecifier(decl);
@@ -751,6 +889,7 @@ attach fn pre_instances(this: cpp_gen&, root: clang::CXCursor) -> void {
     if (found.len == 0) {
         return;
     }
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_RREF);
@@ -814,7 +953,7 @@ attach fn pre_walk(this: cpp_gen&, c: clang::CXCursor, found: std::vec<std::stri
     if (depth > 64) {
         return;
     }
-    for (ch&) in children(c).items() {
+    for (ch&) in decls_in(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (probe_decl(*ch)) {
             continue;
@@ -850,7 +989,7 @@ attach fn pre_type(this: cpp_gen&, t: clang::CXType, found: std::vec<std::string
     if (ct.kind != clang::CXType_Record) {
         return;
     }
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     if (seen.get(sp.as_str()) != null || contains(sp.as_str(), "(lambda at") || contains(sp.as_str(), "(unnamed") || contains(sp.as_str(), "(anonymous")) {
         return;
     }
@@ -872,7 +1011,7 @@ attach fn pre_type(this: cpp_gen&, t: clang::CXType, found: std::vec<std::string
     if (this.record_form(ct, &none) != null) {
         return;
     }
-    put(found, type_spelling(clang::clang_getUnqualifiedType(ct))); // (instance()'s key: const X is X)
+    put(found, cpp_type(clang::clang_getUnqualifiedType(ct))); // (instance()'s key: const X is X)
 }
 
 // a handle class's traits by its C++ spelling, asked of clang the first time (a generic handle's
@@ -896,7 +1035,7 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
     if (n <= 0 || clang::clang_Type_getTemplateArgumentAsType(ct, 0).kind == clang::CXType_Invalid) {
         return none;
     }
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     if (contains(sp.as_str(), "(lambda at") || contains(sp.as_str(), "(unnamed") || contains(sp.as_str(), "(anonymous") || contains(sp.as_str(), "type-parameter")) {
         return none;
     }
@@ -910,6 +1049,7 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         this.forms.put(this.c.intern(copy sp), none);
         return none;
     }
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_FORM_HEAD);
@@ -920,7 +1060,7 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         val a = clang::clang_Type_getTemplateArgumentAsType(ct, j);
         put(&types, a.kind != clang::CXType_Invalid);
         if (a.kind != clang::CXType_Invalid) {
-            text.append(fmt2("typedef {} a{};\n", type_spelling(clang::clang_getCanonicalType(a)), unum(@cast<u64>(j))).as_str());
+            text.append(fmt2("typedef {} a{};\n", cpp_type(clang::clang_getCanonicalType(a)), unum(@cast<u64>(j))).as_str());
         }
     }
     text.append(CPP_FORM_PROBE);
@@ -940,9 +1080,9 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         }
     }
     text.append("};\n}\n");
-    val main = "volt_cpp_form.cpp";
+    val main = "volt_cpp_inst.cpp"; // (inst_traits' too: one parse)
     if (this.inst_tu.tu == null || !this.inst_tu.reparse(main, text.as_str())) {
-        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, 260);
+        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
     }
     var f: cpp_form = {};
     if (this.inst_tu.tu == null || this.inst_tu.errors_text(main) != null) {
@@ -983,11 +1123,14 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         f.kind = form_kind::VARIANT;
     } else if (flag(&vals, "o") != 0) {
         f.kind = form_kind::OPTIONAL;
-    } else if (seq) {
+    } else if (seq && flag(&vals, "v") != 0) {
+        f.kind = form_kind::VIEW;
+        f.from_len = flag(&vals, "fl") != 0;
+        f.from_range = flag(&vals, "fr") != 0;
+    } else if (seq && flag(&vals, "e") != 0) {
+        // (every container has empty(); a matrix, which has data() and size() too, doesn't, and a
+        // std::vec would lose its shape)
         f.kind = form_kind::OWNED;
-        if (flag(&vals, "v") != 0) {
-            f.kind = form_kind::VIEW;
-        }
         f.from_len = flag(&vals, "fl") != 0;
         f.from_range = flag(&vals, "fr") != 0;
     }
@@ -1083,7 +1226,7 @@ attach fn form_result(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
 // the enum a variant-like reads as: one variant each alternative, named after its type
 // (I32, F64, a class's name), declared with the instances
 attach fn variant_enum(this: cpp_gen&, ct: clang::CXType, elems: std::vec<std::string>&) -> str {
-    val sp = type_spelling(ct);
+    val sp = cpp_type(ct);
     val have = this.variants.get(sp.as_str());
     if (have) {
         return *have;
@@ -1140,9 +1283,9 @@ attach fn form_param(this: cpp_gen&, base: clang::CXType, name: str, slot: str, 
         return null;
     }
     val ct = clang::clang_getUnqualifiedType(clang::clang_getCanonicalType(base));
-    val x = S(strip_const(type_spelling(ct).as_str()));
+    val x = S(strip_const(cpp_type(ct).as_str()));
     val a0 = clang::clang_Type_getTemplateArgumentAsType(ct, 0);
-    val a0s = type_spelling(clang::clang_getCanonicalType(a0));
+    val a0s = cpp_type(clang::clang_getCanonicalType(a0));
     if (f.kind == form_kind::VIEW || f.kind == form_kind::OWNED) {
         var vty = S("str");
         if (!is_char(a0)) {
@@ -1170,7 +1313,7 @@ attach fn form_param(this: cpp_gen&, base: clang::CXType, name: str, slot: str, 
             val a = clang::clang_Type_getTemplateArgumentAsType(ct, j);
             put(&elems, this.plain(a, tparams) ?? return null);
             types.append(", ");
-            types.append(strip_const(type_spelling(clang::clang_getCanonicalType(a)).as_str()));
+            types.append(strip_const(cpp_type(clang::clang_getCanonicalType(a)).as_str()));
         }
         if (f.kind == form_kind::VARIANT) {
             val vn = this.variant_enum(ct, &elems);
@@ -1247,7 +1390,7 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     }
     // the arguments Volt passes (the defaulted rest are C++'s; tc is this parse's, cursors may have
     // an earlier one's)
-    val tps = template_params(defaults_decl(tc), false) ?? return false;
+    val tps = this.template_params(this.named_decl(tc), false) ?? return false;
     var n = clang::clang_Type_getNumTemplateArguments(ct);
     if (@cast<i32>(tps.len) < n) {
         n = @cast<i32>(tps.len);
@@ -1255,23 +1398,91 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     var key = cpp_qual(tc);
     for (i) in 0..@cast<u32>(if (n > 0) n else 0) {
         val a = clang::clang_Type_getTemplateArgumentAsType(ct, i);
-        if (!round_trips(a, 0)) {
+        if (!this.round_trips(a, 0)) {
             return false;
         }
         key.push('|');
-        key.append(type_spelling(clang::clang_getCanonicalType(a)).as_str());
+        key.append(cpp_type(clang::clang_getCanonicalType(a)).as_str());
     }
     if (clang::clang_Type_getNumTemplateArguments(ct) <= n) {
         return true;
     }
     // (as written: a template-id's own arguments, through typedefs; a canonical type's are all)
-    val full = type_spelling(ct);
+    val full = cpp_type(ct);
     if (clang::clang_Type_getNumTemplateArguments(t) <= n) {
         this.defaulted.put(this.c.intern(copy key), this.c.intern(copy full));
         return true;
     }
     val known = this.defaulted.get(key.as_str()) ?? return false;
     return *known == full.as_str();
+}
+
+// are class t's template arguments past the first `count`, which Volt's generic has no place for, the
+// ones C++ fills in: the header wrote only the leading ones (t as written), or clang says the type
+// written so is t
+attach fn rest_defaults(this: cpp_gen&, t: clang::CXType, count: u32) -> bool {
+    val ct = clang::clang_getUnqualifiedType(clang::clang_getCanonicalType(t));
+    if (clang::clang_Type_getNumTemplateArguments(ct) <= @cast<i32>(count) || clang::clang_Type_getNumTemplateArguments(t) <= @cast<i32>(count)) {
+        return true;
+    }
+    var said = cpp_qual(clang::clang_getSpecializedCursorTemplate(clang::clang_getTypeDeclaration(ct)));
+    said.push('<');
+    for (i) in 0..count {
+        if (i > 0) {
+            said.append(", ");
+        }
+        said.append(cpp_type(clang::clang_getCanonicalType(clang::clang_Type_getTemplateArgumentAsType(ct, i))).as_str());
+    }
+    return this.clang_says(fmt2("__is_same({} >, {})", move said, cpp_type(ct)).as_str());
+}
+
+// what C++ condition cond is, with the import's headers read; asked of clang once
+attach fn clang_says(this: cpp_gen&, cond: str) -> bool {
+    val have = this.specials.get(cond);
+    if (have) {
+        return *have;
+    }
+    val yes = this.ask_clang(cond);
+    this.specials.put(this.c.intern(S(cond)), yes);
+    return yes;
+}
+
+attach fn ask_clang(this: cpp_gen&, cond: str) -> bool {
+    this.probe_head();
+    var text = copy this.inst_src;
+    text.append(CPP_PROBE_HEAD);
+    text.append(fmt("\nnamespace volt_spec {{\nstatic const bool yes = {};\n}}\n", S(cond)).as_str());
+    val main = "volt_cpp_spec.cpp";
+    if (this.spec_tu.tu == null || !this.spec_tu.reparse(main, text.as_str())) {
+        this.spec_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
+    }
+    if (this.spec_tu.tu == null) {
+        return false;
+    }
+    for (ns&) in children(this.spec_tu.root()).items() {
+        if (clang::clang_getCursorKind(*ns) != clang::CXCursor_Namespace || cursor_name(*ns).as_str() != "volt_spec") {
+            continue;
+        }
+        for (v&) in children(*ns).items() {
+            val ev = clang::clang_Cursor_Evaluate(*v);
+            if (ev != null) {
+                val yes = clang::clang_EvalResult_getKind(ev) == clang::CXEval_Int && clang::clang_EvalResult_getAsInt(ev) != 0;
+                clang::clang_EvalResult_dispose(ev);
+                return yes;
+            }
+        }
+    }
+    return false;
+}
+
+// t, a type as a call has it (box<double>), says what the arguments it leaves out are, when it's an
+// instance of a template held by handle: the canonical type (box<double, plain<double>>) is then
+// that template's, though no header wrote the instance (foreign_instance)
+attach fn note_defaults(this: cpp_gen&, t: clang::CXType) -> void {
+    val tc = clang::clang_getSpecializedCursorTemplate(clang::clang_getTypeDeclaration(clang::clang_getCanonicalType(t)));
+    if (clang::clang_Cursor_isNull(tc) == 0 && this.tmpl_handles.get(cpp_qual(tc).as_str()) != null) {
+        val known = this.foreign_instance(t);
+    }
 }
 
 // what reference or pointer t refers to, as written (through a typedef of one: as clang has it)
@@ -1282,48 +1493,39 @@ fn pointee(t: clang::CXType) -> clang::CXType {
     return clang::clang_getPointeeType(clang::clang_getCanonicalType(t));
 }
 
-// class template tc's declaration that has the defaults (a redeclaration doesn't repeat them): the
-// fewest parameters Volt passes
-fn defaults_decl(tc: clang::CXCursor) -> clang::CXCursor {
-    // a declaration whose parameters have no names (a forward declaration, template <class, class>
-    // class vector;) can't be read: the definition says the same with its names
-    var dc = tc;
-    var have = false;
-    var n: usize = 0;
-    val own = template_params(tc, false);
-    if (own) {
-        have = true;
-        n = own.len;
-    }
-    val others: clang::CXCursor[2] = { clang::clang_getCanonicalCursor(tc), clang::clang_getCursorDefinition(tc) };
-    for (o) in others {
-        if (clang::clang_Cursor_isNull(o) != 0) {
-            continue;
-        }
-        val ot = template_params(o, false) ?? continue;
-        if (!have || ot.len < n) {
-            have = true;
-            n = ot.len;
-            dc = o;
+// class template tc's declaration to read its parameters from: one that names them (a forward
+// declaration, template <class, class> class vector;, may not)
+attach fn named_decl(this: cpp_gen&, tc: clang::CXCursor) -> clang::CXCursor {
+    val all: clang::CXCursor[3] = { tc, clang::clang_getCanonicalCursor(tc), clang::clang_getCursorDefinition(tc) };
+    for (d) in all {
+        if (clang::clang_Cursor_isNull(d) == 0 && this.template_params(d, false) != null) {
+            return d;
         }
     }
-    return dc;
+    return tc;
 }
 
 // does C++ type t come back to C++ from its Volt type as itself: no plain char, wchar_t or charN_t in
-// it (Volt's i8 is C++'s signed char); a value argument (no type) does
-fn round_trips(t: clang::CXType, depth: u32) -> bool {
+// it (Volt's i8 is C++'s signed char), nor a long or long long that int64_t (a 32-bit long:
+// int32_t) isn't; a value argument (no type) does
+attach fn round_trips(this: cpp_gen&, t: clang::CXType, depth: u32) -> bool {
     val ct = clang::clang_getCanonicalType(t);
     val k = ct.kind;
     if (depth > 16 || k == clang::CXType_Char_S || k == clang::CXType_Char_U || k == clang::CXType_WChar || k == clang::CXType_Char16 || k == clang::CXType_Char32) {
         return false;
     }
+    if (k == clang::CXType_Long || k == clang::CXType_ULong) {
+        return this.clang_says(if (clang::clang_Type_getSizeOf(ct) == 8) "__is_same(int64_t, long)" else "__is_same(int32_t, long)");
+    }
+    if (k == clang::CXType_LongLong || k == clang::CXType_ULongLong) {
+        return this.clang_says("__is_same(int64_t, long long)");
+    }
     if (k == clang::CXType_Pointer || k == clang::CXType_LValueReference || k == clang::CXType_RValueReference) {
-        return round_trips(clang::clang_getPointeeType(ct), depth + 1);
+        return this.round_trips(clang::clang_getPointeeType(ct), depth + 1);
     }
     val n = clang::clang_Type_getNumTemplateArguments(ct);
     for (i) in 0..@cast<u32>(if (n > 0) n else 0) {
-        if (!round_trips(clang::clang_Type_getTemplateArgumentAsType(ct, i), depth + 1)) {
+        if (!this.round_trips(clang::clang_Type_getTemplateArgumentAsType(ct, i), depth + 1)) {
             return false;
         }
     }
@@ -1342,8 +1544,8 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
     if (!this.instancing || clang::clang_getCursorKind(tc) != clang::CXCursor_ClassTemplate || this.templates.get(q.as_str()) != null || this.own_type(tc)) {
         return false;
     }
-    val dc = defaults_decl(tc);
-    val tps = template_params(dc, false) ?? return false;
+    val dc = this.named_decl(tc);
+    val tps = this.template_params(dc, false) ?? return false;
     if (tps.len == 0) {
         return false;
     }
@@ -1353,7 +1555,7 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
     while (clang::clang_getCursorKind(p) != clang::CXCursor_TranslationUnit) {
         val k = clang::clang_getCursorKind(p);
         if (k == clang::CXCursor_Namespace && clang::clang_Cursor_isInlineNamespace(p) != 0) {
-            p = clang::clang_getCursorSemanticParent(p);
+            p = scope_of(p);
             continue;
         }
         if (k != clang::CXCursor_Namespace && parts.len > 0) {
@@ -1364,7 +1566,7 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
             return false;
         }
         put(&parts, vname(n.as_str()));
-        p = clang::clang_getCursorSemanticParent(p);
+        p = scope_of(p);
     }
     val name = parts.at(0).as_str();
     if (name == "unique_ptr" || name == "shared_ptr" || name == "function") {
@@ -1386,10 +1588,10 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
     this.tmpl_handles.put(this.c.intern(copy q), this.c.intern(copy path));
     this.cursors.put(this.c.intern(copy q), dc);
     // written with the instances, in its namespaces
-    var saved = copy this.out;
+    var saved: std::string = {};
+    swap(&saved, &this.out);
     val depth = this.depth;
     val scope = copy this.scope;
-    this.out = {};
     this.depth = 0;
     this.scope = copy path;
     i = parts.len;
@@ -1417,7 +1619,7 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
 }
 
 // C++ text making a ty from args on C++'s heap for a handle: below C++17 through volt_cpp_new_ok,
-// which refuses to compile one aligned past what plain new aligns (T-0645)
+// which refuses to compile one aligned past what plain new aligns
 attach fn new_text(this: cpp_gen&, ty: str, args: str) -> std::string {
     if (this.below17) {
         return fmt3("volt_cpp_new_ok<{} >(new {}({}))", S(ty), S(ty), S(args));
@@ -1445,7 +1647,7 @@ attach fn special_twin(this: cpp_gen&, c: clang::CXCursor) -> void {
 // methods too, with `fields`)
 attach fn handle_struct(this: cpp_gen&, c: clang::CXCursor, path: str, fields: bool) -> void {
     val q = cpp_qual(c);
-    val tps = template_params(c, true) ?? return;
+    val tps = this.template_params(c, true) ?? return;
     val names = pnames(&tps);
     val vn = last_part(path, "");
     val gen = generics_text(&tps);
@@ -1546,6 +1748,7 @@ attach fn special_instance(this: cpp_gen&, sp: str) -> bool {
     if (have) {
         return *have;
     }
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD); // (int32_t and the rest Volt's types are spelled with)
     text.append("\nnamespace volt_spec {\ntypedef ");
@@ -1553,7 +1756,7 @@ attach fn special_instance(this: cpp_gen&, sp: str) -> bool {
     text.append(" t;\nenum { n = sizeof(t) };\n}\n");
     val main = "volt_cpp_spec.cpp";
     if (this.spec_tu.tu == null || !this.spec_tu.reparse(main, text.as_str())) {
-        this.spec_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, 260);
+        this.spec_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
     }
     var yes = false;
     if (this.spec_tu.tu != null) {
@@ -1576,6 +1779,7 @@ attach fn special_instance(this: cpp_gen&, sp: str) -> bool {
 // an instance's traits: destructible, copyable, made from nothing (held by handle, so not trivial)
 attach fn inst_traits(this: cpp_gen&, cpp: str) -> cpp_traits {
     var tr: cpp_traits = {};
+    this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_RREF);
@@ -1593,13 +1797,13 @@ attach fn inst_traits(this: cpp_gen&, cpp: str) -> cpp_traits {
     text.append(");\n}\n");
     val main = "volt_cpp_inst.cpp";
     if (this.inst_tu.tu == null || !this.inst_tu.reparse(main, text.as_str())) {
-        // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse: the headers once
-        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, 260);
+        this.inst_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
     }
     if (this.inst_tu.tu == null) {
         // clang couldn't say: destructible (a wrong guess fails loudly in the wrappers, while
         // "not destructible" would leak each object quietly)
         tr.destructible = true;
+        tr.unread = true;
         return tr;
     }
     for (ns&) in children(this.inst_tu.root()).items() {
@@ -1661,7 +1865,7 @@ attach fn flush_instances(this: cpp_gen&) -> void {
         if (tr.defaults && tr.destructible) {
             this.line(fmt("    cpp: void* = @cpp<void*>(\"{}\");", this.new_text(escape_str(cpp).as_str(), "")).as_str());
         } else {
-            this.line(fmt("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing\");", escape_str(key)).as_str());
+            this.line(fmt("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing\");", escape_str(as_shown(key).as_str())).as_str());
         }
         this.line("    borrowed: bool = false;");
         this.line("}");
@@ -2095,7 +2299,7 @@ fn tparam_ref(t: clang::CXType, name: str, i: usize, tparams: std::vec<str>&, ow
     if (t.kind != clang::CXType_LValueReference || (!own && clang::clang_isConstQualifiedType(clang::clang_getPointeeType(t)) != 0)) {
         return null;
     }
-    val pointee = type_spelling(clang::clang_getPointeeType(t));
+    val pointee = cpp_type(clang::clang_getPointeeType(t));
     val bare = strip_const(pointee.as_str());
     for (p&) in tparams.items() {
         if (bare == *p) {
@@ -2133,7 +2337,7 @@ fn tparam_form(t: clang::CXType) -> i32 {
 fn ref_sibling(c: clang::CXCursor) -> bool {
     val mine = params_of(c);
     val name = cursor_name(c);
-    for (o&) in children(clang::clang_getCursorSemanticParent(c)).items() {
+    for (o&) in decls_in(scope_of(c)).items() {
         if (clang::clang_getCursorKind(*o) != clang::CXCursor_FunctionTemplate || clang::clang_equalCursors(*o, c) != 0 || cursor_name(*o).as_str() != name.as_str()) {
             continue;
         }
@@ -2164,7 +2368,7 @@ fn ref_sibling(c: clang::CXCursor) -> bool {
 fn value_twin(c: clang::CXCursor) -> bool {
     val mine = params_of(c);
     val name = cursor_name(c);
-    for (o&) in children(clang::clang_getCursorSemanticParent(c)).items() {
+    for (o&) in decls_in(scope_of(c)).items() {
         if (clang::clang_getCursorKind(*o) != clang::CXCursor_FunctionTemplate || clang::clang_equalCursors(*o, c) != 0 || cursor_name(*o).as_str() != name.as_str()) {
             continue;
         }
@@ -2296,7 +2500,7 @@ fn param_words(parms: std::vec<clang::CXCursor>&, count: usize) -> std::string {
         } else if (contains(c.as_str(), "type-parameter")) {
             sfx.append(name_words(type_spelling(t).as_str()).as_str());
         } else {
-            sfx.append(name_words(c.as_str()).as_str());
+            sfx.append(name_words(as_shown(c.as_str()).as_str()).as_str());
         }
     }
     return sfx;
@@ -2306,7 +2510,7 @@ attach fn param(this: cpp_gen&, t: clang::CXType, name: str, i: usize, tparams: 
     var slot = S("{");
     slot.append_uint(@cast<u64>(i));
     slot.push('}');
-    val sp = type_spelling(t);
+    val sp = cpp_type(t);
     for (p&) in tparams.items() {
         // T, and a class template's const T& (a method's T& is tparam_ref's; a field setter's reaches
         // here): a value, passed by its place so a class argument works too
@@ -2472,7 +2676,7 @@ attach fn param(this: cpp_gen&, t: clang::CXType, name: str, i: usize, tparams: 
         if (st.as_str() == "vector") {
             val ct = clang::clang_getCanonicalType(base);
             val et = clang::clang_Type_getTemplateArgumentAsType(ct, 0);
-            var vec = type_spelling(ct);
+            var vec = cpp_type(ct);
             if (starts_with(vec.as_str(), "const ")) {
                 vec = S(vec.as_str()[6..vec.len()]);
             }
@@ -2642,7 +2846,7 @@ attach fn param(this: cpp_gen&, t: clang::CXType, name: str, i: usize, tparams: 
         // T&&: Volt hands the value over (a class by its place), C++ moves from it
         val pt = clang::clang_getPointeeType(t);
         for (p&) in tparams.items() {
-            if (strip_const(type_spelling(pt).as_str()) == *p) {
+            if (strip_const(cpp_type(pt).as_str()) == *p) {
                 // a var: C++ moves from it (a std::string's copy written back into it). S deduced as
                 // a reference (&x, or a reference parameter passed on) would let C++ move from the
                 // caller's value: an error
@@ -2861,7 +3065,7 @@ fn written_c_type(t: clang::CXType) -> std::string? {
         } else {
             // libc++'s std::size_t is `using ::size_t`: clang's UsingType, which libclang shows as
             // no kind it names, so by its spelling
-            val sp = type_spelling(x);
+            val sp = cpp_type(x);
             var n = sp.as_str();
             if (starts_with(n, "const ")) {
                 n = n[6..n.len]; // (a const std::size_t * parameter's pointee)
@@ -3434,6 +3638,75 @@ fn op_name(name: str, operands: usize) -> str? {
     return null;
 }
 
+// what a C++20 <=> gives a class: C++ makes a < b and the rest out of it. Their Volt names, the
+// operators, and the calls that compare two operands with one (C++ picks between < and <=>); the
+// last, ==, comes only with a defaulted <=>, in a class that declares none itself
+val ORDER_NAMES: str[5] = { "op_lt", "op_le", "op_gt", "op_ge", "op_eq" };
+val ORDER_OPS: str[5] = { "<", "<=", ">", ">=", "==" };
+val ORDER_CALLS: str[4] = { "std::less<void>()(", "std::less_equal<void>()(", "std::greater<void>()(", "std::greater_equal<void>()(" };
+
+// the C++ up to the other operand for call ("a.op_lt(") when it's a method c, a <=>, gives: "(a < "
+fn order_call(c: clang::CXCursor, call: str) -> std::string? {
+    if (cursor_name(c).as_str() != "operator<=>") {
+        return null;
+    }
+    for (i) in 0..5 {
+        val end = fmt(".{}(", S(ORDER_NAMES[i]));
+        if (ends_with(call, end.as_str())) {
+            return fmt2("({} {} ", S(call[0..call.len - end.len()]), S(ORDER_OPS[i]));
+        }
+    }
+    return null;
+}
+
+// how many of those method m of class c, a <=>, gives
+fn orders_of(c: clang::CXCursor, m: clang::CXCursor) -> usize {
+    if (clang::clang_CXXMethod_isDefaulted(m) == 0) {
+        return 4;
+    }
+    for (ch&) in children(c).items() {
+        if (cursor_name(*ch).as_str() == "operator==") {
+            return 4;
+        }
+        for (f&) in friends_of(*ch).items() {
+            if (cursor_name(*f).as_str() == "operator==") {
+                return 4;
+            }
+        }
+    }
+    return 5;
+}
+
+// the functions a friend declaration in a class names (none for another member, or a friend class)
+fn friends_of(c: clang::CXCursor) -> std::vec<clang::CXCursor> {
+    var out: std::vec<clang::CXCursor> = {};
+    if (clang::clang_getCursorKind(c) != clang::CXCursor_FriendDecl) {
+        return out;
+    }
+    for (f&) in children(c).items() {
+        val k = clang::clang_getCursorKind(*f);
+        if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) {
+            put(&out, *f);
+        }
+    }
+    return out;
+}
+
+// is c's text in a class (a friend's: C++ has no ns::f for one declared nowhere else)
+fn in_class(c: clang::CXCursor) -> bool {
+    val k = clang::clang_getCursorKind(clang::clang_getCursorLexicalParent(c));
+    return k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassTemplate;
+}
+
+// a function's name in a C++ call: ns::f, or f alone for a friend declared in its class, which C++
+// finds by its arguments
+fn call_name(c: clang::CXCursor) -> std::string {
+    if (in_class(c)) {
+        return cursor_name(c);
+    }
+    return cpp_qual(c);
+}
+
 // a function's parameters: clang_Cursor_getArgument's, or for a template (which it doesn't answer
 // for) the ParmDecls under it (a function type in its result has some of its own: int(int) in
 // std::function<int(int)>, so they're only the fallback)
@@ -3582,10 +3855,7 @@ attach fn cpp_special_twin(this: checker&, d: u32, args: std::vec<gval>&) -> u32
         }
         val sp = this.cpp_inst_text(q ?? continue, args) ?? return null;
         val g = &this.cpp_ctxs.at(k).gen;
-        if (g.inst_args.len == 0) {
-            g.inst_src = copy this.cpp_ctxs.at(k).src;
-            g.inst_args = copy this.cpp_ctxs.at(k).args;
-        }
+        this.cpp_probe_src(k);
         if (g.special_instance(sp)) {
             return *t;
         }
@@ -3694,13 +3964,20 @@ attach fn cpp_targ_type(this: checker&, t: u32) -> std::string? {
 attach fn cpp_handle_method(this: checker&, sid: u32, r: tval, name: str, gargs: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
     val k = this.cpp_ctx_of(this.decls.at(@cast<usize>(this.si(sid).decl)).ns) ?? return fails(span, "this C++ class's import is gone");
     val callee = fmt(".{}", S(name));
-    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, r, gargs, args, want, span) catch |e| {
+    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, r, gargs, args, want, null, span) catch |e| {
         // x.try_m(...): m's call in catch mode, when the class has no try_m of its own (an error is
         // m's: why C++ can't make its call)
         if (starts_with(name, "try_")) {
-            return this.cpp_use_call(k, this.intern(fmt(".{}", S(name[4..name.len]))), false, true, name, r, gargs, args, want, span) catch |e2| {
+            return this.cpp_use_call(k, this.intern(fmt(".{}", S(name[4..name.len]))), false, true, name, r, gargs, args, want, null, span) catch |e2| {
                 return this.cpp_member_error(e2, sid, name[4..name.len]);
             };
+        }
+        // a public field's getter, as a class the import declares has one
+        if (args.len == 0 && gargs.len == 0) {
+            val f = this.cpp_handle_field(sid, r, name, span);
+            if (f) {
+                return f;
+            }
         }
         return this.cpp_member_error(e, sid, name);
     };
@@ -3743,14 +4020,14 @@ attach fn cpp_handle_static(this: checker&, sid: u32, name: str, gargs: std::vec
     if (name == "new") {
         callee = S(q); // T::new(...) is a constructor's call: T(...)
     }
-    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, null, gargs, args, want, span) catch |e| {
+    val v = this.cpp_use_call(k, this.intern(copy callee), false, false, name, null, gargs, args, want, null, span) catch |e| {
         // Q::try_f(...), Q::try_new(...): in catch mode, when the class has no try_f of its own
         if (starts_with(name, "try_")) {
             var plain = fmt2("{}::{}", S(q), S(name[4..name.len]));
             if (name == "try_new") {
                 plain = S(q);
             }
-            return this.cpp_use_call(k, this.intern(move plain), false, true, name, null, gargs, args, want, span) catch |e2| {
+            return this.cpp_use_call(k, this.intern(move plain), false, true, name, null, gargs, args, want, null, span) catch |e2| {
                 return this.cpp_member_error(e2, sid, name[4..name.len]);
             };
         }
@@ -3775,8 +4052,11 @@ attach fn cpp_can_default(this: checker&, sid: u32, span: span) -> compile_error
     val g = &this.cpp_ctxs.at(k).gen;
     g.ensure_traits(q);
     val tr = g.traits.get(q) ?? return;
+    if (tr->unread) {
+        return fail(span, fmt("clang couldn't read the headers to work out what C++'s {} can do", replace_all(q, " >", ">")));
+    }
     if (!tr->defaults || !tr->destructible) {
-        return fail(span, fmt("C++'s {} can't be made from nothing: make one with T::new(...)", replace_all(q, " >", ">")));
+        return fail(span, fmt("C++'s {} can't be made from nothing: make one with T::new(...)", replace_all(as_shown(q).as_str(), " >", ">")));
     }
 }
 
@@ -3848,29 +4128,50 @@ fn cpp_decl_text(c: clang::CXCursor) -> std::string {
 
 // whether function (or method) c has another of its name in its scope's declaration (a template
 // or not), as C++ overloads them
-fn overloaded(c: clang::CXCursor) -> bool {
-    val parent = clang::clang_getCursorSemanticParent(c);
-    val name = cursor_name(c);
-    var n = 0;
-    for (ch&) in children(parent).items() {
-        val k = clang::clang_getCursorKind(*ch);
-        if ((k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_FunctionTemplate || k == clang::CXCursor_Constructor) && cursor_name(*ch).as_str() == name.as_str()) {
-            n += 1;
+attach fn overloaded(this: cpp_gen&, c: clang::CXCursor) -> bool {
+    this.read_siblings(scope_of(c));
+    val n = this.sib_names.get(cursor_name(c).as_str()) ?? return false;
+    return *n > 1;
+}
+
+// the functions, methods and constructors scope declares, into sib_names (kept while the same scope
+// is asked about: a C header's can be thousands, each asking)
+attach fn read_siblings(this: cpp_gen&, scope: clang::CXCursor) -> void {
+    val had = this.sib_of;
+    if (had) {
+        if (clang::clang_equalCursors(had, scope) != 0) {
+            return;
         }
     }
-    return n > 1;
+    this.sib_names = {};
+    for (ch&) in decls_in(scope).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_FunctionTemplate || k == clang::CXCursor_Constructor) {
+            val name = this.c.intern(cursor_name(*ch));
+            val n = this.sib_names.get(name);
+            if (n) {
+                *n += 1;
+            } else {
+                this.sib_names.put(name, 1);
+            }
+        }
+    }
+    this.sib_of = scope;
 }
 
 attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool, fn_cursor: clang::CXCursor, ret: cpp_ret?, call: str, self_arg: str?, extra: str, tparams: std::vec<str>&, what: str, suffix: str?) -> void {
     var r: cpp_ret = { vty: S("void") };
+    val parms = params_of(fn_cursor);
+    // a C variadic one (printf's kind): given more than its parameters, clang types each call
+    val variadic = clang::clang_Cursor_isVariadic(fn_cursor) != 0 && clang::clang_getCursorKind(fn_cursor) != clang::CXCursor_Constructor;
+    val named: usize? = if (variadic) parms.len else null;
     if (ret) {
         r = copy ret;
     } else {
         // its result hangs on the call (auto, a template's): clang types each call
-        this.per_use(head, call, self_arg != null);
+        this.per_use_of(head, call, self_arg != null, named, "");
         return;
     }
-    val parms = params_of(fn_cursor);
     if (suffix == null && clang::clang_getCursorKind(fn_cursor) == clang::CXCursor_FunctionTemplate && ref_sibling(fn_cursor)) {
         // beside an S& / const S& overload an S or S&& one is the alias, so f(&x) calls the
         // reference one (the alias takes the C++ declaration's comment)
@@ -3902,7 +4203,7 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
     val first = args_in(self_arg ?? "");
     // (a by-value std::function parameter's generic would make overloads differing only in its
     // signature one Volt function: only with none beside)
-    this.kept_ok = !overloaded(fn_cursor);
+    this.kept_ok = !this.overloaded(fn_cursor);
     for (i) in 0..parms.len {
         val p = *parms.at(i);
         var pn = cursor_name(p);
@@ -3930,13 +4231,19 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
             if (contains(canon(pt).as_str(), "type-parameter")) {
                 why = S("depends on the template's parameters");
             }
-            this.note.append(fmt2(" (worked out per use: {} {})", type_spelling(pt), move why).as_str());
+            // (a derive makes the Volt side first, which a call made per use can't: it's left out)
+            val derive = r.volt.len() > 0;
+            this.note.append(fmt3(" ({}{} {})", S(if (derive) "" else "worked out per use: "), type_spelling(pt), move why).as_str());
             this.kept_ok = false;
             this.str_refs = {};
             this.str_refs_on = false;
             this.str_alias = false;
             this.cstr_refs = {};
-            this.per_use(head, call, self_arg != null);
+            if (derive) {
+                this.line(fmt("// left out: a derive by {}", copy this.note).as_str());
+            } else {
+                this.per_use_of(head, call, self_arg != null, named, "");
+            }
             this.note = {};
             return;
         }
@@ -4015,8 +4322,8 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
             }
         }
     }
-    var pick: std::string? = null;
-    if (self_arg == null || my_dot < my_call.len()) {
+    var pick = order_call(fn_cursor, my_call.as_str());
+    if (pick == null && (self_arg == null || my_dot < my_call.len())) {
         pick = pick_twin(fn_cursor, my_call.as_str(), tparams.len, my_dot);
     }
     if (pick != null) {
@@ -4138,8 +4445,7 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
         // an alias is written aside, for flush_aliases
         var saved: std::string = {};
         if (suffix) {
-            saved = copy this.out;
-            this.out = {};
+            swap(&saved, &this.out);
             this.note = cpp_decl_text(fn_cursor);
         }
         var rp = with_pres(&r, &args, count);
@@ -4177,6 +4483,16 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
             this.out = move saved;
         }
         drop += 1;
+    }
+    if (variadic && suffix == null && r.volt.len() == 0) {
+        var params: std::string = {};
+        for (i) in 0..args.len {
+            if (i > 0 || has_params) {
+                params.append(", ");
+            }
+            params.append(fmt2("{}: {}", copy *names.at(i), copy args.at(i).vty).as_str());
+        }
+        this.per_use_of(head, call, self_arg != null, named, params.as_str());
     }
     // a std::map parameter written as its stdcxx handle: an overload taking a Volt std::map& too
     if (!this.volt_maps && suffix == null) {
@@ -4631,7 +4947,7 @@ attach fn text_out(this: cpp_gen&, r: str) -> void {
 // (each block of a namespace C++ opens again is a cursor of its own: a namespace is asked about all
 // of them, by its USR)
 attach fn declares_beside(this: cpp_gen&, c: clang::CXCursor, name: str) -> bool {
-    val parent = clang::clang_getCursorSemanticParent(c);
+    val parent = scope_of(c);
     if (clang::clang_getCursorKind(parent) == clang::CXCursor_Namespace) {
         if (!this.ns_read) {
             this.ns_read = true;
@@ -4639,32 +4955,16 @@ attach fn declares_beside(this: cpp_gen&, c: clang::CXCursor, name: str) -> bool
         }
         return this.ns_names.get(fmt2("{} {}", cursor_usr(parent), S(name)).as_str()) != null;
     }
-    var same = false;
-    val had = this.sib_of;
-    if (had) {
-        same = clang::clang_equalCursors(had, parent) != 0;
-    }
-    if (!same) {
-        this.sib_names = {};
-        for (ch&) in children(parent).items() {
-            val k = clang::clang_getCursorKind(*ch);
-            if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_FunctionTemplate) {
-                this.sib_names.put(this.c.intern(cursor_name(*ch)), true);
-            }
-        }
-        this.sib_of = parent;
-    }
+    this.read_siblings(parent);
     return this.sib_names.get(name) != null;
 }
 
 // the functions declared in the namespaces under c (usr: c's, when it's one), into ns_names
 attach fn read_ns(this: cpp_gen&, c: clang::CXCursor, usr: str) -> void {
-    for (ch&) in children(c).items() {
+    for (ch&) in decls_in(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (k == clang::CXCursor_Namespace) {
             this.read_ns(*ch, this.c.intern(cursor_usr(*ch)));
-        } else if (k == clang::CXCursor_LinkageSpec) {
-            this.read_ns(*ch, usr);
         } else if (usr.len > 0 && (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate)) {
             this.ns_names.put(this.c.intern(fmt2("{} {}", S(usr), cursor_name(*ch))), true);
         }
@@ -4836,52 +5136,121 @@ fn tp_holes(spelling: str, tp: std::vec<str>&) -> std::string {
     return out;
 }
 
-// a template's parameters, the ones Volt passes: up to the first with a default, which C++ fills
-// in (typename = std::enable_if_t<...>); none when one Volt can't pass comes first (a template
-// parameter, an unnamed one without a default, a value one unless `values`). With `values` (a class
-// template's: function templates stay per use) a value parameter is its name and Volt type,
-// "N: i32", as generics_text writes it (pnames has the names)
-fn template_params(c: clang::CXCursor, values: bool) -> std::vec<std::string>? {
-    var out: std::vec<std::string> = {};
-    // the defaults can be on another declaration of it (libc++ puts std::map's on a forward
-    // declaration): the first one's parameters, by position
-    var first: std::vec<clang::CXCursor> = {};
-    val canon = clang::clang_getCanonicalCursor(c);
-    if (clang::clang_equalCursors(canon, c) == 0) {
-        for (ch&) in children(canon).items() {
-            if (clang::clang_getCursorKind(*ch) == clang::CXCursor_TemplateTypeParameter) {
-                put(&first, *ch);
-            }
-        }
-    }
+// the place of the first parameter with a default on this declaration of a template
+fn default_here(c: clang::CXCursor) -> usize? {
     var at: usize = 0;
     for (ch&) in children(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (k == clang::CXCursor_TemplateTypeParameter) {
             // a default shows up as what's under the parameter
-            val i = at;
-            at += 1;
-            if (children(*ch).len > 0 || (i < first.len && children(*first.at(i)).len > 0)) {
-                break;
+            if (children(*ch).len > 0) {
+                return at;
             }
-            val name = cursor_name(*ch);
-            if (name.len() == 0) {
-                return null;
-            }
-            put(&out, move name);
         } else if (k == clang::CXCursor_NonTypeTemplateParameter || k == clang::CXCursor_TemplateTemplateParameter) {
             // a default is an expression (or a template's name) under it; its own type's parts
             // (int (*F)(int)'s parameter) and parameters aren't
             for (d&) in children(*ch).items() {
                 val dk = clang::clang_getCursorKind(*d);
                 if (clang::clang_isExpression(dk) != 0 || dk == clang::CXCursor_TemplateRef) {
-                    return out;
+                    return at;
                 }
             }
+        } else {
+            continue;
+        }
+        at += 1;
+    }
+    return null;
+}
+
+// ...and on the other declarations of the template canon first declares, among the children of
+// scope: the namespaces in path (innermost first, `depth` of them still to go into) hold them
+fn default_among(scope: clang::CXCursor, canon: clang::CXCursor, path: std::vec<clang::CXCursor>&, depth: usize) -> usize? {
+    var least: usize? = null;
+    for (ch&) in decls_in(scope).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        var got: usize? = null;
+        if (depth > 0) {
+            if (k == clang::CXCursor_Namespace && clang::clang_equalCursors(clang::clang_getCanonicalCursor(*ch), *path.at(depth - 1)) != 0) {
+                got = default_among(*ch, canon, path, depth - 1);
+            }
+        } else if (k == clang::clang_getCursorKind(canon) && clang::clang_equalCursors(clang::clang_getCanonicalCursor(*ch), canon) != 0) {
+            got = default_here(*ch);
+        }
+        val g = got ?? continue;
+        val l = least ?? g;
+        least = if (g < l) g else l;
+    }
+    return least;
+}
+
+// the place of template c's first parameter with a default, which any of its declarations can have:
+// libc++ puts std::map's on a forward declaration, and std::vector's (19) between a first
+// declaration without it, a friend, and the definition
+attach fn first_default(this: cpp_gen&, c: clang::CXCursor) -> usize? {
+    val canon = clang::clang_getCanonicalCursor(c);
+    val def = clang::clang_getCursorDefinition(c);
+    val here = default_here(c);
+    if (here) {
+        return here;
+    }
+    if (clang::clang_equalCursors(canon, c) == 0) {
+        val first = default_here(canon);
+        if (first) {
+            return first;
+        }
+    }
+    // (a template declared once, or a member of a class, has no others to look through)
+    if (clang::clang_Cursor_isNull(def) != 0 || clang::clang_equalCursors(canon, def) != 0) {
+        return null;
+    }
+    val usr = cx_str(clang::clang_getCursorUSR(c));
+    val known = this.late_defaults.get(usr.as_str());
+    if (known) {
+        return *known;
+    }
+    var found = default_here(def);
+    var path: std::vec<clang::CXCursor> = {};
+    var p = scope_of(canon);
+    while (clang::clang_getCursorKind(p) == clang::CXCursor_Namespace) {
+        put(&path, clang::clang_getCanonicalCursor(p));
+        p = scope_of(p);
+    }
+    if (found == null && clang::clang_getCursorKind(p) == clang::CXCursor_TranslationUnit) {
+        found = default_among(p, canon, &path, path.len);
+    }
+    this.late_defaults.put(this.c.intern(move usr), found);
+    return found;
+}
+
+// a template's parameters, the ones Volt passes: up to the first with a default, which C++ fills
+// in (typename = std::enable_if_t<...>); none when one Volt can't pass comes first (a template
+// parameter, an unnamed one without a default, a value one unless `values`). With `values` (a class
+// template's: function templates stay per use) a value parameter is its name and Volt type,
+// "N: i32", as generics_text writes it (pnames has the names)
+attach fn template_params(this: cpp_gen&, c: clang::CXCursor, values: bool) -> std::vec<std::string>? {
+    var out: std::vec<std::string> = {};
+    val stop = this.first_default(c);
+    for (ch&) in children(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k != clang::CXCursor_TemplateTypeParameter && k != clang::CXCursor_NonTypeTemplateParameter && k != clang::CXCursor_TemplateTemplateParameter) {
+            continue;
+        }
+        if (stop) {
+            if (stop == out.len) {
+                break;
+            }
+        }
+        val name = cursor_name(*ch);
+        if (k == clang::CXCursor_TemplateTypeParameter) {
+            if (name.len() == 0) {
+                return null;
+            }
+            put(&out, move name);
+        } else {
             if (!values || k != clang::CXCursor_NonTypeTemplateParameter) {
                 return null;
             }
-            val name = cursor_name(*ch);
             val vt = value_param_type(clang::clang_getCursorType(*ch)) ?? return null;
             if (name.len() == 0) {
                 return null;
@@ -4895,7 +5264,7 @@ fn template_params(c: clang::CXCursor, values: bool) -> std::vec<std::string>? {
 // a value template parameter's Volt type: int (glm's length_t), unsigned, long, std::size_t and
 // bool; none for the rest (an enum, a pointer, a char, a float)
 fn value_param_type(t: clang::CXType) -> str? {
-    val sp = type_spelling(t);
+    val sp = cpp_type(t);
     if (strip_const(sp.as_str()) == "size_t" || strip_const(sp.as_str()) == "std::size_t") {
         return "usize";
     }
@@ -5040,16 +5409,31 @@ fn str_views(v: std::vec<std::string>&) -> std::vec<str> {
     return out;
 }
 
+// the comment for an operator Volt has no name for
+attach fn no_operator(this: cpp_gen&, c: clang::CXCursor) -> void {
+    this.line(fmt("// left out: {} (an operator Volt has no name for)", cpp_decl_text(c)).as_str());
+}
+
 attach fn free_fn(this: cpp_gen&, c: clang::CXCursor, tps: std::vec<std::string>&) -> void {
     var name = cursor_name(c);
     if (clang::clang_CXXMethod_isDeleted(c) != 0) {
         return;
     }
-    if (starts_with(name.as_str(), "operator")) {
-        name = S(op_name(name.as_str(), param_count(c)) ?? return);
-    }
     val tp = str_views(tps);
-    var call = cpp_qual(c);
+    if (name.as_str() == "operator<=>") {
+        for (i) in 0..4 {
+            this.callable(generics_text(tps).as_str(), fmt("fn {}(", S(ORDER_NAMES[i])).as_str(), false, c, { vty: S("bool") }, ORDER_CALLS[i], null, extra_types(tps).as_str(), &tp, ORDER_NAMES[i]);
+        }
+        return;
+    }
+    if (starts_with(name.as_str(), "operator")) {
+        val on = op_name(name.as_str(), param_count(c));
+        if (on == null) {
+            this.no_operator(c);
+        }
+        name = S(on ?? return);
+    }
+    var call = call_name(c);
     if (tps.len > 0) {
         call = cpp_template_ref(call.as_str(), tps.len);
     }
@@ -5153,6 +5537,32 @@ attach fn pads(this: cpp_gen&, from: u64, to: u64, big: bool, n: u32&, align: u6
     }
 }
 
+// the Volt type of a field of C++ type t, laid out as C++ lays it out: an array by its
+// elements; none for a class held by handle, or one of the C++ library's inside an array
+attach fn field_type(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&) -> std::string? {
+    val ct = clang::clang_getCanonicalType(t);
+    if (ct.kind != clang::CXType_ConstantArray) {
+        val was = this.in_field;
+        this.in_field = true;
+        var v: std::string? = null;
+        if (this.handle_of(t) == null) {
+            v = this.vtype(t, tparams);
+        }
+        this.in_field = was;
+        return v;
+    }
+    // (the element as written: a class template's T by its name)
+    val et = clang::clang_getArrayElementType(if (t.kind == clang::CXType_ConstantArray) t else ct);
+    val n = clang::clang_getArraySize(ct);
+    if (n <= 0 || std_template(et) != null || (clang::clang_getCanonicalType(et).kind == clang::CXType_Enum && !this.enum_fits(et))) {
+        return null;
+    }
+    var v = this.field_type(et, tparams) ?? return null;
+    // (the outermost length last: C++'s T f[2][3] is T[3][2])
+    v.append(fmt("[{}]", unum(@cast<u64>(n))).as_str());
+    return v;
+}
+
 // a class's struct: its public fields at their offsets, padding around them (so Volt's layout is
 // C++'s); false when that can't be done (its alignment comes from something padding can't copy, or
 // a field sits where Volt's alignment of its type wouldn't put it: an aligned typedef's)
@@ -5178,13 +5588,18 @@ attach fn class_struct(this: cpp_gen&, c: clang::CXCursor, vname_: str, q: str) 
         }
         val ft = clang::clang_getCursorType(*f);
         // (a class held by handle isn't laid out as C++ lays it out: its bytes are padding)
-        if (ft.kind == clang::CXType_LValueReference || ft.kind == clang::CXType_RValueReference || this.handle_of(ft) != null) {
+        var form: std::string? = null;
+        if (ft.kind != clang::CXType_LValueReference && ft.kind != clang::CXType_RValueReference) {
+            form = this.field_type(ft, &none);
+        }
+        if (form == null) {
+            this.line(fmt2("// left out: field {} ({} has no Volt form; @cpp reads it)", cpp_qual(*f), type_spelling(ft)).as_str());
             continue;
         }
-        val vt = this.vtype(ft, &none) ?? continue;
+        val vt = form ?? continue;
         val bits = clang::clang_Cursor_getOffsetOfField(*f);
         // the canonical type's alignment is the one Volt gives the field's type (vtype maps that):
-        // an aligned typedef's, past or below it, isn't (T-0627)
+        // an aligned typedef's, past or below it, isn't
         val ct = clang::clang_getCanonicalType(ft);
         val fsize = clang::clang_Type_getSizeOf(ct);
         val falign = clang::clang_Type_getAlignOf(ct);
@@ -5263,10 +5678,7 @@ attach fn class(this: cpp_gen&, c: clang::CXCursor, tps: std::vec<std::string>?)
         for (ch&) in children(c).items() {
             if (clang::clang_getCursorKind(*ch) == clang::CXCursor_FieldDecl) {
                 // a class held by handle isn't laid out as C++ lays it out
-                var vt: std::string? = null;
-                if (this.handle_of(clang::clang_getCursorType(*ch)) == null) {
-                    vt = this.vtype(clang::clang_getCursorType(*ch), &tp);
-                }
+                val vt = this.field_type(clang::clang_getCursorType(*ch), &tp);
                 if (vt) {
                     this.line(fmt2("{}: {};", vname(cursor_name(*ch).as_str()), copy vt).as_str());
                 } else {
@@ -5377,7 +5789,7 @@ attach fn handle_class(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str) -> v
     } else if (!tr.destructible) {
         this.line(fmt("    cpp: void* = @compile_error(\"C++'s {} can't be made by Volt (its destructor isn't public): get one from a function that gives it out\"); // the C++ object", S(qs)).as_str());
     } else {
-        this.line(fmt2("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing: make one with {}::new(...)\"); // the C++ object", S(qs), S(vn)).as_str());
+        this.line(fmt2("    cpp: void* = @compile_error(\"C++'s {} can't be made from nothing: make one with {}::new(...)\"); // the C++ object", as_shown(qs), S(vn)).as_str());
     }
     this.line("    borrowed: bool = false; // the object is something else's (as_Base made it): not deleted");
     if (maps) {
@@ -5615,7 +6027,12 @@ attach fn field_accessors(this: cpp_gen&, f: clang::CXCursor, vn: str, at: str, 
         return;
     }
     val fv = vname(cursor_name(f).as_str());
-    var r = this.result(ft, tp) ?? return;
+    val got = this.result(ft, tp);
+    if (got == null) {
+        this.line(fmt2("// left out: field {} ({} has no Volt form as a result; @cpp reads it)", cpp_qual(f), type_spelling(ft)).as_str());
+        return;
+    }
+    var r = got ?? return;
     // the getter gives a copy of it
     if (this.copies_out(ft) && this.first_time(fmt2("attach fn {}(this: {}&", copy fv, S(vn)).as_str(), "")) {
         this.fn_text(gen, fmt3("attach fn {}(this: {}&) -> {}", copy fv, S(vn), copy r.vty).as_str(), &r, at, fmt(", {}", S(self)).as_str(), extra);
@@ -5730,17 +6147,27 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
         var tps: std::vec<std::string> = {};
         if (k == clang::CXCursor_FunctionTemplate) {
             // a method template: a generic method, but in a class template (a fn has one generic list,
-            // and explicit arguments would have to skip the class's) worked out per use (T-0640)
+            // and explicit arguments would have to skip the class's) worked out per use
             if (clang::clang_getTemplateCursorKind(*ch) != clang::CXCursor_CXXMethod) {
                 continue;
             }
-            val got = template_params(*ch, false);
+            val got = this.template_params(*ch, false);
             if (got == null || constrained(*ch) || gen.len > 0) {
                 // the Volt name as for any method (operators by their op_ names)
                 val cn = cursor_name(*ch);
                 var pn = vname(cn.as_str());
+                if (cn.as_str() == "operator<=>") {
+                    for (i) in 0..4 {
+                        this.per_use(fmt2("attach fn {}(this: {}&", S(ORDER_NAMES[i]), S(self_ty)).as_str(), fmt2("{}.{}(", S(obj), S(ORDER_NAMES[i])).as_str(), true);
+                    }
+                    continue;
+                }
                 if (starts_with(cn.as_str(), "operator")) {
-                    pn = S(op_name(cn.as_str(), param_count(*ch) + 1) ?? continue);
+                    val on = op_name(cn.as_str(), param_count(*ch) + 1);
+                    if (on == null) {
+                        this.no_operator(*ch);
+                    }
+                    pn = S(on ?? continue);
                 }
                 if (!is_static_cursor(*ch)) {
                     this.per_use(fmt2("attach fn {}(this: {}&", move pn, S(self_ty)).as_str(), fmt2("{}.{}(", S(obj), copy cn).as_str(), true);
@@ -5777,10 +6204,11 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
             if (ret) {
                 vn_m = fmt("to_{}", type_word(ret.vty.as_str()));
             } else {
+                this.line(fmt2("// left out: {}::{} (its type has no Volt form)", S(q), copy mn).as_str());
                 continue;
             }
             if (gen.len > 0) {
-                callee = fmt("operator {}", tp_holes(type_spelling(clang::clang_getCursorResultType(*ch)).as_str(), tp));
+                callee = fmt("operator {}", tp_holes(cpp_type(clang::clang_getCursorResultType(*ch)).as_str(), tp));
             } else {
                 callee = fmt("operator {}", canon(clang::clang_getCursorResultType(*ch)));
             }
@@ -5788,7 +6216,18 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
             if (is_static) {
                 continue;
             }
-            vn_m = S(op_name(mn.as_str(), param_count(*ch) + 1) ?? continue);
+            if (mn.as_str() == "operator<=>") {
+                for (i) in 0..orders_of(c, *ch) {
+                    val head = fmt2("attach fn {}(this: {}&", S(ORDER_NAMES[i]), S(self_ty));
+                    this.callable(my_gen.as_str(), head.as_str(), true, *ch, { vty: S("bool") }, fmt2("{}.{}(", S(obj), S(ORDER_NAMES[i])).as_str(), self_arg, my_extra.as_str(), &my_tp, fmt2("{}::{}", S(q), copy mn).as_str());
+                }
+                continue;
+            }
+            val on = op_name(mn.as_str(), param_count(*ch) + 1);
+            if (on == null) {
+                this.no_operator(*ch);
+            }
+            vn_m = S(on ?? continue);
             if (vn_m.as_str() == "assign") {
                 // what it returns (the object again) isn't needed
                 ret = { vty: S("void") };
@@ -5833,7 +6272,12 @@ attach fn static_member(this: cpp_gen&, v: clang::CXCursor, self_ty: str, cpp_se
     val name = cursor_name(v);
     val vn = vname(name.as_str());
     val at = fmt2("{}::{}", S(cpp_self), copy name);
-    var r = this.result(vt, &none) ?? return;
+    val got = this.result(vt, &none);
+    if (got == null) {
+        this.line(fmt2("// left out: {} ({} has no Volt form)", copy at, type_spelling(vt)).as_str());
+        return;
+    }
+    var r = got ?? return;
     if (this.copies_out(vt) && this.first_time(fmt2("attach fn {}(static this: {}", copy vn, S(self_ty)).as_str(), "")) {
         this.fn_text("", fmt3("attach fn {}(static this: {}) -> {}", copy vn, S(self_ty), copy r.vty).as_str(), &r, at.as_str(), "", "");
     }
@@ -5857,21 +6301,24 @@ attach fn template_ok(this: cpp_gen&, c: clang::CXCursor) -> bool {
     if (clang::clang_isCursorDefinition(c) == 0) {
         return false; // a primary declared only (scan): held by handle
     }
-    val tps = template_params(c, true) ?? return false;
+    val tps = this.template_params(c, true) ?? return false;
     val names = pnames(&tps);
     val tp = str_views(&names);
     for (ch&) in children(c).items() {
         val k = clang::clang_getCursorKind(*ch);
-        // (and a layout C++ takes from alignas, aligned or packed on the class, T-0632: any of them,
-        // though an alignas(4) on an int's template is one Volt would match. ponytail: a template
-        // under #pragma pack has no attribute cursor (clang's implicit max-field-alignment), so it
-        // stays a generic struct with Volt's offsets: a sizeof probe of an instance would see it)
-        if (k == clang::CXCursor_CXXBaseSpecifier || (k == clang::CXCursor_CXXMethod && clang::clang_CXXMethod_isVirtual(*ch) != 0) || k == clang::CXCursor_AlignedAttr || k == clang::CXCursor_PackedAttr) {
+        // (and a layout C++ takes from alignas, aligned or packed on the class: any of them,
+        // though an alignas(4) on an int's template is one Volt would match. A template under #pragma
+        // pack has no attribute cursor: the wrappers of one refuse to compile, cpp_laid)
+        if (k == clang::CXCursor_CXXBaseSpecifier || ((k == clang::CXCursor_CXXMethod || k == clang::CXCursor_Destructor) && clang::clang_CXXMethod_isVirtual(*ch) != 0) || k == clang::CXCursor_AlignedAttr || k == clang::CXCursor_PackedAttr) {
+            return false;
+        }
+        // an anonymous union or struct: its members are the class's, over or beside the others
+        if ((k == clang::CXCursor_UnionDecl || k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassDecl) && clang::clang_Cursor_isAnonymousRecordDecl(*ch) != 0) {
             return false;
         }
         if (k == clang::CXCursor_FieldDecl) {
             val ft = clang::clang_getCursorType(*ch);
-            if (!is_public(*ch) || this.handle_of(ft) != null || this.vtype(ft, &tp) == null || layout_attr_field(*ch)) {
+            if (!is_public(*ch) || clang::clang_Cursor_isBitField(*ch) != 0 || this.field_type(ft, &tp) == null || layout_attr_field(*ch)) {
                 return false;
             }
         }
@@ -5937,6 +6384,12 @@ fn layout_attr_field(f: clang::CXCursor) -> bool {
     if (has_aligned_attr(f)) {
         return true;
     }
+    for (a&) in children(f).items() {
+        // one libclang has no name for: [[no_unique_address]] is, and lets fields share a place
+        if (clang::clang_getCursorKind(*a) == clang::CXCursor_UnexposedAttr) {
+            return true;
+        }
+    }
     val ft = clang::clang_getCursorType(f);
     val written = clang::clang_Type_getAlignOf(ft);
     val canonical = clang::clang_Type_getAlignOf(clang::clang_getCanonicalType(ft));
@@ -5958,7 +6411,7 @@ attach fn prune(this: cpp_gen&) -> void {
         }
         // below C++17 one an alignment attribute aligns is left out, plain new not aligning it, and
         // so is one holding or deriving from a type left out, a handle already too: until no more
-        // go (T-0638)
+        // go
         if (this.below17) {
             var cands: std::vec<str> = copy gone;
             for (e) in this.tmpl_handles.iter() {
@@ -5988,7 +6441,7 @@ attach fn prune(this: cpp_gen&) -> void {
                 this.templates.remove(*q);
                 continue;
             }
-            val tps = template_params(c, true);
+            val tps = this.template_params(c, true);
             val path = *(this.templates.get(*q) ?? continue);
             val vn = last_part(path, "");
             val special = vn.as_str() == "unique_ptr" || vn.as_str() == "shared_ptr" || vn.as_str() == "function";
@@ -6073,6 +6526,95 @@ attach fn library_roots(this: cpp_gen&, headers: std::vec<std::string>&, tu: cla
     }
 }
 
+// the text of a macro's definition c, its name left out
+fn macro_text(c: clang::CXCursor) -> std::string {
+    val tu = clang::clang_Cursor_getTranslationUnit(c);
+    var toks: clang::CXToken* = null;
+    var n: u32 = 0;
+    clang::clang_tokenize(tu, clang::clang_getCursorExtent(c), &toks, &n);
+    var out: std::string = {};
+    for (i) in 1..@cast<usize>(n) {
+        if (clang::clang_getTokenKind(toks[i]) != clang::CXToken_Comment) {
+            out.append(cx_str(clang::clang_getTokenSpelling(tu, toks[i])).as_str());
+            out.push(' ');
+        }
+    }
+    clang::clang_disposeTokens(tu, toks, n);
+    return out;
+}
+
+// the import's own object-like macros whose text could be an expression by itself (whole_c), for the
+// probe to ask clang what each is worth: no _name, and none of a module, which exports none
+attach fn value_macros(this: cpp_gen&, root: clang::CXCursor) -> std::vec<str> {
+    var out: std::vec<str> = {};
+    if (this.module_file.len() > 0) {
+        return out;
+    }
+    var at: std::map<str, clang::CXCursor> = {}; // the system's too, which one of these may name
+    var own: std::vec<str> = {};
+    for (ch&) in children(root).items() {
+        if (clang::clang_getCursorKind(*ch) != clang::CXCursor_MacroDefinition || clang::clang_Cursor_isMacroFunctionLike(*ch) != 0) {
+            continue;
+        }
+        val n = this.c.intern(cursor_name(*ch));
+        if (at.get(n) == null && !starts_with(n, "_") && clang::clang_Cursor_isMacroBuiltin(*ch) == 0 && !this.skip(*ch)) {
+            put(&own, n);
+        }
+        at.put(n, *ch);
+    }
+    var defs: std::vec<cdefine> = {};
+    var bodies: std::map<str, usize> = {};
+    var next = copy own;
+    var i: usize = 0;
+    while (i < next.len) {
+        val n = *next.at(i);
+        i += 1;
+        val c = *(at.get(n) ?? continue);
+        if (bodies.get(n) != null) {
+            continue;
+        }
+        val body = c_lex(this.c.intern(macro_text(c)));
+        for (t&) in body.items() {
+            match (*t) {
+                .ID(x) => { put(&next, x); },
+                default => {},
+            }
+        }
+        bodies.put(n, defs.len);
+        put(&defs, { name: n, body: move body });
+    }
+    for (n) in own.items() {
+        val df = defs.at(*(bodies.get(n) ?? continue));
+        if (df.body.len > 0 && whole_c(&defs, &bodies, df.body.items(), 0, false, false)) {
+            put(&out, n);
+        }
+    }
+    return out;
+}
+
+// the macros (names) clang worked out as constants, from the probe's m0, m1 ... (m0 on line first),
+// those with an error (lines) left out: kept for add_enumerators
+attach fn macro_consts(this: cpp_gen&, root: clang::CXCursor, names: std::vec<str>&, first: u32, lines: std::vec<u32>&) -> void {
+    var bad: std::map<u32, bool> = {};
+    for (l) in lines.items() {
+        bad.put(l, true);
+    }
+    for (ns&) in children(root).items() {
+        if (clang::clang_getCursorKind(*ns) != clang::CXCursor_Namespace || cursor_name(*ns).as_str() != "volt_macros") {
+            continue;
+        }
+        for (v&) in children(*ns).items() {
+            val said = cursor_name(*v);
+            val i = hole_index(if (said.len() > 1) said.as_str()[1..said.len()] else "") ?? continue;
+            if (i >= names.len || bad.get(first + @cast<u32>(i)) != null || clang::clang_isInvalidDeclaration(*v) != 0) {
+                continue;
+            }
+            val got = this.const_value(*v, clang::clang_getCanonicalType(clang::clang_getCursorType(*v))) ?? continue;
+            put(&this.enumerators, { at: S(""), name: vname(*names.at(i)), value: 0, cpp: S(*names.at(i)), ty: copy got.0, text: copy got.1 });
+        }
+    }
+}
+
 // what clang says of each class, from the import's parse reparsed with these appended (its
 // precompiled preamble the headers: they aren't read again):
 //     static const bool t0 = __is_trivially_copyable(::geo::Shape); (d0, c0, a0, n0, p0, f0, v0, e0, m0, w0 likewise)
@@ -6082,6 +6624,8 @@ attach fn library_roots(this: cpp_gen&, headers: std::vec<std::string>&, tu: cla
 attach fn probe(this: cpp_gen&, tu: clang_tu&, main: str, base: str, args: std::vec<str>&) -> bool {
     var names: std::vec<str> = {};
     var text = S(base);
+    // (a declaration first: the preamble ends there, as it does without the probe's own macros)
+    text.append("namespace volt_probe {}\n");
     // clang's builtins, which every standard has (C++98's library has no <type_traits>)
     text.append(CPP_RREF);
     text.append("namespace volt_probe {\n");
@@ -6104,14 +6648,24 @@ attach fn probe(this: cpp_gen&, tu: clang_tu&, main: str, base: str, args: std::
         this.traits.put(*e.key, {});
     }
     text.append("}\n");
-    if (names.len == 0) {
+    val macros = this.value_macros(tu.root());
+    if (names.len == 0 && macros.len == 0) {
         return true;
     }
     // each class's copy, made for those clang says can be copied (copy_check)
     val first = copies_text(&text, &names, true);
+    // (last: what's wrong in one of these is on its own line)
+    text.append("namespace volt_macros {\n");
+    val first_macro = line_count(text.as_str()) + 1;
+    for (i) in 0..macros.len {
+        text.append(fmt3("static const __typeof__({}) m{} = {};\n", S(*macros.at(i)), unum(@cast<u64>(i)), S(*macros.at(i))).as_str());
+    }
+    text.append("}\n");
     if (tu.tu == null || !tu.reparse(main, text.as_str())) {
         return false;
     }
+    val lines = tu.error_lines(main);
+    this.macro_consts(tu.root(), &macros, first_macro, &lines);
     for (ns&) in children(tu.root()).items() {
         if (clang::clang_getCursorKind(*ns) != clang::CXCursor_Namespace || cursor_name(*ns).as_str() != "volt_probe") {
             continue;
@@ -6170,7 +6724,6 @@ attach fn probe(this: cpp_gen&, tu: clang_tu&, main: str, base: str, args: std::
             put(&subs, *n);
         }
     }
-    val lines = tu.error_lines(main);
     this.copy_failures(&cands, &lines, first, &names, false);
     if (cands.len > 0 || subs.len > 0) {
         this.copy_check(base, args, cands, subs);
@@ -6257,19 +6810,29 @@ attach fn copy_failures(this: cpp_gen&, cands: std::vec<str>&, lines: std::vec<u
 attach fn copy_check(this: cpp_gen&, base: str, args: std::vec<str>&, cands0: std::vec<str>, subs0: std::vec<str>) -> void {
     var cands = move cands0;
     var subs = move subs0;
+    // (a module's interface is read as its own text, not as what a probe includes)
+    var own = S(base);
+    var with = copy *args;
+    var opts: u32 = 260;
+    if (this.module_file.len() == 0) {
+        this.probe_head();
+        own = copy this.inst_src;
+        with = copy this.inst_args;
+        opts = this.inst_opts;
+    }
     // a parse of its own: the import's skips function bodies, and a copy's errors are in them
     val main = "volt_cpp_copies.cpp";
     var tu: clang_tu = { index: null, tu: null };
     var round: u32 = 0;
     while ((cands.len > 0 || subs.len > 0) && round < 8) {
         round += 1;
-        var text = S(base);
+        var text = copy own;
         val names = copy cands;
         val first = copies_text(&text, &names, false);
         val snames = copy subs;
         val sfirst = sub_copies_text(&text, &snames);
         if (tu.tu == null || !tu.reparse(main, text.as_str())) {
-            tu = clang_parse_opts(main, text.as_str(), args, 260);
+            tu = clang_parse_opts(main, text.as_str(), &with, opts);
         }
         val lines = tu.error_lines(main);
         val a = this.copy_failures(&cands, &lines, first, &names, false);
@@ -6328,7 +6891,7 @@ struct virt {
 
 // a C++ type as C++ spells it anywhere (qualified)
 fn canon(t: clang::CXType) -> std::string {
-    return type_spelling(clang::clang_getCanonicalType(t));
+    return cpp_type(clang::clang_getCanonicalType(t));
 }
 
 // what tells two virtual methods apart: the name, the parameters' types, const and the
@@ -6466,9 +7029,9 @@ attach fn virt_reader(this: cpp_gen&, t: clang::CXType, r: cpp_ret&) -> std::str
     val name = fmt("volt_read_{}", unum(@cast<u64>(this.inst_count)));
     this.inst_count += 1;
     this.readers.put(this.c.intern(copy cpp), this.c.intern(copy name));
-    var saved = copy this.out;
+    var saved: std::string = {};
+    swap(&saved, &this.out);
     val depth = this.depth;
-    this.out = {};
     this.depth = 0;
     this.fn_text("", fmt2("fn {}(p: void*) -> {}", copy name, copy r.vty).as_str(), r, fmt("(*({} *){{0}})", copy cpp).as_str(), ", p", "");
     put(&this.pending, copy this.out);
@@ -6782,7 +7345,8 @@ attach fn director(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str, maps: st
             rty = S("void*"); // (a T& has no function-pointer form)
         }
         this.line("<T: type>");
-        this.line(fmt4("fn {}_volt_{}({}) -> {} {{", S(vn), copy m.vname, move ps, move rty).as_str());
+        // (call_ apart from the subclass's own fns, C_volt_name and the like, whatever a method's name)
+        this.line(fmt4("fn {}_volt_call_{}({}) -> {} {{", S(vn), copy m.vname, move ps, move rty).as_str());
         this.depth += 1;
         this.line(fmt2("comptime if (@has_method(T, \"{}\", {}&)) {{", copy m.vname, S(vn)).as_str());
         this.depth += 1;
@@ -6877,7 +7441,7 @@ attach fn director(this: cpp_gen&, c: clang::CXCursor, vn: str, q: str, maps: st
     var targs = S("decltype(&{&1}), &{&1}, decltype(&{&2}), &{&2}, decltype(&{&3}), &{&3}");
     for (k) in 0..maps.len {
         val m = maps.at(k);
-        lead.append(fmt3(", {}_volt_{}<T>, @has_method(T, \"{}\", ", S(vn), copy m.vname, copy m.vname).as_str());
+        lead.append(fmt3(", {}_volt_call_{}<T>, @has_method(T, \"{}\", ", S(vn), copy m.vname, copy m.vname).as_str());
         lead.append(fmt("{}&)", S(vn)).as_str());
         val fh = unum(@cast<u64>(4 + 2 * k));
         targs.append(fmt2(", decltype(&{{&{}}}), &{{&{}}}, {{=", copy fh, copy fh).as_str());
@@ -7216,8 +7780,8 @@ fn dir_name(q: str) -> std::string {
 
 attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
     val name = cursor_name(c);
-    // (newer libclang names an unnamed one "(unnamed enum at ...)")
     if (name.len() == 0 || clang::clang_Cursor_isAnonymous(c) != 0) {
+        this.unnamed_enum(c);
         return;
     }
     val none: std::vec<str> = {};
@@ -7232,23 +7796,157 @@ attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
     this.line(fmt2("enum {}: {} {{", copy vn, move tag).as_str());
     this.depth += 1;
     var names: std::vec<std::string> = {};
+    var values: std::vec<i128> = {};
+    // an enumerator repeating a value (enum class color { red, first = red }) is no variant of its
+    // own: a constant of the first one's
+    var again: std::vec<(std::string, std::string)> = {};
     for (ch&) in children(c).items() {
         if (clang::clang_getCursorKind(*ch) == clang::CXCursor_EnumConstantDecl) {
             val cn = vname(cursor_name(*ch).as_str());
-            this.line(fmt2("{} = {},", copy cn, num(enum_value(*ch))).as_str());
-            put(&names, move cn);
+            val x = enum_value(*ch);
+            var seen = false;
+            for (k) in 0..values.len {
+                if (*values.at(k) == x) {
+                    put(&again, (copy cn, copy *names.at(k)));
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                this.line(fmt2("{} = {},", copy cn, num(x)).as_str());
+                put(&names, move cn);
+                put(&values, x);
+            }
         }
     }
     this.depth -= 1;
     this.line("}");
     // an unscoped enum's names are in the enclosing namespace too (one inside a class: the class's,
     // so only through the enum here: Outer_Mode::Low)
-    val parent = clang::clang_getCursorKind(clang::clang_getCursorSemanticParent(c));
-    if (clang::clang_EnumDecl_isScoped(c) == 0 && parent != clang::CXCursor_ClassDecl && parent != clang::CXCursor_StructDecl) {
+    val scope = scope_of(c);
+    val parent = clang::clang_getCursorKind(scope);
+    val beside = clang::clang_EnumDecl_isScoped(c) == 0 && parent != clang::CXCursor_ClassDecl && parent != clang::CXCursor_StructDecl;
+    if (beside) {
         for (cn&) in names.items() {
             this.line(fmt4("val {}: {} = {}::{};", copy *cn, copy vn, copy vn, copy *cn).as_str());
         }
     }
+    for (a&) in again.items() {
+        // (a scoped one's, after its enum's name: color_first, unless the header has a name like it)
+        var own = copy a.0;
+        if (!beside) {
+            own = fmt2("{}_{}", copy vn, copy a.0);
+            if (has_child(scope, own.as_str())) {
+                continue;
+            }
+        }
+        this.line(fmt4("val {}: {} = {}::{};", move own, copy vn, copy vn, copy a.1).as_str());
+    }
+}
+
+// an enumerator of an unnamed enum: a constant in the namespace `at` (a::b::), a class's in one of its
+// name
+struct unnamed_const {
+    at: std::string;
+    name: std::string;
+    value: i128;
+    cpp: std::string; // C++'s name for it, for a comment
+    ty: std::string = {}; // a macro's: its type, and its value's text
+    text: std::string = {};
+}
+
+// an unnamed enum's names, kept for add_enumerators
+attach fn unnamed_enum(this: cpp_gen&, c: clang::CXCursor) -> void {
+    val scope = scope_of(c);
+    var at: std::string = {};
+    var up = scope;
+    loop {
+        val k = clang::clang_getCursorKind(up);
+        if (k == clang::CXCursor_TranslationUnit || clang::clang_Cursor_isNull(up) != 0) {
+            break;
+        }
+        if (k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl) {
+            // (its whole path; one in a class Volt has no type for, or in an unnamed one, has no name)
+            val path = this.classes.get(cpp_qual(up).as_str()) ?? return;
+            at = fmt2("{}::{}", S(*path), move at);
+            break;
+        }
+        val name = cursor_name(up);
+        // (an export block has no name, and an inline namespace is its parent's)
+        if (k == clang::CXCursor_Namespace && name.len() > 0 && clang::clang_Cursor_isInlineNamespace(up) == 0) {
+            at = fmt2("{}::{}", if (name.as_str() == "std") S("stdcxx") else vname(name.as_str()), move at);
+        }
+        up = clang::clang_getCursorSemanticParent(up);
+    }
+    var cpp = cpp_qual(scope);
+    if (cpp.len() > 0) {
+        cpp.append("::");
+    }
+    for (e&) in children(c).items() {
+        if (clang::clang_getCursorKind(*e) == clang::CXCursor_EnumConstantDecl) {
+            val n = cursor_name(*e);
+            put(&this.enumerators, { at: copy at, name: vname(n.as_str()), value: enum_value(*e), cpp: fmt2("{}{}", copy cpp, copy n) });
+        }
+    }
+}
+
+// a C++ import's unnamed enums' constants, each an integer of the type C's import gives it, and its
+// macros' (macro_consts). They come
+// once the rest is declared in namespace ns, one whose name is taken by then (a struct's, a macro's, one
+// Volt made) left out
+attach fn add_enumerators(this: checker&, all: std::vec<unnamed_const>&, ns: u32, file: str) -> compile_error!void {
+    var out: std::string = {};
+    var seen: std::map<str, bool> = {};
+    for (e&) in all.items() {
+        var n = ns;
+        var there = true; // (its namespace is: a class's may be new)
+        var rest = e.at.as_str();
+        while (there && rest.len > 0) {
+            val end = rest.find("::") ?? break;
+            val c = this.ns(n).children.get(rest[0..end]);
+            if (c) {
+                n = *c;
+            } else {
+                there = false;
+            }
+            rest = rest[end + 2..rest.len];
+        }
+        val key = fmt2("{}{}", copy e.at, copy e.name);
+        var taken = seen.get(key.as_str()) != null;
+        if (there) {
+            taken = taken || this.ns(n).names.get(e.name.as_str()) != null || this.ns(n).children.get(e.name.as_str()) != null;
+        }
+        if (taken) {
+            out.append(fmt2("// left out: {} (something else is {})\n", copy e.cpp, copy key).as_str());
+            continue;
+        }
+        seen.put(this.intern(copy key), true);
+        val v = enumerator(e.value);
+        val of = if (v.long) (if (v.unsigned) "u64" else "i64") else (if (v.unsigned) "u32" else "i32");
+        var line = fmt3("val {}: {} = {};", copy e.name, S(of), num(e.value));
+        if (e.ty.len() > 0) {
+            line = fmt3("val {}: {} = {};", copy e.name, copy e.ty, copy e.text);
+        }
+        if (e.at.len() > 0) {
+            out.append(fmt2("namespace {} {{ {} }}\n", S(e.at.as_str()[0..e.at.len() - 2]), move line).as_str());
+        } else {
+            out.append(fmt("{}\n", move line).as_str());
+        }
+    }
+    if (out.len() == 0) {
+        return;
+    }
+    return this.cpp_side(move out, ns, file);
+}
+
+// does c declare something named n itself?
+fn has_child(c: clang::CXCursor, n: str) -> bool {
+    for (ch&) in children(c).items() {
+        if (cursor_name(*ch).as_str() == n) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---------- walking the headers ----------
@@ -7256,7 +7954,7 @@ attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
 // a namespace's (or the file's) declarations; a module interface's as an importer sees them: the
 // namespaces, and what's in an export block (export namespace geo { ... }, export int f();)
 attach fn kids(this: cpp_gen&, c: clang::CXCursor) -> std::vec<clang::CXCursor> {
-    val all = children(c);
+    val all = decls_in(c);
     if (this.module_file.len() == 0) {
         return all;
     }
@@ -7280,15 +7978,16 @@ attach fn kids(this: cpp_gen&, c: clang::CXCursor) -> std::vec<clang::CXCursor> 
     return out;
 }
 
-// the export blocks among c's declarations (a namespace's too): their extents, into from and to
-fn export_spans(c: clang::CXCursor, text: str, from: std::vec<u32>&, to: std::vec<u32>&, depth: u32) -> void {
+// the export blocks among c's declarations (a namespace's too) in the module's own file, of this text:
+// their extents, into from and to
+fn export_spans(c: clang::CXCursor, file: str, text: str, from: std::vec<u32>&, to: std::vec<u32>&, depth: u32) -> void {
     if (depth > 32) {
         return;
     }
     for (ch&) in children(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (k == clang::CXCursor_Namespace) {
-            export_spans(*ch, text, from, to, depth + 1);
+            export_spans(*ch, file, text, from, to, depth + 1);
             continue;
         }
         if (k != clang::CXCursor_UnexposedDecl) {
@@ -7300,7 +7999,8 @@ fn export_spans(c: clang::CXCursor, text: str, from: std::vec<u32>&, to: std::ve
         clang::clang_getExpansionLocation(clang::clang_getRangeStart(r), null, null, null, &a);
         clang::clang_getExpansionLocation(clang::clang_getRangeEnd(r), null, null, null, &b);
         val at = @cast<usize>(a);
-        if (at + 6 <= text.len && text[at..at + 6] == "export") {
+        // (one an included file declares may start where text has an export)
+        if (at + 6 <= text.len && text[at..at + 6] == "export" && cursor_file(*ch).as_str() == file) {
             put(from, a);
             put(to, b);
         }
@@ -7308,16 +8008,26 @@ fn export_spans(c: clang::CXCursor, text: str, from: std::vec<u32>&, to: std::ve
 }
 
 // a module interface as a header: its module declarations (module;, export module m;, and
-// module :private; with what follows) and its export keywords blanked, the rest where it was, so a
-// declaration's offset is the same in both
-fn module_as_header(text: str, from: std::vec<u32>&) -> std::string {
+// module :private; with what follows), its export keywords and an export { ... }'s braces blanked, the
+// rest where it was, so a declaration's offset is the same in both
+fn module_as_header(text: str, from: std::vec<u32>&, to: std::vec<u32>&) -> std::string {
     var blank: std::vec<bool> = {};
     for (i) in 0..text.len {
         put(&blank, false);
     }
-    for (f) in from.items() {
-        for (i) in 0..6 {
-            *blank.at(@cast<usize>(f) + @cast<usize>(i)) = true;
+    for (n) in 0..from.len {
+        val at = @cast<usize>(*from.at(n));
+        for (k) in at..at + 6 {
+            *blank.at(k) = true;
+        }
+        var open = at + 6;
+        while (open < text.len && (text[open] == ' ' || text[open] == '\t' || text[open] == '\r' || text[open] == '\n')) {
+            open += 1;
+        }
+        val close = @cast<usize>(*to.at(n)) - 1;
+        if (open < close && text[open] == '{' && text[close] == '}') {
+            *blank.at(open) = true;
+            *blank.at(close) = true;
         }
     }
     var i: usize = 0;
@@ -7397,7 +8107,7 @@ attach fn scan(this: cpp_gen&, c: clang::CXCursor, vpath: str) -> void {
             this.templates.put(q, this.c.intern(move p));
             this.cursors.put(q, *ch);
             this.note_enum_params(*ch, q);
-        } else if (k == clang::CXCursor_ClassTemplate && clang::clang_Cursor_isNull(clang::clang_getCursorDefinition(*ch)) != 0 && template_params(*ch, false) == null && template_params(*ch, true) != null) {
+        } else if (k == clang::CXCursor_ClassTemplate && clang::clang_Cursor_isNull(clang::clang_getCursorDefinition(*ch)) != 0 && this.template_params(*ch, false) == null && this.template_params(*ch, true) != null) {
             // a primary with a value parameter that's only declared (glm's vec<L, T, Q>: each
             // partial specialization is a definition): held by handle, members per use (prune).
             // Each scan puts its cursor again: the scan after the probe's reparse must replace
@@ -7407,6 +8117,196 @@ attach fn scan(this: cpp_gen&, c: clang::CXCursor, vpath: str) -> void {
             this.note_enum_params(*ch, q);
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enums.put(q, this.c.intern(move p));
+        }
+    }
+}
+
+// can C++ name what c (a namespace, struct or union) declares: by c's name, or (an anonymous union's or
+// struct's) by its class's?
+fn names_scope(c: clang::CXCursor) -> bool {
+    return cursor_name(c).len() > 0 || clang::clang_Cursor_isAnonymousRecordDecl(c) != 0;
+}
+
+// the tags c declares (prefix: c's own name, "foo::"), each by its qualified name with its keyword; a
+// system header's only at C's own scope, where its struct stat is (none with a module imported: clang has
+// what the module only includes itself among them, which the unit can't name)
+attach fn read_tags(this: cpp_gen&, c: clang::CXCursor, prefix: str, tags: std::map<str, str>&) -> void {
+    for (ch&) in this.kids(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k == clang::CXCursor_Namespace) {
+            if (names_scope(*ch) && !this.skip(*ch)) {
+                this.read_tags(*ch, fmt2("{}{}::", S(prefix), cursor_name(*ch)).as_str(), tags);
+            }
+            continue;
+        }
+        // (a template's specialization, struct less<void>, isn't one of the plain name)
+        val acc = clang::clang_getCXXAccessSpecifier(*ch);
+        if (!is_tag(*ch) || (this.with_modules && this.skip(*ch)) || acc == clang::CX_CXXPrivate || acc == clang::CX_CXXProtected || clang::clang_Cursor_isNull(clang::clang_getSpecializedCursorTemplate(*ch)) == 0) {
+            continue;
+        }
+        var inner = S(prefix); // (an anonymous union's members are its class's)
+        val name = cursor_name(*ch);
+        if (name.len() > 0) {
+            inner.append(name.as_str());
+            val word = if (k == clang::CXCursor_EnumDecl) "enum" else if (k == clang::CXCursor_UnionDecl) "union" else "struct";
+            tags.put(this.c.intern(copy inner), word);
+            inner.append("::");
+        }
+        if (k != clang::CXCursor_EnumDecl && names_scope(*ch) && clang::clang_isCursorDefinition(*ch) != 0 && !this.skip(*ch)) {
+            this.read_tags(*ch, inner.as_str(), tags);
+        }
+    }
+}
+
+// notes the tags a function, variable, field, enumerator or function-like macro that c declares hides
+attach fn read_hidden(this: cpp_gen&, c: clang::CXCursor, prefix: str, tags: std::map<str, str>&) -> void {
+    for (ch&) in decls_in(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k == clang::CXCursor_Namespace || is_tag(*ch)) {
+            if (this.skip(*ch)) {
+                continue;
+            }
+            val name = cursor_name(*ch);
+            if (k != clang::CXCursor_EnumDecl) {
+                if (!names_scope(*ch)) {
+                    continue;
+                }
+                val inner = if (name.len() > 0) fmt2("{}{}::", S(prefix), move name) else S(prefix);
+                this.read_hidden(*ch, inner.as_str(), tags);
+            } else if (clang::clang_EnumDecl_isScoped(*ch) == 0) {
+                for (e&) in children(*ch).items() {
+                    hide(prefix, *e, tags);
+                }
+            }
+        } else if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate || k == clang::CXCursor_CXXMethod || k == clang::CXCursor_VarDecl || k == clang::CXCursor_FieldDecl || (k == clang::CXCursor_MacroDefinition && clang::clang_Cursor_isMacroFunctionLike(*ch) != 0)) {
+            // (a class's member defined out here has the class's scope: partial_ordering::less)
+            if (clang::clang_equalCursors(clang::clang_getCursorSemanticParent(*ch), clang::clang_getCursorLexicalParent(*ch)) != 0) {
+                hide(prefix, *ch, tags);
+            }
+        }
+    }
+}
+
+// by, declared in the scope prefix names, hides the tag of its name there, if there's one
+fn hide(prefix: str, by: clang::CXCursor, tags: std::map<str, str>&) -> void {
+    val name = cursor_name(by);
+    hide_name(if (prefix.len > 0) fmt2("{}{}", S(prefix), move name) else move name, tags);
+}
+
+fn hide_name(name: std::string, tags: std::map<str, str>&) -> void {
+    if (tags.get(name.as_str()) != null && hidden_as(name.as_str()) == null) {
+        val alias = fmt("volt_tag_{}", replace_all(name.as_str(), "::", "__"));
+        put(&hidden_tags, { name: move name, alias: move alias });
+    }
+}
+
+// C library functions and variables a header may name a type of its own like. The unit has the C library
+// through the C++ library's headers, however little of it the import's own header includes, and how
+// much depends on the platform: such a type is always named by its alias
+val C_LIBRARY: str[66] = {
+    "abort", "abs", "access", "alarm", "atof", "atoi", "basename", "brk", "ceil", "clock", "clone",
+    "close", "cos", "daemon", "daylight", "div", "dup", "environ", "exec", "exit", "exp", "floor",
+    "fork", "free", "gamma", "getopt", "index", "kill", "link", "log", "malloc", "nice", "open",
+    "optarg", "pause", "pipe", "poll", "pow", "profil", "raise", "rand", "random", "read", "remove",
+    "rename", "revoke", "rewind", "round", "select", "signal", "sin", "sleep", "sqrt", "stat", "swab",
+    "sync", "syscall", "system", "tan", "time", "timezone", "trunc", "truncate", "unlink", "wait",
+    "write",
+};
+
+// the lines declaring the aliases of the hidden tags among the headers' (root), one an earlier import
+// found hidden with them. The C++ unit has the ones its wrappers name: the headers are read with
+// <exception>, which has more of the C library (macOS's union wait) than a build without the C++
+// library does
+attach fn hide_tags(this: cpp_gen&, root: clang::CXCursor) -> std::vec<std::string> {
+    var tags: std::map<str, str> = {};
+    this.read_tags(root, "", &tags);
+    this.read_hidden(root, "", &tags);
+    for (w) in C_LIBRARY {
+        hide_name(S(w), &tags);
+    }
+    var out: std::vec<std::string> = {};
+    for (h&) in hidden_tags.items() {
+        val word = tags.get(h.name.as_str()) ?? continue;
+        val line = fmt3("typedef {} ::{} {};\n", S(*word), copy h.name, copy h.alias);
+        var have = false;
+        for (n&) in this.c.cpp_decl_names.items() {
+            have = have || n.as_str() == h.alias.as_str();
+        }
+        if (!have) {
+            put(&this.c.cpp_decl_names, copy h.alias);
+            put(&this.c.cpp_decls, copy line);
+        }
+        put(&out, move line);
+    }
+    return out;
+}
+
+// a function or function template (once, however often it's declared)
+attach fn function(this: cpp_gen&, c: clang::CXCursor) -> void {
+    if (!this.first_decl(c) || clang::clang_getCursorAvailability(c) == clang::CXAvailability_NotAvailable) {
+        return; // (deleted: <charconv>'s to_chars of a bool)
+    }
+    if (clang::clang_getCursorKind(c) == clang::CXCursor_FunctionDecl) {
+        val none: std::vec<std::string> = {};
+        this.free_fn(c, &none);
+        return;
+    }
+    val tps = this.template_params(c, false);
+    if (tps) {
+        if (!constrained(c)) {
+            this.free_fn(c, &tps);
+            return;
+        }
+    }
+    // non-type, template-template or constrained parameters: per use (an operator by its op_ name, as
+    // free_fn has it)
+    this.function_per_use(c);
+}
+
+// function c by its Volt name, each call worked out by clang where it's made
+attach fn function_per_use(this: cpp_gen&, c: clang::CXCursor) -> void {
+    val cn = cursor_name(c);
+    if (cn.as_str() == "operator<=>") {
+        for (i) in 0..4 {
+            this.per_use(fmt("fn {}(", S(ORDER_NAMES[i])).as_str(), ORDER_CALLS[i], false);
+        }
+        return;
+    }
+    var pn = vname(cn.as_str());
+    if (starts_with(cn.as_str(), "operator")) {
+        val on = op_name(cn.as_str(), param_count(c));
+        if (on == null) {
+            this.no_operator(c);
+        }
+        pn = S(on ?? return);
+    }
+    this.per_use(fmt("fn {}(", move pn).as_str(), fmt("{}(", call_name(c)).as_str(), false);
+}
+
+// the friend functions class c declares with a parameter of its type, which is how C++ finds one no
+// namespace declares: functions beside the class, a class template's worked out per use (each
+// instance has its own)
+attach fn friends(this: cpp_gen&, c: clang::CXCursor) -> void {
+    val q = cpp_qual(c);
+    for (ch&) in children(c).items() {
+        for (f&) in friends_of(*ch).items() {
+            var takes = false;
+            for (p&) in params_of(*f).items() {
+                val t = clang::clang_getNonReferenceType(clang::clang_getCursorType(*p));
+                if (cpp_qual(clang::clang_getTypeDeclaration(t)).as_str() == q.as_str()) {
+                    takes = true;
+                }
+            }
+            if (!takes) {
+                continue;
+            }
+            if (clang::clang_getCursorKind(c) == clang::CXCursor_ClassTemplate) {
+                if (this.first_decl(*f) && clang::clang_getCursorAvailability(*f) != clang::CXAvailability_NotAvailable) {
+                    this.function_per_use(*f);
+                }
+            } else {
+                this.function(*f);
+            }
         }
     }
 }
@@ -7444,9 +8344,13 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
             this.line("}");
         } else if ((k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl) && clang::clang_isCursorDefinition(*ch) != 0) {
             this.class(*ch, null);
+            this.friends(*ch);
             this.nested(*ch);
         } else if (k == clang::CXCursor_VarDecl) {
-            this.constant(*ch);
+            // (not a class's static member, defined out here: <locale>'s collate<C>::id)
+            if (clang::clang_equalCursors(clang::clang_getCursorSemanticParent(*ch), clang::clang_getCursorLexicalParent(*ch)) != 0) {
+                this.constant(*ch);
+            }
         } else if (k == clang::CXCursor_TypedefDecl || k == clang::CXCursor_TypeAliasDecl) {
             // `using json = basic_json<>;`: a Volt alias for what it names, when that has a Volt
             // form (a class template's instance has one: its handle)
@@ -7465,51 +8369,22 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
         } else if (k == clang::CXCursor_ClassTemplate && clang::clang_isCursorDefinition(*ch) != 0 && this.templates.get(cpp_qual(*ch).as_str()) != null) {
             // one whose parameters all have defaults has nothing for Volt's generics (and one
             // prune left out isn't declared)
-            val tps = template_params(*ch, true);
+            val tps = this.template_params(*ch, true);
             var n: usize = 0;
             if (tps) {
                 n = tps.len;
             }
             if (n > 0) {
                 this.class(*ch, copy tps);
+                this.friends(*ch);
                 if (this.specialized.get(cpp_qual(*ch).as_str()) != null) {
                     this.special_twin(*ch);
                 }
             }
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enum_decl(*ch);
-        } else if ((k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) && this.first_decl(*ch)) {
-            if (k == clang::CXCursor_FunctionDecl) {
-                val none: std::vec<std::string> = {};
-                this.free_fn(*ch, &none);
-            } else {
-                val tps = template_params(*ch, false);
-                var typed = false;
-                if (tps) {
-                    if (!constrained(*ch)) {
-                        this.free_fn(*ch, &tps);
-                        typed = true;
-                    }
-                }
-                if (!typed) {
-                    // non-type, template-template or constrained parameters: per use (an operator
-                    // by its op_ name, as free_fn has it)
-                    val cn = cursor_name(*ch);
-                    var pn = vname(cn.as_str());
-                    var named = true;
-                    if (starts_with(cn.as_str(), "operator")) {
-                        val on = op_name(cn.as_str(), param_count(*ch));
-                        if (on) {
-                            pn = S(on);
-                        } else {
-                            named = false;
-                        }
-                    }
-                    if (named) {
-                        this.per_use(fmt("fn {}(", move pn).as_str(), fmt("{}(", cpp_qual(*ch)).as_str(), false);
-                    }
-                }
-            }
+        } else if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) {
+            this.function(*ch);
         } else if (k == clang::CXCursor_MacroDefinition && clang::clang_Cursor_isMacroFunctionLike(*ch) != 0 && clang::clang_Cursor_isMacroBuiltin(*ch) == 0 && this.scope.len() == 0 && !this.skip(*ch)) {
             // a function-like macro: each call is expanded where it's made
             val mn = cursor_name(*ch);
@@ -7550,6 +8425,12 @@ fn constrained(c: clang::CXCursor) -> bool {
 // can't declare ahead: @cpp_call, so each call is worked out by clang where it's made (cpp_dyn_call).
 // method: call is "obj.f(", and what's called is ".f"
 attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
+    this.per_use_of(head, call, method, null, "");
+}
+
+// per_use; named: how many parameters a C variadic one names, "...2:" before its C++ (cpp_variadic),
+// and their Volt text, when they have one: the arguments they take are written for their types
+attach fn per_use_of(this: cpp_gen&, head: str, call: str, method: bool, named: usize?, params: str) -> void {
     var callee = S(call);
     if (ends_with(callee.as_str(), "(")) {
         callee = S(callee.as_str()[0..callee.len() - 1]);
@@ -7585,7 +8466,13 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
             callee = S(ms[dot - 1..ms.len]);
         }
     }
-    if (!this.first_time(head, "#per-use")) {
+    var once = S("#per-use");
+    val n = named;
+    if (n) {
+        callee = fmt2("...{}:{}", unum(@cast<u64>(n)), move callee);
+        once.append(unum(@cast<u64>(n)).as_str());
+    }
+    if (!this.first_time(head, once.as_str())) {
         return;
     }
     this.put_note();
@@ -7595,17 +8482,17 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
         this.line(this.class_gen.as_str());
     }
     this.line(fmt("@attributes([@cpp_call(\"{}\")])", copy callee).as_str());
-    this.line(fmt("{}) -> void {{}}", S(head)).as_str());
+    this.line(fmt2("{}{}) -> void {{}}", S(head), S(params)).as_str());
     // its try_ form, the call made in catch mode (cpp_dyn_call): written aside, for flush_aliases to
     // leave out when the header declares the name itself
     val th = try_named(head);
-    var saved = copy this.out;
-    this.out = {};
+    var saved: std::string = {};
+    swap(&saved, &this.out);
     if (this.class_gen.len() > 0) {
         this.line(this.class_gen.as_str());
     }
     this.line(fmt("@attributes([@cpp_call(\"try:{}\")])", move callee).as_str());
-    this.line(fmt("{}) -> void {{}}", copy th).as_str());
+    this.line(fmt2("{}{}) -> void {{}}", copy th, S(params)).as_str());
     val ts = th.as_str();
     var at: usize = 0;
     while (at < ts.len && ts[at] != '(') {
@@ -7615,7 +8502,7 @@ attach fn per_use(this: cpp_gen&, head: str, call: str, method: bool) -> void {
     while (from > 0 && ts[from - 1] != ' ') {
         from -= 1;
     }
-    put(&this.aliases, { key: this.fn_key(ts, "#per-use"), text: copy this.out, decl: S(ts[from..at]), taken: this.fn_key(ts, "#name") });
+    put(&this.aliases, { key: this.fn_key(ts, once.as_str()), text: copy this.out, decl: S(ts[from..at]), taken: this.fn_key(ts, "#name") });
     this.out = move saved;
 }
 
@@ -7666,6 +8553,7 @@ attach fn nested(this: cpp_gen&, c: clang::CXCursor) -> void {
         val k = clang::clang_getCursorKind(*ch);
         if ((k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl) && clang::clang_isCursorDefinition(*ch) != 0 && cursor_name(*ch).len() > 0) {
             this.class(*ch, null);
+            this.friends(*ch);
             this.nested(*ch);
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enum_decl(*ch);
@@ -7690,16 +8578,32 @@ fn last_part(path: str?, own: str) -> std::string {
 
 // a namespace constant (const or constexpr) of a number, bool, enum or text: a val of its value
 attach fn constant(this: cpp_gen&, v: clang::CXCursor) -> void {
-    val none: std::vec<str> = {};
     val t = clang::clang_getCursorType(v);
     if (clang::clang_isConstQualifiedType(t) == 0) {
         this.variable(v, true); // a variable C++ may change
         return;
     }
+    val got = this.const_value(v, t);
+    if (got) {
+        this.line(fmt3("val {}: {} = {};", vname(cursor_name(v).as_str()), copy got.0, copy got.1).as_str());
+    } else {
+        this.variable(v, false); // a constant clang can't work out
+    }
+}
+
+// is t text of bytes, not a wide literal's: char's or char8_t's array or pointer?
+fn narrow_text(t: clang::CXType) -> bool {
+    val of = if (t.kind == clang::CXType_Pointer) clang::clang_getPointeeType(t) else clang::clang_getArrayElementType(t);
+    return clang::clang_Type_getSizeOf(of) == 1;
+}
+
+// the constant v of type t as Volt has it, its type and its value's text, when clang works it out as a
+// number, bool, enum or text
+attach fn const_value(this: cpp_gen&, v: clang::CXCursor, t: clang::CXType) -> (std::string, std::string)? {
+    val none: std::vec<str> = {};
     val ev = clang::clang_Cursor_Evaluate(v);
     if (ev == null) {
-        this.variable(v, false); // a constant clang can't work out
-        return;
+        return null;
     }
     val ct = clang::clang_getCanonicalType(t);
     val kind = clang::clang_EvalResult_getKind(ev);
@@ -7744,7 +8648,7 @@ attach fn constant(this: cpp_gen&, v: clang::CXCursor) -> void {
                 vty = S("");
             }
         }
-    } else if (kind == clang::CXEval_StrLiteral) {
+    } else if (kind == clang::CXEval_StrLiteral && narrow_text(ct)) {
         vty = S("str");
         text = S("\"");
         val c = clang::clang_EvalResult_getAsStr(ev);
@@ -7769,11 +8673,10 @@ attach fn constant(this: cpp_gen&, v: clang::CXCursor) -> void {
         text.push('"');
     }
     clang::clang_EvalResult_dispose(ev);
-    if (vty.len() > 0) {
-        this.line(fmt3("val {}: {} = {};", vname(cursor_name(v).as_str()), move vty, move text).as_str());
-    } else {
-        this.variable(v, false);
+    if (vty.len() == 0) {
+        return null;
     }
+    return (move vty, move text);
 }
 
 // a namespace variable read (and when it can change, written) through wrappers: name() a reference
@@ -8109,6 +9012,17 @@ attach fn cpp_args(this: checker&, s: str) -> std::vec<str> {
     return args;
 }
 
+// a line at the top of C++ unit `unit` (an #include), once
+attach fn cpp_include(this: checker&, line: std::string, unit: u32) -> void {
+    for (i) in 0..this.cpp_includes.len {
+        if (*this.cpp_includes.at(i) == line.as_str() && *this.cpp_include_unit.at(i) == unit) {
+            return;
+        }
+    }
+    put(&this.cpp_includes, this.intern(move line));
+    put(&this.cpp_include_unit, unit);
+}
+
 attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str, ns: u32, standard: str, span: span) -> compile_error!void {
     var std_name = standard;
     if (std_name.len == 0) {
@@ -8140,6 +9054,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         }
         var line: std::string = {};
         if (local) {
+            this.note_dep(local.as_str());
             val text = std::fs::read_file(local.as_str()) catch |e| {
                 return fail(span, fmt("can't read {}", copy local));
             };
@@ -8173,16 +9088,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         }
         src.append(line.as_str());
         src.push('\n');
-        var have = false;
-        for (i) in 0..this.cpp_includes.len {
-            if (*this.cpp_includes.at(i) == line.as_str() && *this.cpp_include_unit.at(i) == unit) {
-                have = true;
-            }
-        }
-        if (!have) {
-            put(&this.cpp_includes, this.intern(move line));
-            put(&this.cpp_include_unit, unit);
-        }
+        this.cpp_include(move line, unit);
     }
     // CXTranslationUnit_DetailedPreprocessingRecord (the macros) | PrecompiledPreamble |
     // SkipFunctionBodies | CreatePreambleOnFirstParse: the headers' declarations are read once, and
@@ -8204,8 +9110,8 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         if (mbad) {
             return fail(span, fmt("libclang couldn't read this C++ module: {}", copy mbad));
         }
-        export_spans(mtu.root(), mod_text.as_str(), &exp_from, &exp_to, 0);
-        base = module_as_header(mod_text.as_str(), &exp_from);
+        export_spans(mtu.root(), mod_path.as_str(), mod_text.as_str(), &exp_from, &exp_to, 0);
+        base = module_as_header(mod_text.as_str(), &exp_from, &exp_to);
         base.append("\n#include <exception>\n");
         main = copy mod_path;
     }
@@ -8215,17 +9121,38 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         bad = tu.first_error();
     }
     if (bad) {
-        return fail(span, fmt("libclang couldn't read these C++ headers: {}", copy bad));
+        // (at voltc's own #include line, the message alone)
+        var said = bad.as_str();
+        if (starts_with(said, main.as_str())) {
+            val (place, what) = said.split_once("error: ") ?? ("", said);
+            said = what;
+        }
+        return fail(span, fmt("libclang couldn't read these C++ headers: {}", S(said)));
+    }
+    val own = tu.user_headers();
+    for (f&) in own.items() {
+        this.note_dep(f.as_str());
     }
     var g: cpp_gen = { c: this, kinds: fmt("volt_cpp_kinds_{}", unum(@cast<u64>(this.cpp_items.len))) };
     g.below17 = below_cpp17(std_name);
     g.below11 = ends_with(std_name, "++98") || ends_with(std_name, "++03");
     g.module_file = move mod_path;
+    for (a&) in args.items() {
+        g.with_modules = g.with_modules || starts_with(*a, "-fmodule-file=");
+    }
     g.export_from = move exp_from;
     g.export_to = move exp_to;
     g.library_roots(headers, &tu);
+    if (this.cpp_ctxs.len == 0) {
+        hidden_tags = {}; // (another program's, in voltc lsp)
+    }
+    for (line&) in g.hide_tags(tu.root()).items() {
+        src.append(line.as_str());
+        base.append(line.as_str());
+    }
     g.inst_src = copy src;
     g.inst_args = copy args;
+    g.inst_files = tu.read_files();
     g.scan(tu.root(), "");
     if (!g.probe(&tu, main.as_str(), base.as_str(), &args)) {
         return fails(span, "libclang couldn't reparse these C++ headers for its probe");
@@ -8254,21 +9181,30 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     g.flush_instances();
     g.out.append(g.thunks.as_str());
     val n = this.ns_child(ns, alias);
-    // kept for the calls made per use (cpp_dyn_call)
-    // it's Volt source like any other: lexed, parsed and declared in namespace `alias`
     var fname = S("<use cpp as ");
     fname.append(alias);
     fname.push('>');
-    // VOLT_SHOW_CPP=1 prints it: what the headers became
-    if (std::process::env("VOLT_SHOW_CPP") != null) {
-        std::eprint("{}", g.out);
-    }
-    put(&this.c_texts, copy g.out);
-    g.out = {};
+    val file = this.intern(move fname);
+    var side: std::string = {};
+    swap(&side, &g.out);
+    var consts: std::vec<unnamed_const> = {};
+    swap(&consts, &g.enumerators);
     // kept for the calls made per use (cpp_dyn_call)
     put(&this.cpp_ctxs, { ns: n, src: copy src, args: copy args, gen: move g, tu: move tu, unit: unit, imported: true });
+    try this.cpp_side(move side, n, file);
+    return this.add_enumerators(&consts, n, file);
+}
+
+// the Volt side of a C++ import, declared in namespace ns: it's Volt source like any other, a file of
+// this name, lexed and parsed
+attach fn cpp_side(this: checker&, side: std::string, ns: u32, name: str) -> compile_error!void {
+    // VOLT_SHOW_CPP=1 prints it: what the headers became
+    if (std::process::env("VOLT_SHOW_CPP") != null) {
+        std::eprint("{}", side);
+    }
+    put(&this.c_texts, move side);
     val text = this.c_texts.at(this.c_texts.len - 1).as_str();
-    put(this.files, { name: this.intern(move fname), text: text });
+    put(this.files, { name: name, text: text });
     val file = @cast<u32>(this.files.len - 1);
     var toks = try lex(text, file);
     var names: std::map<str, bool> = {};
@@ -8278,7 +9214,10 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     // (kept as long as the items: their string literals point into the tokens)
     put(&this.import_toks, move toks);
     put(&this.cpp_items, bx(move items));
-    return this.collect(*this.cpp_items.at(this.cpp_items.len - 1), n);
+    this.importing_cpp = true;
+    val r = this.collect(*this.cpp_items.at(this.cpp_items.len - 1), ns);
+    this.importing_cpp = false;
+    return r;
 }
 
 // ---------- C++20 modules ----------
@@ -8435,7 +9374,7 @@ attach fn module_pcm(this: checker&, name: str, path: str, args: std::vec<str>&,
         key.push(' ');
     }
     key.append(cx_str(clang::clang_getClangVersion()).as_str());
-    val dir = fmt("{}/cpp-modules", cache_base());
+    val dir = fmt("{}/cpp-modules", user_cache() ?? return fails(span, "C++ modules: there's no $HOME to keep a precompiled one in: set $VOLT_CACHE to a directory of yours"));
     std::fs::create_dir_all(dir.as_str()) catch |e| {};
     var safe = S("");
     for (ch) in name {
@@ -8624,7 +9563,192 @@ val CPP_RREF: str = "#if __cplusplus >= 201103L\n#define VOLT_MOVES(...) __is_co
 // library declares for them (void when a type has none)
 val CPP_FORM_HEAD: str = "\n#if __cplusplus >= 201703L && defined(__has_include)\n#if __has_include(<variant>)\n#include <variant>\n#define VOLT_FORM_VARIANT 1\n#endif\n#endif\nnamespace volt_form {\ntemplate <bool B> struct when {};\ntemplate <> struct when<true> { typedef void type; };\ntemplate <class U, class = void> struct tsize { enum { v = 0 }; };\ntemplate <__SIZE_TYPE__ I, class U, class = void> struct telem { typedef void type; };\ntemplate <class U, class = void> struct vsize { enum { v = 0 }; };\ntemplate <__SIZE_TYPE__ I, class U, class = void> struct valt { typedef void type; };\n#if __cplusplus >= 201103L\ntemplate <class U> struct tsize<U, typename when<(std::tuple_size<U>::value > 0)>::type> { enum { v = std::tuple_size<U>::value }; };\ntemplate <__SIZE_TYPE__ I, class U> struct telem<I, U, typename when<(std::tuple_size<U>::value > I)>::type> { typedef typename std::tuple_element<I, U>::type type; };\n#else\n// (no std::tuple_size before C++11: a std::pair is the tuple-like there is)\ntemplate <class A, class B> struct tsize<std::pair<A, B> > { enum { v = 2 }; };\ntemplate <class A, class B> struct telem<0, std::pair<A, B> > { typedef A type; };\ntemplate <class A, class B> struct telem<1, std::pair<A, B> > { typedef B type; };\n#endif\n#ifdef VOLT_FORM_VARIANT\ntemplate <class U> struct vsize<U, typename when<(std::variant_size<U>::value > 0)>::type> { enum { v = std::variant_size<U>::value }; };\ntemplate <__SIZE_TYPE__ I, class U> struct valt<I, U, typename when<(std::variant_size<U>::value > I)>::type> { typedef typename std::variant_alternative<I, U>::type type; };\n#endif\n}\n";
 // ...and the rest, of type x with its type arguments a0, a1...: optional-like, contiguous
-val CPP_FORM_PROBE: str = "template <class U> char (&opt(typename volt_form::when<__is_same(__decay(__decltype(*volt_lv<U>())), a0) && __is_constructible(U, const a0 &) && __is_constructible(U)>::type *, char (*)[sizeof(volt_lv<U>() ? 1 : 0)]))[2];\ntemplate <class U> char opt(...);\ntemplate <class U> char (&seq(typename volt_form::when<__is_same(__remove_cv(__remove_pointer(__decltype(volt_lv<U>().data()))), __remove_cv(a0))>::type *, char (*)[sizeof(volt_lv<U>().size())]))[2];\ntemplate <class U> char seq(...);\nenum {\n    o = sizeof(opt<x>(0, 0)) == 2,\n    s = sizeof(seq<x>(0, 0)) == 2,\n    v = __is_trivially_copyable(x) && sizeof(x) <= 2 * sizeof(void *),\n    fl = __is_constructible(x, __remove_cv(a0) *, __SIZE_TYPE__),\n    fr = __is_constructible(x, __remove_cv(a0) *, __remove_cv(a0) *),\n    t = volt_form::tsize<x>::v,\n    w = volt_form::vsize<x>::v,\n";
+val CPP_FORM_PROBE: str = "template <class U> char (&opt(typename volt_form::when<__is_same(__decay(__decltype(*volt_lv<U>())), a0) && __is_constructible(U, const a0 &) && __is_constructible(U)>::type *, char (*)[sizeof(volt_lv<U>() ? 1 : 0)]))[2];\ntemplate <class U> char opt(...);\ntemplate <class U> char (&seq(typename volt_form::when<__is_same(__remove_cv(__remove_pointer(__decltype(volt_lv<U>().data()))), __remove_cv(a0))>::type *, char (*)[sizeof(volt_lv<U>().size())]))[2];\ntemplate <class U> char seq(...);\ntemplate <class U> char (&emp(char (*)[sizeof(volt_lv<U>().empty() ? 1 : 1)]))[2];\ntemplate <class U> char emp(...);\nenum {\n    o = sizeof(opt<x>(0, 0)) == 2,\n    s = sizeof(seq<x>(0, 0)) == 2,\n    e = sizeof(emp<x>(0)) == 2,\n    v = __is_trivially_copyable(x) && sizeof(x) <= 2 * sizeof(void *),\n    fl = __is_constructible(x, __remove_cv(a0) *, __SIZE_TYPE__),\n    fr = __is_constructible(x, __remove_cv(a0) *, __remove_cv(a0) *),\n    t = volt_form::tsize<x>::v,\n    w = volt_form::vsize<x>::v,\n";
+
+// what the probes include besides the import's headers, as CPP_PROBE_HEAD and CPP_FORM_HEAD do (so
+// it's precompiled with them)
+val CPP_HEAD_INCLUDES: str = "#include <cstddef>\n#include <functional>\n#include <iterator>\n#include <new>\n#include <stdint.h>\n#include <string>\n#include <utility>\n#include <vector>\n#if __cplusplus >= 201103L\n#include <cstdint>\n#include <type_traits>\n#endif\n#if __cplusplus >= 201703L\n#include <string_view>\n#include <variant>\n#endif\n";
+
+// before a probe: the import's headers precompiled, in inst_args, so each parse a probe takes reads
+// only its own text (nlohmann's json.hpp takes seconds, and an import can ask eight times). The file
+// is kept in Volt's cache by what it includes and how; clang finds it out of date when a header
+// changed (validate-system-headers: a library's too), and it's made again. Without one (no cache, a
+// module, headers clang can't save) inst_src is still the headers, read by each parse
+attach fn probe_head(this: cpp_gen&) -> void {
+    if (this.head_asked) {
+        return;
+    }
+    this.head_asked = true;
+    val base = user_cache() ?? return;
+    if (this.inst_args.len < 2 || !this.inst_src.as_str().starts_with("#include ")) {
+        return;
+    }
+    for (a) in this.inst_args.items() {
+        if (starts_with(a, "-fmodule")) {
+            return;
+        }
+    }
+    var text = copy this.inst_src;
+    text.append(CPP_HEAD_INCLUDES);
+    var args = copy this.inst_args;
+    put(&args, "-Xclang");
+    put(&args, "-fmodules-validate-system-headers");
+    // (with the files the headers are now: one added since, earlier on the path or where a
+    // __has_include looks, isn't one clang finds out of date)
+    var key = copy text;
+    key.append(this.inst_files.as_str());
+    for (v&) in libclang_view(true).items() {
+        key.append(v.as_str());
+        key.push(' ');
+    }
+    for (a) in args.items() {
+        key.append(a);
+        key.push(' ');
+    }
+    key.append(cx_str(clang::clang_getClangVersion()).as_str());
+    val dir = fmt("{}/cpp-headers", copy base);
+    var path = std::fmt::format("{}/{:x}.pch", dir.as_str(), std::digest::fnv1a(key.as_str()));
+    var with = copy args;
+    put(&with, "-include-pch");
+    put(&with, this.c.intern(copy path));
+    var head: saved_headers* = null;
+    for (h&) in saved_heads.items() {
+        if (h.path.as_str() == path.as_str()) {
+            head = h;
+        }
+    }
+    if (head == null) {
+        var owned: std::vec<std::string> = {};
+        for (a) in args.items() {
+            put(&owned, S(a));
+        }
+        put(&saved_heads, { path: copy path, dir: move dir, text: move text, args: move owned });
+        head = saved_heads.at(saved_heads.len - 1);
+    }
+    for (round) in 0..2 {
+        if (round == 1 || !std::fs::exists(path.as_str())) {
+            if (head == null || !save_headers(&*head)) {
+                return;
+            }
+        }
+        // (an empty probe: is it one clang takes?)
+        val main = "volt_cpp_inst.cpp";
+        var tu = clang_parse_once(main, "", &with, 0, null);
+        if (tu.tu != null && tu.first_error() == null) {
+            mark_used(path.as_str());
+            this.inst_tu = move tu;
+            this.inst_src = {};
+            this.inst_args = move with;
+            this.inst_opts = 0;
+            return;
+        }
+    }
+}
+
+// how many precompiled headers Volt's cache keeps: past it, those used longest ago go, but none this
+// process has nor any used in the last RECENT_PCH seconds, which a build running alongside may be
+// reading (a file by each says when it was last used)
+val MAX_PCH: usize = 32;
+val RECENT_PCH: i128 = 600;
+
+fn used_at(path: str) -> std::string {
+    return fmt("{}.used", S(path));
+}
+
+fn mark_used(path: str) -> void {
+    // (by rename: one read half written would say it was used long ago)
+    val part = std::fmt::format("{}.{}.used", path, process_id());
+    std::fs::write_file(part.as_str(), num(now_secs()).as_str()) catch |e| { return; };
+    std::fs::rename(part.as_str(), used_at(path).as_str()) catch |e| {
+        std::fs::remove_file(part.as_str()) catch |x| {};
+    };
+}
+
+fn now_secs() -> i128 {
+    return @cast<i128>(std::time::unix_nanos()) / 1000000000;
+}
+
+// makes room in dir for one more precompiled header
+fn trim_headers(dir: str) -> void {
+    val had = std::fs::list_dir(dir) catch |e| { return; };
+    var held: usize = 0;
+    var old: std::vec<std::string> = {};
+    var when: std::vec<i128> = {};
+    for (f&) in had.items() {
+        if (!ends_with(f.as_str(), ".pch")) {
+            continue;
+        }
+        held += 1;
+        val path = fmt2("{}/{}", S(dir), copy *f);
+        var mine = false;
+        for (h&) in saved_heads.items() {
+            mine = mine || h.path.as_str() == path.as_str();
+        }
+        var t: i128 = 0; // (one no file says it of: a voltc that didn't write any made it)
+        val said = std::fs::read_file(used_at(path.as_str()).as_str()) catch |e| S("");
+        for (c) in said.as_str() {
+            if (c >= '0' && c <= '9' && t < 1000000000000) {
+                t = t * 10 + @cast<i128>(c - '0');
+            }
+        }
+        if (!mine && now_secs() - t >= RECENT_PCH) {
+            put(&old, move path);
+            put(&when, t);
+        }
+    }
+    while (held >= MAX_PCH && old.len > 0) {
+        var first: usize = 0;
+        for (i) in 1..old.len {
+            if (*when.at(i) < *when.at(first)) {
+                first = i;
+            }
+        }
+        std::fs::remove_file(old.at(first).as_str()) catch |e| {};
+        std::fs::remove_file(used_at(old.at(first).as_str()).as_str()) catch |e| {};
+        old.remove(first);
+        when.remove(first);
+        held -= 1;
+    }
+}
+
+// precompiles h into its file; false when it can't be
+fn save_headers(h: saved_headers&) -> bool {
+    val (dir, path) = (h.dir.as_str(), h.path.as_str());
+    std::fs::create_dir_all(dir) catch |e| { return false; };
+    trim_headers(dir);
+    var as_header: std::vec<str> = {};
+    for (a&) in h.args.items() {
+        put(&as_header, if (a.as_str() == "c++") "c++-header" else a.as_str());
+    }
+    // CXTranslationUnit_ForSerialization
+    val tu = clang_parse_opts("volt_cpp_headers.hpp", h.text.as_str(), &as_header, 16);
+    if (tu.tu == null || tu.first_error() != null) {
+        return false;
+    }
+    mark_used(path); // (first, so one just made never looks unused)
+    // (by rename, so a build running alongside never reads half a file)
+    var part = std::fmt::format("{}.{}.part", path, process_id());
+    if (clang::clang_saveTranslationUnit(tu.tu, part.c_str(), 0) != 0) {
+        std::fs::remove_file(part.as_str()) catch |e| {};
+        return false;
+    }
+    std::fs::rename(part.as_str(), path) catch |e| {
+        std::fs::remove_file(part.as_str()) catch |x| {};
+        return false;
+    };
+    return true;
+}
+
+// the text a probe of context k starts with: its headers', or nothing when they're precompiled
+attach fn cpp_probe_src(this: checker&, k: usize) -> std::string {
+    val x = this.cpp_ctxs.at(k);
+    if (x.gen.inst_args.len == 0) {
+        x.gen.inst_src = copy x.src;
+        x.gen.inst_args = copy x.args;
+    }
+    x.gen.probe_head();
+    return copy x.gen.inst_src;
+}
 
 // the C++ context namespace ns (or one it's in) has, by its index: its import's, or the one a
 // clang-typed @cpp made for its own namespace when there was no import (cpp_typed_by_clang). So
@@ -8695,9 +9819,72 @@ attach fn cpp_call_attr(this: checker&, d: u32) -> str? {
     return null;
 }
 
+// how many parameters a C variadic @cpp_call declaration names ("...2:printf"), if it's one: what a
+// call has after them goes through C's ...
+fn cpp_variadic(call: str) -> usize? {
+    val at = if (starts_with(call, "try:")) call[4..call.len] else call;
+    if (!starts_with(at, "...")) {
+        return null;
+    }
+    val colon = at.find(":") ?? return null;
+    return hole_index(at[3..colon]);
+}
+
+// a call of a name with a C variadic fn among its candidates. Without more arguments than one names it's
+// the fn declared with its parameters, when they have a Volt form. With more, C++ prefers an overload
+// without the ..., so the declared ones are tried first, and for the rest clang picks
+attach fn cpp_variadic_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
+    var dots: u32 = 0; // the one of the fewest parameters
+    var least = ~@cast<usize>(0);
+    var others: std::vec<u32> = {};
+    var declared: std::vec<u32> = {};
+    var fits = false;
+    for (c&) in cands.items() {
+        val attr = this.cpp_call_attr(*c);
+        val named = cpp_variadic(attr ?? "");
+        val takes = this.cpp_dyn_fits(*c, rv, static_ty);
+        if (named) {
+            if (takes && named < least) {
+                dots = *c;
+                least = named;
+            }
+            continue;
+        }
+        put(&others, *c);
+        fits = fits || takes;
+        if (attr == null && takes && this.arity_fits(*c, args.len)) {
+            put(&declared, *c);
+        }
+    }
+    if (args.len <= least && fits) {
+        return this.resolve_call(name, &others, rv, static_ty, explicit, args, want, span);
+    }
+    var pre: std::vec<tval?> = {};
+    if (declared.len == 0) {
+        return this.cpp_dyn_call(dots, name, rv, static_ty, explicit, args, &pre, want, span);
+    }
+    for (a&) in args.items() {
+        var waits = needs_context(a);
+        match (a.kind) {
+            .PATH(p&) => { waits = waits || this.names_fn(p); },
+            default => {},
+        }
+        if (waits) {
+            put(&pre, null);
+        } else {
+            put(&pre, try this.expr(a, null));
+        }
+    }
+    var rcopy = rv ?? vnew(0, 0);
+    val rp: tval* = if (rv != null) &rcopy else null;
+    return this.pick_call(name, &declared, rp, static_ty, explicit, &pre, args, want, span) catch |e| {
+        return this.cpp_dyn_call(dots, name, rv, static_ty, explicit, args, &pre, want, span);
+    };
+}
+
 // the C++ type a value of Volt type t is handed to C++ as, in a call made per use: the one the
 // importer maps back to t (a str as a const std::string &, a reference as a C++ reference, a class
-// by value, a fn value as a std::function)
+// or an imported enum by value, a fn value as a std::function)
 attach fn cpp_probe_type(this: checker&, t: u32) -> std::string? {
     match (*this.t.get(t)) {
         .STR => { return S("const std::string &"); },
@@ -8710,6 +9897,26 @@ attach fn cpp_probe_type(this: checker&, t: u32) -> std::string? {
         },
         .FN_VAL(ps, r) => { return this.cpp_fn_type(t); },
         .CLOSURE(c) => { return this.cpp_fn_type(t); },
+        .ENUM(e) => {
+            // (the C++ enum it was imported from, which an integer doesn't convert to)
+            val q = this.cpp_enum_of(e);
+            if (q) {
+                return S(q);
+            }
+            return this.cpp_spell_m(t);
+        },
+        .PTR(x) => {
+            match (*this.t.get(x)) {
+                .ENUM(e) => {
+                    val q = this.cpp_enum_of(e);
+                    if (q) {
+                        return fmt("{} *", S(q));
+                    }
+                },
+                default => {},
+            }
+            return this.cpp_spell_m(t);
+        },
         .ARRAY(x, n) => {
             // an array as C++'s reference to one (the probe is libclang's: __typeof__ spells it), a
             // const one by value, which a const T(&)[N] parameter takes
@@ -8812,6 +10019,8 @@ attach fn probe_elem(this: checker&, x: u32) -> std::string? {
     match (*this.t.get(x)) {
         // (a str is a const std::string& as a parameter, a std::string as an element)
         .STR => { return S("std::string"); },
+        // (its integer: the wrapper copies a slice's elements as Volt has them)
+        .ENUM(e) => { return this.cpp_spell_m(x); },
         .SLICE(y) => {
             val e = this.probe_elem(y) ?? return null;
             return fmt("std::vector<{} >", move e);
@@ -8848,13 +10057,24 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
     val made = this.cpp_instance_as(k, expr, types, recv, value, tried, span) catch |e| {
         var ptrs = copy *types;
         var any = false;
+        // (an object held by handle by its address: its reference is C++'s object already)
+        var said = S(expr);
+        var either = S(expr);
         for (j) in 0..ptrs.len {
             if (recv && j == 0) {
                 continue;
             }
             match (*this.t.get(*ptrs.at(j))) {
                 .REF(x) => {
-                    if (!this.text_bound(x)) {
+                    if (this.is_cpp_handle(x)) {
+                        val hole = fmt("{{{}}}", unum(@cast<u64>(j)));
+                        val at = fmt("__builtin_addressof({})", copy hole);
+                        if (!contains(expr, at.as_str())) { // (not a C variadic call's, an address there)
+                            said = replace_all(said.as_str(), hole.as_str(), at.as_str());
+                            either = replace_all(either.as_str(), hole.as_str(), fmt("volt_either({})", copy at).as_str());
+                            any = true;
+                        }
+                    } else if (!this.text_bound(x)) {
                         *ptrs.at(j) = this.t.intern(tyk::PTR(x));
                         any = true;
                     }
@@ -8865,7 +10085,7 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
         if (!any) {
             return e;
         }
-        return this.cpp_instance_as(k, expr, &ptrs, recv, value, tried, span) catch |e2| {
+        return this.cpp_instance_as(k, said.as_str(), &ptrs, recv, value, tried, span) catch |e2| {
             // neither reading alone: each reference as the proxy that converts to both, so every
             // parameter takes the one it wants
             var mask: u64 = 0;
@@ -8875,7 +10095,7 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
                 }
             }
             this.cpp_either = mask;
-            val mixed = this.cpp_instance_as(k, expr, &ptrs, recv, value, tried, span) catch |e3| {
+            val mixed = this.cpp_instance_as(k, either.as_str(), &ptrs, recv, value, tried, span) catch |e3| {
                 this.cpp_either = 0;
                 return e;
             };
@@ -8884,6 +10104,14 @@ attach fn cpp_instance_addr(this: checker&, k: usize, expr: str, types: std::vec
         };
     };
     return made;
+}
+
+// is t a class held by handle?
+attach fn is_cpp_handle(this: checker&, t: u32) -> bool {
+    match (*this.t.get(t)) {
+        .STRUCT(s) => { return this.cpp_handle_of(s) != null; },
+        default => { return false; },
+    }
 }
 
 // cpp_instance; tried: the fn's try_ form instead (try_text), which makes the call in catch mode
@@ -8998,7 +10226,7 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
         i += 1;
     }
     val pname = fmt("volt_probe_{}", unum(n));
-    var text = copy this.cpp_ctxs.at(k).src;
+    var text = this.cpp_probe_src(k);
     text.append(CPP_PROBE_HEAD);
     text.append(CPP_FN_CAST);
     text.append(this.cpp_mirror_decls().as_str());
@@ -9013,8 +10241,7 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     val main = "volt_cpp_call.cpp";
     val x = this.cpp_ctxs.at(k);
     if (x.probe.tu == null || !x.probe.reparse(main, text.as_str())) {
-        // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse: the headers once
-        x.probe = clang_parse_opts(main, text.as_str(), &x.args, 260);
+        x.probe = clang_parse_opts(main, text.as_str(), &x.gen.inst_args, x.gen.inst_opts);
     }
     val tu = &x.probe;
     val errs = tu.errors_text(main);
@@ -9031,11 +10258,11 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     val writes = probe_writes(fc, &seq);
     // a reference result may be into an argument C++ binds a reference parameter to: a Volt
     // struct, tuple or enum passed by value (its mirror) is the wrapper's own copy (&a1), gone once
-    // the call returns, so the value comes back (T-0633). ponytail: only mirrors count, so a
+    // the call returns, so the value comes back. ponytail: only mirrors count, so a
     // std::map's at() keeps its reference for a number's, a str's or a handle's key; a
     // pick(const int&) returning its argument, or a reference to a member of a handle moved in,
     // would still dangle (a handle's own class comes back as a new handle): only
-    // [[clang::lifetimebound]] would tell these from at()'s, and libraries don't mark it (T-0637)
+    // [[clang::lifetimebound]] would tell these from at()'s, and libraries don't mark it
     if (!by_value) {
         val rk = clang::clang_getCanonicalType(clang::clang_getCursorResultType(fc)).kind;
         if (rk == clang::CXType_LValueReference || rk == clang::CXType_RValueReference) {
@@ -9067,7 +10294,7 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     for (p&) in ptys.items() {
         mirror_names(p.as_str(), &mnames);
     }
-    mirror_names(type_spelling(rt).as_str(), &mnames);
+    mirror_names(cpp_type(rt).as_str(), &mnames);
     val none = str_views(&mnames);
     val generics = generics_text(&mnames);
     val fname = fmt("volt_cpp_call_{}", unum(n));
@@ -9076,12 +10303,13 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     } else {
         g.unnamed_as = fmt("std::remove_reference<decltype({})>::type", copy unit_expr);
     }
-    if (g.inst_args.len == 0) {
-        g.inst_src = copy this.cpp_ctxs.at(k).src;
-        g.inst_args = copy this.cpp_ctxs.at(k).args;
-    }
     g.instancing = true;
     g.inst_any = true;
+    g.note_defaults(clang::clang_getCursorResultType(fc));
+    val taken = params_of(fc);
+    for (c&) in taken.items() {
+        g.note_defaults(clang::clang_getNonReferenceType(clang::clang_getCursorType(*c)));
+    }
     val r = g.result(rt, &none);
     g.unnamed_as = {};
     var why: std::string? = null;
@@ -9113,6 +10341,13 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
         val a = g.param(pt, an.as_str(), j, &none);
         if (a == null && why == null) {
             why = fmt("{} has no Volt form yet", type_spelling(pt));
+            val hc = g.handle_of(pt);
+            if (hc) {
+                val tr = g.traits.get(hc.as_str());
+                if (tr != null && !tr->copyable && !tr->movable) {
+                    why = fmt("{} can't be copied or moved, so it isn't passed by value: pass a reference to it (&x)", type_spelling(pt));
+                }
+            }
         }
         if (a) {
             if (j > 0) {
@@ -9265,14 +10500,14 @@ attach fn cpp_range(this: checker&, t: u32, span: span) -> compile_error!bool {
     }
     // the iterators' sizes, and whether Volt can hold them
     val x = this.cpp_ctxs.at(k);
-    var text = copy x.src;
+    var text = this.cpp_probe_src(k);
     text.append(CPP_PROBE_HEAD);
     text.append("namespace volt_range_q {\n");
     text.append(fmt2("typedef volt_range_of<{} >::it it;\ntypedef volt_range_of<{} >::end end;\n", S(q), S(q)).as_str());
     text.append("enum {\n    ok = __is_trivially_copyable(it) && __is_trivially_destructible(it) && __is_trivially_copyable(end) && __is_trivially_destructible(end) && __alignof(it) <= 8 && __alignof(end) <= 8,\n    wide = __alignof(it) > 8 || __alignof(end) > 8,\n    newer = __cplusplus >= 201703L,\n    si = sizeof(it),\n    se = sizeof(end),\n};\n}\n");
     val main = "volt_cpp_call.cpp";
     if (x.probe.tu == null || !x.probe.reparse(main, text.as_str())) {
-        x.probe = clang_parse_opts(main, text.as_str(), &x.args, 260);
+        x.probe = clang_parse_opts(main, text.as_str(), &x.gen.inst_args, x.gen.inst_opts);
     }
     val errs = x.probe.errors_text(main);
     if (errs) {
@@ -9360,11 +10595,12 @@ attach fn cpp_range(this: checker&, t: u32, span: span) -> compile_error!bool {
 }
 
 // a call of an @cpp_call declaration (d): the C++ it names, with these arguments and explicit
-// template arguments, made per use (cpp_instance) and called like any fn
-attach fn cpp_dyn_call(this: checker&, d: u32, name: str, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
+// template arguments, made per use (cpp_instance) and called like any fn. pre: a C variadic call's
+// arguments already checked (cpp_variadic_call), if any
+attach fn cpp_dyn_call(this: checker&, d: u32, name: str, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, pre: std::vec<tval?>&, want: u32?, span: span) -> compile_error!tval {
     var callee = this.cpp_call_attr(d) ?? "";
     // a class template's static: its class as the type it's called through spells it (Bag<{t0}>::f
-    // through Bag<i32> is Bag<int32_t>::f, T-0640)
+    // through Bag<i32> is Bag<int32_t>::f)
     var filled: std::string = {};
     val sty = static_ty;
     if (sty != null && contains(callee, "{t")) {
@@ -9405,13 +10641,101 @@ attach fn cpp_dyn_call(this: checker&, d: u32, name: str, rv: tval?, static_ty: 
     if (tried) {
         callee = callee[4..callee.len];
     }
+    val named = cpp_variadic(callee);
+    if (named) {
+        callee = callee[(callee.find(":") ?? 0) + 1..callee.len];
+    }
     // "#NAME" is a function-like macro: what it expands to comes back by value
     val macro = starts_with(callee, "#");
     if (macro) {
         callee = callee[1..callee.len];
     }
     val k = this.cpp_ctx_of(this.decls.at(@cast<usize>(d)).ns) ?? return fails(span, "this C++ name's import is gone");
-    return this.cpp_use_call(k, callee, macro, tried, name, rv, explicit, args, want, span);
+    var fixed: c_params? = null;
+    if (named) {
+        fixed = this.cpp_named_params(d, named, pre);
+    }
+    return this.cpp_use_call(k, callee, macro, tried, name, rv, explicit, args, want, fixed, span);
+}
+
+// the parameters a C variadic fn names: how many, and their Volt types when they all have one
+struct c_params {
+    n: usize;
+    types: std::vec<u32> = {};
+    pre: std::vec<tval?> = {}; // the call's arguments, those already checked
+}
+
+attach fn cpp_named_params(this: checker&, d: u32, n: usize, pre: std::vec<tval?>&) -> c_params {
+    var out: c_params = { n: n, pre: copy *pre };
+    val f = this.fn_decl_of(d) ?? return out;
+    val env = this.new_env({ ns: this.dl(d).ns });
+    for (p&) in f.params.items() {
+        if (p.name != "this" && p.ty != null) {
+            put(&out.types, this.resolve_type(&p.ty.value, env) catch |e| { return { n: n, pre: copy *pre }; });
+        }
+    }
+    return out;
+}
+
+// argument j (e, as hole n) of a call clang works out, of a C variadic fn when fixed is there
+attach fn cpp_call_arg(this: checker&, e: expr&, n: usize, j: usize, fixed: c_params?) -> compile_error!cpp_hole {
+    val f = fixed;
+    if (f) {
+        val want: u32? = if (j < f.types.len) *f.types.at(j) else null;
+        return this.cpp_variadic_arg(e, if (j < f.pre.len) *f.pre.at(j) else null, n, want, j >= f.n);
+    }
+    if (needs_context(e)) {
+        return fails(e.span, "C++ works this call out from its arguments' types: give this one a type (a typed val)");
+    }
+    return this.cpp_hole_arg(e, n);
+}
+
+// argument e (done: its value, when it's checked already) of a C variadic call, as hole n (want: its parameter's type, when that's known; extra:
+// it's past the named ones): a str literal is C's string, and one C would misread is an error
+attach fn cpp_variadic_arg(this: checker&, e: expr&, done: tval?, n: usize, want: u32?, extra: bool) -> compile_error!cpp_hole {
+    val none = needs_context(e);
+    if (none && want == null) {
+        return fails(e.span, "C++ works this call out from its arguments' types: give this one a type (a typed val)");
+    }
+    if (none) {
+        val v = try this.expr(e, want);
+        match (*this.t.get(want ?? v.ty)) {
+            .PTR(x) => {
+                if (this.is_cpp_handle(x)) {
+                    // (only null waits for such a type: Volt has no pointer to the object itself)
+                    return { v: vnew(VOIDPTR, this.ir.node(ir_kind::BITCAST(v.c), VOIDPTR)), text: S("__null") };
+                }
+            },
+            default => {},
+        }
+        return { v: try this.coerce(v, want ?? v.ty, e.span), text: fmt("{{{}}}", unum(@cast<u64>(n))) };
+    }
+    var h = try this.cpp_hole_of(done ?? try this.cpp_arg_raw(e), e, n);
+    if (extra || (h.v.ty == STR && h.v.lit != null)) {
+        h.v = try this.vararg_val(h.v, e.span);
+    }
+    if (!extra) {
+        return h;
+    }
+    var bad = false;
+    match (*this.t.get(h.v.ty)) {
+        .REF(x) => {
+            // (&x is its address, as C has it)
+            if (this.is_cpp_handle(x)) {
+                h.text = fmt("__builtin_addressof({{{}}})", unum(@cast<u64>(n)));
+            } else {
+                h.v.ty = this.t.intern(tyk::PTR(x));
+            }
+        },
+        .STRUCT(s) => { bad = this.is_cpp_handle(h.v.ty); },
+        .FN_VAL(ps, r) => { bad = true; },
+        .CLOSURE(c) => { bad = true; },
+        default => {},
+    }
+    if (bad) {
+        return fail(e.span, fmt("C varargs can't take a {}: C has no such value; pass its address (&x), or a plain function", this.ty_name(h.v.ty)));
+    }
+    return h;
 }
 
 // an argument of a call clang works out: a fn's name is its C function (a function pointer, which
@@ -9445,7 +10769,10 @@ struct cpp_hole {
 }
 
 attach fn cpp_hole_arg(this: checker&, e: expr&, n: usize) -> compile_error!cpp_hole {
-    val v = try this.cpp_arg_raw(e);
+    return this.cpp_hole_of(try this.cpp_arg_raw(e), e, n);
+}
+
+attach fn cpp_hole_of(this: checker&, v: tval, e: expr&, n: usize) -> compile_error!cpp_hole {
     val hole = fmt("{{{}}}", unum(@cast<u64>(n)));
     val sig = this.cpp_fn_cast(v.ty);
     if (sig) {
@@ -9593,7 +10920,7 @@ attach fn fn_ptr_form(this: checker&, t: u32, e: expr&) -> compile_error!void {
 
 // a call of callee (ns::f, or .m on rv) worked out per use in import k's headers (tried: its try_
 // form, the call made in catch mode)
-attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried: bool, name: str, rv: tval?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
+attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried: bool, name: str, rv: tval?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, fixed: c_params?, span: span) -> compile_error!tval {
     var targs = S("");
     if (explicit.len > 0) {
         targs.push('<');
@@ -9678,11 +11005,7 @@ attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried
     }
     var hs: std::vec<cpp_hole> = {};
     for (j) in 0..args.len {
-        val a = args.at(j);
-        if (needs_context(a)) {
-            return fails(a.span, "C++ works this call out from its arguments' types: give this one a type (a typed val)");
-        }
-        val h = try this.cpp_hole_arg(a, holes + j);
+        val h = try this.cpp_call_arg(args.at(j), holes + j, j, copy fixed);
         put(&types, h.v.ty);
         put(&pre, h.v);
         if (j > 0) {
@@ -9692,7 +11015,7 @@ attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried
         put(&hs, move h);
     }
     expr.push(')');
-    val made = this.cpp_instance_on(k, expr.as_str(), &types, rv != null, macro, tried, by_value, span) catch |e| {
+    val made = this.cpp_instance_text(k, expr.as_str(), &types, holes, args, rv != null, macro, tried, by_value, span) catch |e| {
         return this.cpp_cast_failed(e, args, &hs);
     };
     var cands: std::vec<u32> = {};
@@ -9704,6 +11027,31 @@ attach fn cpp_use_call(this: checker&, k: usize, callee: str, macro: bool, tried
         this.lsp_fn_use_as(made, null, span, name);
     }
     return r;
+}
+
+// cpp_instance_on for a call of args (their holes from first): a cstr is C++'s const char *, and when
+// no overload takes that, its char * (as a declared fn's parameter takes it: std::to_chars(buf, end, n))
+attach fn cpp_instance_text(this: checker&, k: usize, expr: str, types: std::vec<u32>&, first: usize, args: std::vec<expr>&, recv: bool, value: bool, tried: bool, by_value: u32?, span: span) -> compile_error!u32 {
+    val made = this.cpp_instance_on(k, expr, types, recv, value, tried, by_value, span) catch |e| {
+        var chars = S(expr);
+        for (j) in 0..args.len {
+            val t = *types.at(first + j);
+            var lit = false;
+            match (args.at(j).kind) {
+                .STR(s) => { lit = true; },
+                default => {},
+            }
+            if (!lit && (t == CSTR || (this.t.opt_inner(t) ?? VOID) == CSTR)) {
+                val hole = fmt("{{{}}}", unum(@cast<u64>(first + j)));
+                chars = replace_all(chars.as_str(), hole.as_str(), fmt("(char *)({})", copy hole).as_str());
+            }
+        }
+        if (chars.as_str() == expr) {
+            return e;
+        }
+        return this.cpp_instance_on(k, chars.as_str(), types, recv, value, tried, by_value, span) catch |e2| { return e; };
+    };
+    return made;
 }
 
 // cpp_instance for a call on a receiver of struct type by_value (null: none): a method only an
@@ -10352,6 +11700,25 @@ attach fn cpp_class(this: checker&, s: u32) -> std::string? {
     return null;
 }
 
+// the wrappers' check that Volt lays out type t (or what it refers to) as C++ does, when it's a class
+// template's instance: its fields' types and order are all Volt goes by, so what else moves them
+// (an attribute, a compiler's own rule) stops the C++ step instead of reading the wrong bytes
+attach fn cpp_laid(this: checker&, t: u32) -> std::string {
+    match (*this.t.get(t)) {
+        .REF(x) => { return this.cpp_laid(x); },
+        .PTR(x) => { return this.cpp_laid(x); },
+        .STRUCT(s) => {
+            if (this.si(s).args.len > 0 && this.cpp_class(s) != null) {
+                val l = this.layout_opt(t, {}) ?? return S("");
+                val sp = this.cpp_spell(t) ?? return S("");
+                return fmt3("    VOLT_LAID({}, {}, {})\n", unum(l.size), unum(l.align), move sp);
+            }
+            return S("");
+        },
+        default => { return S(""); },
+    }
+}
+
 attach fn cpp_is_class(this: checker&, t: u32) -> bool {
     match (*this.t.get(t)) {
         .STRUCT(s) => { return this.cpp_class(s) != null; },
@@ -10802,6 +12169,12 @@ attach fn cpp_call_as(this: checker&, r: u32, gargs: std::vec<garg>&, args: std:
         name.append_uint(@cast<u64>(idx));
         var w = copy decls;
         w.append(fmt3("{} {}({}) {{\n", copy rsp, copy name, copy params).as_str());
+        for (i) in 0..=ptys.len {
+            val l = this.cpp_laid(if (i == ptys.len) r else *ptys.at(i));
+            if (l.len() > 0 && !contains(w.as_str(), l.as_str())) {
+                w.append(l.as_str());
+            }
+        }
         // what it throws: a try_ form's error, rethrown to C++ that called into Volt, or a stop
         // (volt_cpp_caught); then a zero value
         var zero = S("    return;\n");
@@ -11204,7 +12577,7 @@ fn probe_writes(fc: clang::CXCursor, seq: std::vec<usize>&) -> u64 {
 }
 
 // the holes a call in probe fc's expression binds a reference parameter to (T&, const T&, T&&), a
-// bit each by seq, as probe_writes finds them: a reference result may be into one (T-0633)
+// bit each by seq, as probe_writes finds them: a reference result may be into one
 fn probe_refs(fc: clang::CXCursor, seq: std::vec<usize>&) -> u64 {
     var holes: std::vec<clang::CXCursor> = {};
     var calls: std::vec<clang::CXCursor> = {};
@@ -11364,13 +12737,13 @@ fn mirror_names(s: str, out: std::vec<std::string>&) -> void {
 
 // the start of each C++ unit, before the headers: what it includes, and what its wrappers write
 // differently by standard (valid C++98 through C++26, as is CPP_PRELUDE)
-val CPP_UNIT_HEAD: str = "// the C++ standard library's headers when they're there (not under -nostdinc++ or on a\n// freestanding target: then only what a freestanding C++ has, type traits and placement new, and\n// the few traits below without even those), and exceptions caught only when they're on\n// (-fno-exceptions: nothing throws) and std has std::exception to catch them by\n#if defined(__has_include)\n#if __has_include(<vector>)\n#define VOLT_HOSTED 1\n#else\n#define VOLT_HOSTED 0\n#endif\n#if __has_include(<type_traits>)\n#define VOLT_HAS_TRAITS 1\n#else\n#define VOLT_HAS_TRAITS 0\n#endif\n#else\n#define VOLT_HOSTED 1\n#define VOLT_HAS_TRAITS 1\n#endif\n#if (defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)) && VOLT_HOSTED\n#define VOLT_CATCHING 1\n#define VOLT_TRY try\n#define VOLT_CATCH catch (...)\n#else\n#define VOLT_CATCHING 0\n#define VOLT_TRY if (1)\n#define VOLT_CATCH else\n#endif\n#if VOLT_HOSTED\n#include <algorithm>\n#include <csetjmp>\n#include <cstddef>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <exception>\n#include <functional>\n#include <iterator>\n#include <memory>\n#include <new>\n#include <stdexcept>\n#include <stdint.h>\n#include <string>\n#include <typeinfo>\n#include <utility>\n#include <vector>\n#if __cplusplus >= 201103L\n#include <cstdint>\n#include <type_traits>\n#endif\n#if __cplusplus >= 201703L\n#include <string_view>\n#endif\n#if __has_include(<cxxabi.h>)\n#include <cxxabi.h>\n#endif\n#else\n#include <stddef.h>\n#include <stdint.h>\n#if VOLT_HAS_TRAITS\n#include <new>\n#include <type_traits>\n#include <utility>\n#else\n// (no std at all: the traits and moves the wrappers use, and placement new)\ninline void *operator new(size_t, void *p) noexcept { return p; }\nnamespace std {\ntemplate <class T, T v> struct integral_constant { static constexpr T value = v; typedef T value_type; typedef integral_constant type; };\ntypedef integral_constant<bool, true> true_type;\ntypedef integral_constant<bool, false> false_type;\ntemplate <class A, class B> struct is_same : false_type {};\ntemplate <class A> struct is_same<A, A> : true_type {};\ntemplate <class T> struct is_class : integral_constant<bool, __is_class(T)> {};\ntemplate <class T> struct is_enum : integral_constant<bool, __is_enum(T)> {};\ntemplate <class T> struct is_trivially_copyable : integral_constant<bool, __is_trivially_copyable(T)> {};\ntemplate <class T> struct is_const : false_type {};\ntemplate <class T> struct is_const<const T> : true_type {};\ntemplate <class T> struct is_pointer : false_type {};\ntemplate <class T> struct is_pointer<T *> : true_type {};\ntemplate <class T> struct is_reference : false_type {};\ntemplate <class T> struct is_reference<T &> : true_type {};\ntemplate <class T> struct is_reference<T &&> : true_type {};\ntemplate <class T> struct remove_reference { typedef T type; };\ntemplate <class T> struct remove_reference<T &> { typedef T type; };\ntemplate <class T> struct remove_reference<T &&> { typedef T type; };\ntemplate <class T> struct remove_cv { typedef T type; };\ntemplate <class T> struct remove_cv<const T> { typedef T type; };\ntemplate <class T> struct remove_cv<volatile T> { typedef T type; };\ntemplate <class T> struct remove_cv<const volatile T> { typedef T type; };\ntemplate <class T> struct decay { typedef typename remove_cv<typename remove_reference<T>::type>::type type; };\ntemplate <bool B, class T = void> struct enable_if {};\ntemplate <class T> struct enable_if<true, T> { typedef T type; };\ntemplate <bool B, class T, class F> struct conditional { typedef T type; };\ntemplate <class T, class F> struct conditional<false, T, F> { typedef F type; };\ntemplate <class T> constexpr typename remove_reference<T>::type &&move(T &&t) noexcept { return static_cast<typename remove_reference<T>::type &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &&t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> T &&declval() noexcept;\ntemplate <class T> struct underlying_type { typedef __underlying_type(T) type; };\ntemplate <class T> struct volt_arith : false_type {};\ntemplate <> struct volt_arith<bool> : true_type {};\ntemplate <> struct volt_arith<char> : true_type {};\ntemplate <> struct volt_arith<signed char> : true_type {};\ntemplate <> struct volt_arith<unsigned char> : true_type {};\ntemplate <> struct volt_arith<wchar_t> : true_type {};\ntemplate <> struct volt_arith<char16_t> : true_type {};\ntemplate <> struct volt_arith<char32_t> : true_type {};\ntemplate <> struct volt_arith<short> : true_type {};\ntemplate <> struct volt_arith<unsigned short> : true_type {};\ntemplate <> struct volt_arith<int> : true_type {};\ntemplate <> struct volt_arith<unsigned> : true_type {};\ntemplate <> struct volt_arith<long> : true_type {};\ntemplate <> struct volt_arith<unsigned long> : true_type {};\ntemplate <> struct volt_arith<long long> : true_type {};\ntemplate <> struct volt_arith<unsigned long long> : true_type {};\ntemplate <> struct volt_arith<float> : true_type {};\ntemplate <> struct volt_arith<double> : true_type {};\ntemplate <> struct volt_arith<long double> : true_type {};\ntemplate <class T> struct is_arithmetic : volt_arith<typename remove_cv<T>::type> {};\ntemplate <class T> struct volt_float : false_type {};\ntemplate <> struct volt_float<float> : true_type {};\ntemplate <> struct volt_float<double> : true_type {};\ntemplate <> struct volt_float<long double> : true_type {};\ntemplate <class T> struct is_floating_point : volt_float<typename remove_cv<T>::type> {};\ntemplate <class T> struct is_integral : integral_constant<bool, is_arithmetic<T>::value && !is_floating_point<T>::value> {};\ntemplate <class T, bool = is_arithmetic<T>::value> struct volt_signed : integral_constant<bool, T(-1) < T(0)> {};\ntemplate <class T> struct volt_signed<T, false> : false_type {};\ntemplate <class T> struct is_signed : volt_signed<T> {};\ntemplate <class T> struct is_unsigned : integral_constant<bool, is_arithmetic<T>::value && !volt_signed<T>::value> {};\n} // namespace std\n#endif\n#endif\n// text and arrays Volt frees: C's allocator where there's a C library, Volt's own where not\n#if VOLT_HOSTED\n#define VOLT_CPP_FUNCTION(...) std::function<__VA_ARGS__>\n#else\n#define VOLT_CPP_FUNCTION(...) volt_cpp_func<__VA_ARGS__>\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_MALLOC(n) std::malloc(n)\n#define VOLT_CPP_FREE(p) std::free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) std::memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) std::strlen(s)\n#else\nextern \"C\" void *volt_rt_malloc(size_t n);\nextern \"C\" void volt_rt_free(void *p);\n#define VOLT_CPP_MALLOC(n) volt_rt_malloc(n)\n#define VOLT_CPP_FREE(p) volt_rt_free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) __builtin_memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) __builtin_strlen(s)\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_DIE(msg) (std::fprintf(stderr, \"panic: %s\\n\", msg), std::exit(101))\n#else\nextern \"C\" __attribute__((noreturn)) void volt_rt_panic(const char *msg, const char *loc);\n#define VOLT_CPP_DIE(msg) volt_rt_panic(msg, \"a C++ call\")\n// with no C++ library to link (-nostdlib++, a bare-metal C++): new, delete and a pure virtual\n// call through Volt's runtime; weak, so each wrapper unit can have them and a program's own wins\n#if __cplusplus >= 201103L\n__attribute__((weak)) void *operator new(size_t n) {\n    void *p = volt_rt_malloc(n ? n : 1);\n    if (!p) {\n        VOLT_CPP_DIE(\"out of memory\");\n    }\n    return p;\n}\n__attribute__((weak)) void *operator new[](size_t n) { return operator new(n); }\n__attribute__((weak)) void operator delete(void *p) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p) { volt_rt_free(p); }\n#ifdef __cpp_sized_deallocation\n__attribute__((weak)) void operator delete(void *p, size_t) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p, size_t) { volt_rt_free(p); }\n#endif\nextern \"C\" __attribute__((weak)) void __cxa_pure_virtual() { VOLT_CPP_DIE(\"a pure virtual function was called\"); }\n#endif\n#endif\n\n// RTTI (dynamic_cast, typeid): only what needs it uses it, and a build without it (-fno-rtti) has the rest\n#if (defined(__GXX_RTTI) || defined(__cpp_rtti) || defined(_CPPRTTI)) && VOLT_HOSTED\n#define VOLT_RTTI 1\n#else\n#define VOLT_RTTI 0\n#endif\n\n// what the wrappers write differently by standard: a move, a type spelled anywhere, an expression's\n// type without its reference (C++98 has no moves, decltype or alias templates)\ntemplate <class T>\nstruct volt_idt {\n    typedef T type;\n};\n\n#if __cplusplus >= 201103L\n#define VOLT_MOVE(...) std::move(__VA_ARGS__)\n#define VOLT_NOREF(...) std::remove_reference<decltype(__VA_ARGS__)>::type\n#define VOLT_NORETURN [[noreturn]]\n#define VOLT_TLS thread_local\n#else\n#define VOLT_MOVE(...) (__VA_ARGS__)\n#define VOLT_NOREF(...) __typeof__(__VA_ARGS__)\n#define VOLT_NORETURN __attribute__((noreturn))\n#define VOLT_TLS\n#endif\n#define VOLT_ID(...) volt_idt<__VA_ARGS__ >::type\n";
+val CPP_UNIT_HEAD: str = "// Volt's size and alignment of a C++ class it lays out itself, checked (cpp_laid; an empty one takes no\n// room in Volt)\n#if __cplusplus >= 201103L\n#define VOLT_LAID(n, a, ...) static_assert(sizeof(void *) != 8 || (sizeof(__VA_ARGS__) == n && alignof(__VA_ARGS__) == a) || (n == 0 && __is_empty(__VA_ARGS__)), \"Volt and C++ lay this class out differently\");\n#else\n#define VOLT_LAID(n, a, ...) typedef char volt_laid[sizeof(void *) != 8 || (sizeof(__VA_ARGS__) == n && __alignof__(__VA_ARGS__) == a) || (n == 0 && __is_empty(__VA_ARGS__)) ? 1 : -1] __attribute__((unused));\n#endif\n// the C++ standard library's headers when they're there (not under -nostdinc++ or on a\n// freestanding target: then only what a freestanding C++ has, type traits and placement new, and\n// the few traits below without even those), and exceptions caught only when they're on\n// (-fno-exceptions: nothing throws) and std has std::exception to catch them by\n#if defined(__has_include)\n#if __has_include(<vector>)\n#define VOLT_HOSTED 1\n#else\n#define VOLT_HOSTED 0\n#endif\n#if __has_include(<type_traits>)\n#define VOLT_HAS_TRAITS 1\n#else\n#define VOLT_HAS_TRAITS 0\n#endif\n#else\n#define VOLT_HOSTED 1\n#define VOLT_HAS_TRAITS 1\n#endif\n#if (defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)) && VOLT_HOSTED\n#define VOLT_CATCHING 1\n#define VOLT_TRY try\n#define VOLT_CATCH catch (...)\n#else\n#define VOLT_CATCHING 0\n#define VOLT_TRY if (1)\n#define VOLT_CATCH else\n#endif\n#if VOLT_HOSTED\n#include <algorithm>\n#include <csetjmp>\n#include <cstddef>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <exception>\n#include <functional>\n#include <iterator>\n#include <memory>\n#include <new>\n#include <stdexcept>\n#include <stdint.h>\n#include <string>\n#include <typeinfo>\n#include <utility>\n#include <vector>\n#if __cplusplus >= 201103L\n#include <cstdint>\n#include <type_traits>\n#endif\n#if __cplusplus >= 201703L\n#include <string_view>\n#endif\n#if __has_include(<cxxabi.h>)\n#include <cxxabi.h>\n#endif\n#else\n#include <stddef.h>\n#include <stdint.h>\n#if VOLT_HAS_TRAITS\n#include <new>\n#include <type_traits>\n#include <utility>\n#else\n// (no std at all: the traits and moves the wrappers use, and placement new)\ninline void *operator new(size_t, void *p) noexcept { return p; }\nnamespace std {\ntemplate <class T, T v> struct integral_constant { static constexpr T value = v; typedef T value_type; typedef integral_constant type; };\ntypedef integral_constant<bool, true> true_type;\ntypedef integral_constant<bool, false> false_type;\ntemplate <class A, class B> struct is_same : false_type {};\ntemplate <class A> struct is_same<A, A> : true_type {};\ntemplate <class T> struct is_class : integral_constant<bool, __is_class(T)> {};\ntemplate <class T> struct is_enum : integral_constant<bool, __is_enum(T)> {};\ntemplate <class T> struct is_trivially_copyable : integral_constant<bool, __is_trivially_copyable(T)> {};\ntemplate <class T> struct is_const : false_type {};\ntemplate <class T> struct is_const<const T> : true_type {};\ntemplate <class T> struct is_pointer : false_type {};\ntemplate <class T> struct is_pointer<T *> : true_type {};\ntemplate <class T> struct is_reference : false_type {};\ntemplate <class T> struct is_reference<T &> : true_type {};\ntemplate <class T> struct is_reference<T &&> : true_type {};\ntemplate <class T> struct remove_reference { typedef T type; };\ntemplate <class T> struct remove_reference<T &> { typedef T type; };\ntemplate <class T> struct remove_reference<T &&> { typedef T type; };\ntemplate <class T> struct remove_cv { typedef T type; };\ntemplate <class T> struct remove_cv<const T> { typedef T type; };\ntemplate <class T> struct remove_cv<volatile T> { typedef T type; };\ntemplate <class T> struct remove_cv<const volatile T> { typedef T type; };\ntemplate <class T> struct decay { typedef typename remove_cv<typename remove_reference<T>::type>::type type; };\ntemplate <bool B, class T = void> struct enable_if {};\ntemplate <class T> struct enable_if<true, T> { typedef T type; };\ntemplate <bool B, class T, class F> struct conditional { typedef T type; };\ntemplate <class T, class F> struct conditional<false, T, F> { typedef F type; };\ntemplate <class T> constexpr typename remove_reference<T>::type &&move(T &&t) noexcept { return static_cast<typename remove_reference<T>::type &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> constexpr T &&forward(typename remove_reference<T>::type &&t) noexcept { return static_cast<T &&>(t); }\ntemplate <class T> T &&declval() noexcept;\ntemplate <class T> struct underlying_type { typedef __underlying_type(T) type; };\ntemplate <class T> struct volt_arith : false_type {};\ntemplate <> struct volt_arith<bool> : true_type {};\ntemplate <> struct volt_arith<char> : true_type {};\ntemplate <> struct volt_arith<signed char> : true_type {};\ntemplate <> struct volt_arith<unsigned char> : true_type {};\ntemplate <> struct volt_arith<wchar_t> : true_type {};\ntemplate <> struct volt_arith<char16_t> : true_type {};\ntemplate <> struct volt_arith<char32_t> : true_type {};\ntemplate <> struct volt_arith<short> : true_type {};\ntemplate <> struct volt_arith<unsigned short> : true_type {};\ntemplate <> struct volt_arith<int> : true_type {};\ntemplate <> struct volt_arith<unsigned> : true_type {};\ntemplate <> struct volt_arith<long> : true_type {};\ntemplate <> struct volt_arith<unsigned long> : true_type {};\ntemplate <> struct volt_arith<long long> : true_type {};\ntemplate <> struct volt_arith<unsigned long long> : true_type {};\ntemplate <> struct volt_arith<float> : true_type {};\ntemplate <> struct volt_arith<double> : true_type {};\ntemplate <> struct volt_arith<long double> : true_type {};\ntemplate <class T> struct is_arithmetic : volt_arith<typename remove_cv<T>::type> {};\ntemplate <class T> struct volt_float : false_type {};\ntemplate <> struct volt_float<float> : true_type {};\ntemplate <> struct volt_float<double> : true_type {};\ntemplate <> struct volt_float<long double> : true_type {};\ntemplate <class T> struct is_floating_point : volt_float<typename remove_cv<T>::type> {};\ntemplate <class T> struct is_integral : integral_constant<bool, is_arithmetic<T>::value && !is_floating_point<T>::value> {};\ntemplate <class T, bool = is_arithmetic<T>::value> struct volt_signed : integral_constant<bool, T(-1) < T(0)> {};\ntemplate <class T> struct volt_signed<T, false> : false_type {};\ntemplate <class T> struct is_signed : volt_signed<T> {};\ntemplate <class T> struct is_unsigned : integral_constant<bool, is_arithmetic<T>::value && !volt_signed<T>::value> {};\n} // namespace std\n#endif\n#endif\n// text and arrays Volt frees: C's allocator where there's a C library, Volt's own where not\n#if VOLT_HOSTED\n#define VOLT_CPP_FUNCTION(...) std::function<__VA_ARGS__>\n#else\n#define VOLT_CPP_FUNCTION(...) volt_cpp_func<__VA_ARGS__>\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_MALLOC(n) std::malloc(n)\n#define VOLT_CPP_FREE(p) std::free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) std::memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) std::strlen(s)\n#else\nextern \"C\" void *volt_rt_malloc(size_t n);\nextern \"C\" void volt_rt_free(void *p);\n#define VOLT_CPP_MALLOC(n) volt_rt_malloc(n)\n#define VOLT_CPP_FREE(p) volt_rt_free(p)\n#define VOLT_CPP_MEMCPY(d, s, n) __builtin_memcpy(d, s, n)\n#define VOLT_CPP_STRLEN(s) __builtin_strlen(s)\n#endif\n#if VOLT_HOSTED\n#define VOLT_CPP_DIE(msg) (std::fprintf(stderr, \"panic: %s\\n\", msg), std::exit(101))\n#else\nextern \"C\" __attribute__((noreturn)) void volt_rt_panic(const char *msg, const char *loc);\n#define VOLT_CPP_DIE(msg) volt_rt_panic(msg, \"a C++ call\")\n// with no C++ library to link (-nostdlib++, a bare-metal C++): new, delete and a pure virtual\n// call through Volt's runtime; weak, so each wrapper unit can have them and a program's own wins\n#if __cplusplus >= 201103L\n__attribute__((weak)) void *operator new(size_t n) {\n    void *p = volt_rt_malloc(n ? n : 1);\n    if (!p) {\n        VOLT_CPP_DIE(\"out of memory\");\n    }\n    return p;\n}\n__attribute__((weak)) void *operator new[](size_t n) { return operator new(n); }\n__attribute__((weak)) void operator delete(void *p) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p) { volt_rt_free(p); }\n#ifdef __cpp_sized_deallocation\n__attribute__((weak)) void operator delete(void *p, size_t) { volt_rt_free(p); }\n__attribute__((weak)) void operator delete[](void *p, size_t) { volt_rt_free(p); }\n#endif\nextern \"C\" __attribute__((weak)) void __cxa_pure_virtual() { VOLT_CPP_DIE(\"a pure virtual function was called\"); }\n#endif\n#endif\n\n// RTTI (dynamic_cast, typeid): only what needs it uses it, and a build without it (-fno-rtti) has the rest\n#if (defined(__GXX_RTTI) || defined(__cpp_rtti) || defined(_CPPRTTI)) && VOLT_HOSTED\n#define VOLT_RTTI 1\n#else\n#define VOLT_RTTI 0\n#endif\n\n// what the wrappers write differently by standard: a move, a type spelled anywhere, an expression's\n// type without its reference (C++98 has no moves, decltype or alias templates)\ntemplate <class T>\nstruct volt_idt {\n    typedef T type;\n};\n\n#if __cplusplus >= 201103L\n#define VOLT_MOVE(...) std::move(__VA_ARGS__)\n#define VOLT_NOREF(...) std::remove_reference<decltype(__VA_ARGS__)>::type\n#define VOLT_NORETURN [[noreturn]]\n#define VOLT_TLS thread_local\n#else\n#define VOLT_MOVE(...) (__VA_ARGS__)\n#define VOLT_NOREF(...) __typeof__(__VA_ARGS__)\n#define VOLT_NORETURN __attribute__((noreturn))\n#define VOLT_TLS\n#endif\n#define VOLT_ID(...) volt_idt<__VA_ARGS__ >::type\n";
 
 // after the headers: what the wrappers call
 // what Volt's subclasses of C++ classes (derive) use, in a unit that has one
 val CPP_DIR_PRELUDE: str = "\n// what Volt's subclasses of C++ classes (derive) do to an object as what it is (its class's\n// destructor needn't be virtual): copy it (out: the copy's Volt side; null when its Volt type can't\n// be copied), delete it, and name its type (the Volt type's). A derived object's Volt side starts with\n// its subclass's, and a table by address knows one C++ handed back (any standard compiles this; only\n// C++11 and newer have subclasses). One table for all of a program's C++ units\n// a result a thunk made in raw storage, read (std::launder from C++17), and destroyed\ntemplate <class T>\nstatic T *volt_dir_launder(T *p) {\n#if __cplusplus >= 201703L\n    return std::launder(p);\n#else\n    return p;\n#endif\n}\ntemplate <class T>\nstatic void volt_dir_destroy(T *p) { p->~T(); }\n\n// a C variadic override's va_list, ended however the override leaves\nstruct volt_va_guard {\n    va_list *p;\n    ~volt_va_guard() { va_end(*p); }\n};\n\nstruct volt_dir_ops {\n    void *(*copy)(void *o, void **out);\n    void (*del)(void *o);\n    std::string (*name)(void *o);\n    const void *tag; // the subclass's (volt_dir_find)\n};\n\n#if __cplusplus >= 201103L\nstruct volt_dir_reg {\n    std::mutex m;\n    std::unordered_map<const void *, const volt_dir_ops *> objs;\n};\nextern \"C\" {\n__attribute__((weak)) volt_dir_reg *volt_dir_regs = 0;\n}\n\n// an object derive made, or (ops null) one going\nstatic void volt_dir_put(const void *p, const volt_dir_ops *ops) {\n    volt_dir_reg *r = __atomic_load_n(&volt_dir_regs, __ATOMIC_ACQUIRE);\n    if (!r) {\n        volt_dir_reg *n = new volt_dir_reg(); // (never deleted: objects can outlive static destructors)\n        if (__atomic_compare_exchange_n(&volt_dir_regs, &r, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {\n            r = n;\n        } else {\n            delete n;\n        }\n    }\n    std::lock_guard<std::mutex> g(r->m);\n    if (ops) {\n        r->objs[p] = ops;\n    } else {\n        r->objs.erase(p);\n    }\n}\n#endif\n\n// a handle's object's ops, when derive made it: the handle's Volt side has them, else the table\nstatic const volt_dir_ops *volt_dir_lookup(void *p, void *volt) {\n    if (volt) {\n        return *(const volt_dir_ops *const *)volt;\n    }\n#if __cplusplus >= 201103L\n    volt_dir_reg *r = __atomic_load_n(&volt_dir_regs, __ATOMIC_ACQUIRE);\n    if (p && r) {\n        std::lock_guard<std::mutex> g(r->m);\n        std::unordered_map<const void *, const volt_dir_ops *>::iterator i = r->objs.find(p);\n        if (i != r->objs.end()) {\n            return i->second;\n        }\n    }\n#endif\n    (void)p;\n    return 0;\n}\n\n// a handle's object deleted, copied and named: one derive made as what it is, another as a B (as C++\n// would through a B; C: B can be copied from outside it)\ntemplate <class B>\nstatic void volt_dir_delete(void *p, void *volt) {\n    if (const volt_dir_ops *o = volt_dir_lookup(p, volt)) {\n        o->del(p);\n    } else {\n        delete (B *)p;\n    }\n}\n\ntemplate <class B, bool C>\nstruct volt_dir_plain {\n    static void *copy(void *p) { return new B(volt_cpp_obj<B>(p)); }\n};\n\ntemplate <class B>\nstruct volt_dir_plain<B, false> {\n    static void *copy(void *) {\n        std::fprintf(stderr, \"panic: a C++ object derive didn't make copied, and only a subclass can copy its class\\n\");\n        std::exit(101);\n    }\n};\n\ntemplate <class B, bool C>\nstatic void *volt_dir_copy(void *p, void *volt, void **out) {\n    *out = 0;\n    if (const volt_dir_ops *o = volt_dir_lookup(p, volt)) {\n        void *c = o->copy(p, out);\n        if (!c) {\n            std::fprintf(stderr, \"panic: a C++ object derive made copied, and its Volt type can't be copied\\n\");\n            std::exit(101);\n        }\n        return c;\n    }\n    return volt_dir_plain<B, C>::copy(p);\n}\n\ntemplate <class B>\nstatic std::string volt_dir_name(void *p, void *volt) {\n    if (const volt_dir_ops *o = volt_dir_lookup(p, volt)) {\n        return o->name(p);\n    }\n    return volt_cpp_type_name(volt_cpp_obj<B>(p));\n}\n\n#if __cplusplus >= 201103L\n// the subclass D (of B) behind a handle, when derive made the object as one: for a protected member,\n// and the Volt side (derived<T>())\ntemplate <class D, class B>\nstatic D *volt_dir_find(void *p, void *volt) {\n    const volt_dir_ops *o = volt_dir_lookup(p, volt);\n    return o && o->tag == D::volt_tag() ? static_cast<D *>((B *)p) : 0;\n}\n\ntemplate <class D, class B>\nstatic D &volt_dir_of(void *p, void *volt) {\n    volt_cpp_obj<B>(p);\n    if (D *d = volt_dir_find<D, B>(p, volt)) {\n        return *d;\n    }\n    std::fprintf(stderr, \"panic: a protected member of a C++ object Volt didn't make with derive\\n\");\n    std::exit(101);\n}\n\ntemplate <class D, class B>\nstatic void *volt_dir_block(void *p) {\n    D *d = volt_dir_find<D, B>(p, 0);\n    return d ? d->volt_d : 0;\n}\n#endif\n";
 
-val CPP_PRELUDE: str = "\n// a symbol as an asm label spells it (with the platform's leading underscore, on Mach-O)\n#define VOLT_CPP_S2(x) #x\n#define VOLT_CPP_S(x) VOLT_CPP_S2(x)\n\n// p, made by plain new for a handle below C++17 (T-0645): it can't be aligned past what new aligns\n// (two pointers' worth), so one that is doesn't compile\ntemplate <bool B>\nstruct volt_cpp_needs_cxx17_aligned_new;\ntemplate <>\nstruct volt_cpp_needs_cxx17_aligned_new<true> {};\ntemplate <class T>\nstatic T *volt_cpp_new_ok(T *p) {\n    (void)sizeof(volt_cpp_needs_cxx17_aligned_new<(__cplusplus >= 201703L || __alignof(T) <= 2 * sizeof(void *))>);\n    return p;\n}\n\n// T as one name (pick_twin's types: const T & stays a const T when T is a pointer)\ntemplate <class T>\nstruct volt_cpp_id {\n    typedef T type;\n};\n// a pointer read as C++ wants it, a T& or a T* (a per-use call with both in its parameters)\ntemplate <class T>\nstruct volt_cpp_either {\n    T *p;\n    operator T &() const { return *p; }\n    operator T *() const { return p; }\n};\ntemplate <class T>\nvolt_cpp_either<T> volt_either(T *p) {\n    volt_cpp_either<T> e = {p};\n    return e;\n}\n\n// f16, f128 and i128 as cpp_mirror's layout check spells them: the type the C backend's prelude\n// picks where the compiler has one, else Volt's bytes (nothing to check against)\n#if defined(__SIZEOF_INT128__)\n__extension__ typedef __int128 volt_c_i128;\n#else\ntypedef struct __attribute__((aligned(16))) { unsigned char b[16]; } volt_c_i128;\n#endif\n#if defined(__FLT16_MAX__)\n__extension__ typedef _Float16 volt_c_f16;\n#else\ntypedef struct __attribute__((aligned(2))) { unsigned char b[2]; } volt_c_f16;\n#endif\n#if defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113\n__extension__ typedef long double volt_c_f128;\n#elif defined(__SIZEOF_FLOAT128__)\n__extension__ typedef __float128 volt_c_f128;\n#else\ntypedef struct __attribute__((aligned(16))) { unsigned char b[16]; } volt_c_f128;\n#endif\n\n// an exception that reaches Volt stops the program, like a panic (volt_rt_panic is declared in\n// CPP_UNIT_HEAD: clang wants [[noreturn]] on a function's first declaration only)\nVOLT_NORETURN static void volt_cpp_throw(const char *what) {\n#if VOLT_HOSTED\n    std::fprintf(stderr, \"panic: C++ exception: %s\\n\", what);\n    std::exit(101);\n#else\n    volt_rt_panic(what, \"a C++ exception\");\n#endif\n}\n\n// a Volt value (a number, a pointer) in a call worked out per use: an rvalue in any standard, as\n// the call's probe has it, so a T& parameter doesn't take it (and change only a copy)\ntemplate <class T>\nstatic T volt_cpp_val(const T &v) {\n    return v;\n}\n\n// the object behind a handle (Volt holds a class that isn't trivially copyable by pointer)\ntemplate <class T>\nstatic T &volt_cpp_obj(void *p) {\n    if (!p) {\n#if VOLT_HOSTED\n        VOLT_CPP_DIE(\"a C++ object Volt holds by handle was never made (its handle is empty)\");\n#else\n        volt_rt_panic(\"a C++ object Volt holds by handle was never made (its handle is empty)\", \"a C++ call\");\n#endif\n    }\n    return *(T *)p;\n}\n\n// an object as const (a const method's overload, picked by the alias Volt names it with)\ntemplate <class T>\nstatic const T &volt_cpp_const(const T &x) {\n    return x;\n}\n\n#if __cplusplus >= 201103L\n// ...as a const rvalue (a const && method's; the temporary lives to the end of the call's statement)\ntemplate <class T>\nstatic const T &&volt_cpp_const_rv(const T &x) {\n    return static_cast<const T &&>(x);\n}\n#endif\n\n// C++ exceptions and Volt. Every wrapper catches what its call throws (volt_cpp_caught): in a try_\n// form's call (catch mode: kinds, the import's function numbering exceptions) it records which and\n// returns a zero value, the try_ form returning the error; inside a call C++ made into Volt (jump:\n// that call's, volt_cpp_enter) it keeps the exception (pending) and, once out of its catch, jumps\n// back there, and C++ gets it rethrown with its own type (the Volt frames between are left, their\n// deletes not run); otherwise it stops the program, like a panic. One state for all of a program's\n// C++ units, whatever their standards\n#if VOLT_CATCHING\nstruct volt_cpp_state {\n    int (*kinds)();\n    int kind;\n    void *jump;    // a std::jmp_buf\n    void *pending; // a std::exception_ptr\n};\nextern \"C\" {\n__attribute__((weak)) __thread volt_cpp_state volt_cpp_st = {0, 0, 0, 0};\n}\n\ntemplate <class T>\nstatic T volt_cpp_zero() {\n    return T();\n}\n\nstatic void volt_cpp_caught() {\n    if (volt_cpp_st.kinds) {\n        if (!volt_cpp_st.kind) {\n            volt_cpp_st.kind = volt_cpp_st.kinds();\n        }\n        return;\n    }\n#if __cplusplus >= 201103L\n    if (volt_cpp_st.jump) {\n        if (!volt_cpp_st.pending) {\n            volt_cpp_st.pending = new std::exception_ptr(std::current_exception());\n        }\n        return;\n    }\n#endif\n    VOLT_TRY {\n        throw;\n    } catch (const std::exception &e) {\n        volt_cpp_throw(e.what());\n    } catch (...) {\n        volt_cpp_throw(\"an exception that isn't a std::exception\");\n    }\n}\n\nstatic void volt_cpp_after() {\n#if __cplusplus >= 201103L\n    if (volt_cpp_st.pending && volt_cpp_st.jump) {\n        std::longjmp(*(std::jmp_buf *)volt_cpp_st.jump, 1);\n    }\n#endif\n}\n\n// a try_ form: catch mode on (the mode it was in comes back to be put back, with the exception the\n// scope around it caught: volt_cpp_catch_kind before), then which exception its call threw (0: none)\nstatic int volt_cpp_catch_kind() {\n    return volt_cpp_st.kind;\n}\n\n// what the exception a try_ form caught said (a kinds function sets it)\nstatic VOLT_TLS std::string volt_cpp_last;\n\n// what the scope around a try_ form had caught, its text kept while the form's own call runs (the\n// kind comes back from the caller: volt_cpp_catch_kind before begin)\nstruct volt_cpp_scope {\n    int (*kinds)();\n    std::string last;\n};\n\nstatic void *volt_cpp_catch_begin(int (*kinds)()) {\n    void *prev = (void *)volt_cpp_st.kinds;\n    if (volt_cpp_st.kind) {\n        volt_cpp_scope *s = new volt_cpp_scope;\n        s->kinds = volt_cpp_st.kinds;\n        s->last = volt_cpp_last;\n        prev = s;\n    }\n    volt_cpp_st.kinds = kinds;\n    volt_cpp_st.kind = 0;\n    return prev;\n}\n\nstatic int volt_cpp_catch_end(void *prev, int outer) {\n    int k = volt_cpp_st.kind;\n    if (outer) {\n        volt_cpp_scope *s = (volt_cpp_scope *)prev;\n        volt_cpp_st.kinds = s->kinds;\n        volt_cpp_last = s->last;\n        delete s;\n    } else {\n        volt_cpp_st.kinds = (int (*)())prev;\n    }\n    volt_cpp_st.kind = outer;\n    return k;\n}\n\n// an object the Volt fn's statements made for the call (a std::map's copy), unless one of them\n// threw in a try_ form's call (catch mode keeps the first exception): then C++ isn't called with\n// part of it\ntemplate <class T>\nstatic T &volt_cpp_made(T &x) {\n    if (volt_cpp_st.kind) {\n        throw 0;\n    }\n    return x;\n}\n\n#if __cplusplus >= 201103L\n// C++ calling Volt (f): where an exception thrown in a C++ call the Volt code makes comes back to,\n// to be rethrown here\ntemplate <class R>\nstruct volt_cpp_leave {\n    template <class F>\n    static R run(F &f, const volt_cpp_state &saved) {\n        R r = f();\n        volt_cpp_st = saved;\n        return r;\n    }\n};\n\ntemplate <>\nstruct volt_cpp_leave<void> {\n    template <class F>\n    static void run(F &f, const volt_cpp_state &saved) {\n        f();\n        volt_cpp_st = saved;\n    }\n};\n\ntemplate <class F>\nstatic auto volt_cpp_enter(F f) -> decltype(f()) {\n    std::jmp_buf jb;\n    const volt_cpp_state saved = volt_cpp_st;\n    if (setjmp(jb) != 0) {\n        std::exception_ptr *p = (std::exception_ptr *)volt_cpp_st.pending;\n        volt_cpp_st = saved;\n        std::exception_ptr e = *p;\n        delete p;\n        std::rethrow_exception(e);\n    }\n    volt_cpp_st.kinds = 0;\n    volt_cpp_st.kind = 0;\n    volt_cpp_st.jump = &jb;\n    volt_cpp_st.pending = 0;\n    return volt_cpp_leave<decltype(f())>::run(f, saved);\n}\n#endif\n#else\n// nothing to catch (built with -fno-exceptions, or std has no std::exception to catch by): a\n// wrapper's call runs as it is, and an exception, where one can happen, stops the program as C++\n// would; the try_ forms always succeed\nstruct volt_cpp_state {\n    int (*kinds)();\n    int kind;\n    void *jump;\n    void *pending;\n};\nextern \"C\" {\n__attribute__((weak)) __thread volt_cpp_state volt_cpp_st = {0, 0, 0, 0};\n}\ntemplate <class T>\nstatic T volt_cpp_zero() {\n    return T();\n}\nstatic void volt_cpp_caught() {}\nstatic void volt_cpp_after() {}\nstatic int volt_cpp_catch_kind() {\n    return 0;\n}\nstatic void *volt_cpp_catch_begin(int (*kinds)()) {\n    (void)kinds;\n    return 0;\n}\nstatic int volt_cpp_catch_end(void *prev, int outer) {\n    (void)prev;\n    (void)outer;\n    return 0;\n}\ntemplate <class T>\nstatic T &volt_cpp_made(T &x) {\n    return x;\n}\n#if __cplusplus >= 201103L\ntemplate <class F>\nstatic auto volt_cpp_enter(F f) -> decltype(f()) {\n    return f();\n}\n#endif\n#endif\n\n// Volt's str and T[..]\nstruct volt_str {\n    const unsigned char *ptr;\n    size_t len;\n};\n\ntemplate <class T>\nstruct volt_slice {\n    T *ptr;\n    size_t len;\n    // to a slice of an integer the same size (long and long long are both 64 bits where int64_t is\n    // long long: macOS)\n#if __cplusplus >= 201103L\n    template <class U>\n    explicit operator volt_slice<U>() const {\n        volt_slice<U> s = {(U *)ptr, len};\n        return s;\n    }\n#endif\n};\n\n// a std::vector V from a Volt slice, each level of a nested one made in turn (a T[..][..]'s element\n// is a slice); the innermost level's elements copied as a flat one's are\ntemplate <class V, class E>\nstatic V volt_cpp_vec(volt_slice<E> s) {\n    return V(s.ptr, s.ptr + s.len);\n}\n\ntemplate <class V, class E>\nstatic V volt_cpp_vec(volt_slice<volt_slice<E> > s) {\n    V v;\n    v.reserve(s.len);\n    for (size_t i = 0; i < s.len; i++) {\n        v.push_back(volt_cpp_vec<typename V::value_type>(s.ptr[i]));\n    }\n    return v;\n}\n\n// a std::vector V of a class Volt holds by handle from its objects' addresses (a Volt slice of\n// handles' cpp): each object copied\ntemplate <class V>\nstatic V volt_cpp_vec_objs(volt_slice<void *> s) {\n    V v;\n    v.reserve(s.len);\n    for (size_t i = 0; i < s.len; i++) {\n        v.push_back(*(const typename V::value_type *)s.ptr[i]);\n    }\n    return v;\n}\n\n// a std::vector V of std::strings from a Volt str[..]: each made from its text\ntemplate <class V>\nstatic V volt_cpp_vec_strs(volt_slice<volt_str> s) {\n    V v;\n    v.reserve(s.len);\n    for (size_t i = 0; i < s.len; i++) {\n        v.push_back(typename V::value_type((const char *)s.ptr[i].ptr, s.ptr[i].len));\n    }\n    return v;\n}\n\n// text copied out of C++, in memory the Volt side frees (std::free); and a view's bytes\nstatic inline volt_str volt_cpp_dup(const char *s, size_t n) {\n    unsigned char *p = (unsigned char *)VOLT_CPP_MALLOC(n ? n : 1);\n    if (!p) {\n        volt_cpp_throw(\"out of memory\");\n    }\n    VOLT_CPP_MEMCPY(p, s, n);\n    volt_str r = {p, n};\n    return r;\n}\n\nstatic inline volt_str volt_cpp_view(const char *s, size_t n) {\n    volt_str r = {(const unsigned char *)s, n};\n    return r;\n}\n\n#if VOLT_HOSTED && __cplusplus >= 201703L\nstatic inline volt_str volt_cpp_dup(std::string_view s) {\n    return volt_cpp_dup(s.data(), s.size());\n}\n\nstatic inline volt_str volt_cpp_view(std::string_view s) {\n    return volt_cpp_view(s.data(), s.size());\n}\n#elif VOLT_HOSTED\nstatic inline volt_str volt_cpp_dup(const std::string &s) {\n    return volt_cpp_dup(s.data(), s.size());\n}\n\nstatic inline volt_str volt_cpp_dup(const char *s) {\n    return volt_cpp_dup(s, VOLT_CPP_STRLEN(s));\n}\n\nstatic inline volt_str volt_cpp_view(const std::string &s) {\n    return volt_cpp_view(s.data(), s.size());\n}\n\nstatic inline volt_str volt_cpp_view(const char *s) {\n    return volt_cpp_view(s, VOLT_CPP_STRLEN(s));\n}\n#else\nstatic inline volt_str volt_cpp_dup(const char *s) {\n    return volt_cpp_dup(s, VOLT_CPP_STRLEN(s));\n}\n\nstatic inline volt_str volt_cpp_view(const char *s) {\n    return volt_cpp_view(s, VOLT_CPP_STRLEN(s));\n}\n#endif\n\n#if VOLT_HOSTED\n// a std::vector of a class Volt holds by handle given back: each element moved (copied before C++11)\n// into an object of its own, their addresses copied out (the Volt side makes owning handles)\ntemplate <class T>\nstatic volt_slice<void *> volt_cpp_new_each(std::vector<T> v) {\n    void **p = (void **)VOLT_CPP_MALLOC(sizeof(void *) * (v.size() ? v.size() : 1));\n    if (!p) {\n        volt_cpp_throw(\"out of memory\");\n    }\n    for (size_t i = 0; i < v.size(); i++) {\n#if __cplusplus >= 201103L\n        p[i] = (void *)new T(std::move(v[i]));\n#else\n        p[i] = (void *)new T(v[i]);\n#endif\n    }\n    volt_slice<void *> r = {p, v.size()};\n    return r;\n}\n\n// a std::vector's elements copied out the same way\ntemplate <class T>\nstatic volt_slice<T> volt_cpp_dup_vec(const std::vector<T> &v) {\n#if __cplusplus >= 201103L\n    static_assert(std::is_trivially_copyable<T>::value, \"Volt copies out a std::vector of plain values\");\n#endif\n    T *p = (T *)VOLT_CPP_MALLOC(sizeof(T) * (v.size() ? v.size() : 1));\n    if (!p) {\n        volt_cpp_throw(\"out of memory\");\n    }\n    std::copy(v.begin(), v.end(), p);\n    volt_slice<T> r = {p, v.size()};\n    return r;\n}\n\n#endif\n\n// the types Volt reads by what they can do (form_of in voltc): an optional-like's value, a\n// contiguous one's elements (viewed where they are, or copied out into memory the Volt side frees),\n// a fixed-size one's, a tuple-like's and a variant-like's, into the Volt side's locals; and an\n// optional-like, contiguous or fixed-size one made from Volt's\ntemplate <class O, class T>\nstatic bool volt_cpp_opt_out(const O &o, T &out) {\n    if (!(o ? true : false)) {\n        return false;\n    }\n    out = (T)(*o);\n    return true;\n}\n\ntemplate <class T>\nstruct volt_opt {\n    T v;\n    bool has;\n};\n\ntemplate <class O, class T>\nstatic O volt_cpp_opt_in(const void *p) {\n    const volt_opt<T> *o = (const volt_opt<T> *)p;\n    if (o->has) {\n        return O(o->v);\n    }\n    return O();\n}\n\ntemplate <class C>\nstruct volt_seq {\n    const C &c;\n    bool dup;\n    template <class T>\n    operator volt_slice<T>() const {\n        size_t n = c.size();\n        T *p = (T *)c.data();\n        if (dup) {\n            p = (T *)VOLT_CPP_MALLOC(sizeof(T) * (n ? n : 1));\n            if (!p) {\n                volt_cpp_throw(\"out of memory\");\n            }\n            for (size_t i = 0; i < n; i++) {\n                p[i] = (T)c.data()[i];\n            }\n        }\n        volt_slice<T> r = {p, n};\n        return r;\n    }\n    operator volt_str() const {\n        if (dup) {\n            return volt_cpp_dup((const char *)c.data(), c.size());\n        }\n        return volt_cpp_view((const char *)c.data(), c.size());\n    }\n};\n\ntemplate <class C>\nstatic volt_seq<C> volt_cpp_seq_view(const C &c) {\n    volt_seq<C> s = {c, false};\n    return s;\n}\n\ntemplate <class C>\nstatic volt_seq<C> volt_cpp_seq_dup(const C &c) {\n    volt_seq<C> s = {c, true};\n    return s;\n}\n\ntemplate <class C>\nstatic void volt_cpp_copy_out(const C &c, void *out) {\n    VOLT_CPP_MEMCPY(out, (const void *)c.data(), sizeof(*c.data()) * c.size());\n}\n\ntemplate <class C>\nstatic C volt_cpp_copy_in(const void *p) {\n    C c;\n    VOLT_CPP_MEMCPY((void *)c.data(), p, sizeof(*c.data()) * c.size());\n    return c;\n}\n\n#if VOLT_HOSTED && __cplusplus >= 201103L\ntemplate <size_t I, class P>\nstatic void volt_cpp_get(const P &) {}\n\ntemplate <size_t I, class P, class T, class... R>\nstatic void volt_cpp_get(const P &p, T &out, R &... rest) {\n    using std::get;\n    out = (T)(get<I>(p));\n    volt_cpp_get<I + 1>(p, rest...);\n}\n\ntemplate <size_t I, class V>\nstatic void volt_cpp_alt(const V &, size_t) {}\n\ntemplate <size_t I, class V, class T, class... R>\nstatic void volt_cpp_alt(const V &v, size_t i, T &out, R &... rest) {\n    using std::get;\n    if (i == I) {\n        out = (T)(get<I>(v));\n    } else {\n        volt_cpp_alt<I + 1>(v, i, rest...);\n    }\n}\n\ntemplate <class V, class... T>\nstatic size_t volt_cpp_variant_out(const V &v, T &... out) {\n    size_t i = v.index();\n    if (i >= sizeof...(T)) {\n        volt_cpp_throw(\"a variant with no value (valueless by exception)\");\n    }\n    volt_cpp_alt<0>(v, i, out...);\n    return i;\n}\n#elif VOLT_HOSTED\n// before C++11 the tuple-like is a std::pair (form_of in voltc): its two parts\ntemplate <size_t I, class P, class A, class B>\nstatic void volt_cpp_get(const P &p, A &a, B &b) {\n    a = (A)(p.first);\n    b = (B)(p.second);\n}\n#endif\n\n#if __cplusplus >= 201103L\n// std::function and Volt: a Volt fn(...) value is its function (taking the env first) and its env;\n// what a Volt function takes and gives for a C++ type (text as volt_str, an enum as its integer)\nstruct volt_fnval {\n    void *fn;\n    void *env;\n};\n\ntemplate <class T, class = void>\nstruct volt_abi {\n    typedef T type;\n    static T in(T v) { return v; }\n    static T out(T v) { return v; }\n};\n\ntemplate <class T>\nstruct volt_abi<T, typename std::enable_if<std::is_enum<T>::value>::type> {\n    typedef typename std::underlying_type<T>::type type;\n    static type in(T v) { return (type)v; }\n    static T out(type v) { return (T)v; }\n};\n\n// a class Volt holds by handle (one that isn't trivially copyable): its object's address, which the\n// Volt fn's adapter makes a borrowed handle\ntemplate <class T>\nstruct volt_abi<T, typename std::enable_if<std::is_class<T>::value && !std::is_trivially_copyable<T>::value>::type> {\n    typedef void *type;\n    static void *in(const T &v) { return (void *)&reinterpret_cast<const volatile char &>(v); }\n};\n\n#if VOLT_HOSTED && __cplusplus >= 201703L\ntemplate <>\nstruct volt_abi<std::string_view> {\n    typedef volt_str type;\n    static volt_str in(std::string_view s) { return volt_cpp_view(s); }\n};\n#endif\n\n#if VOLT_HOSTED\ntemplate <>\nstruct volt_abi<std::string> {\n    typedef volt_str type;\n    static volt_str in(const std::string &s) { return volt_cpp_view(s); }\n};\n#endif\n\n// what a Volt function takes for a parameter of type A: volt_abi's for its value, but a non-const\n// T& of a number, enum, pointer or class Volt lays out is its address (a Volt T&), and a\n// std::string& its address too (the Volt fn's adapter copies it into a Volt std::string and back)\ntemplate <class A, class = void>\nstruct volt_arg : volt_abi<typename std::decay<A>::type> {};\n\ntemplate <class T>\nstruct volt_arg<T &, typename std::enable_if<!std::is_const<T>::value && !(std::is_class<T>::value && !std::is_trivially_copyable<T>::value)>::type> {\n    typedef T *type;\n    static T *in(T &v) { return &v; }\n};\n\n#if VOLT_HOSTED\ntemplate <>\nstruct volt_arg<std::string &> {\n    typedef void *type;\n    static void *in(std::string &s) { return (void *)&s; }\n};\n#endif\n\n// a call of the Volt fn f, giving R (or nothing); O: R is a class Volt holds by handle, which the\n// Volt fn's adapter makes in C++'s storage (its last argument)\ntemplate <class R, bool O, class... A>\nstruct volt_call_as {\n    static R run(volt_fnval f, A... a) {\n        typedef typename volt_abi<R>::type (*Fn)(void *, typename volt_arg<A>::type...);\n        return volt_abi<R>::out(volt_cpp_enter([&]() { return ((Fn)f.fn)(f.env, volt_arg<A>::in(std::forward<A>(a))...); }));\n    }\n};\n\ntemplate <class R, class... A>\nstruct volt_call_as<R, true, A...> {\n    static R run(volt_fnval f, A... a) {\n        typedef void (*Fn)(void *, typename volt_arg<A>::type..., void *);\n        alignas(R) unsigned char buf[sizeof(R)];\n        volt_cpp_enter([&]() { ((Fn)f.fn)(f.env, volt_arg<A>::in(std::forward<A>(a))..., (void *)buf); });\n        R *p = (R *)buf;\n        R r(std::move(*p));\n        p->~R();\n        return r;\n    }\n};\n\ntemplate <class R, class... A>\nstruct volt_call {\n    static R run(volt_fnval f, A... a) { return volt_call_as<R, std::is_class<R>::value && !std::is_trivially_copyable<R>::value, A...>::run(f, std::forward<A>(a)...); }\n};\n\ntemplate <class... A>\nstruct volt_call<void, A...> {\n    static void run(volt_fnval f, A... a) {\n        volt_cpp_enter([&]() { ((void (*)(void *, typename volt_arg<A>::type...))f.fn)(f.env, volt_arg<A>::in(std::forward<A>(a))...); });\n    }\n};\n\n// a function C++ can call for the Volt fn F (a thunk: volt_call passes it C++'s arguments), for a\n// function pointer type R (*)(A...) a cast of a Volt fn can't be (a class Volt holds by handle in it)\ntemplate <class S, class T, T *F>\nstruct volt_thunk_of;\n\ntemplate <class R, class... A, class T, T *F>\nstruct volt_thunk_of<R(A...), T, F> {\n    static R call(A... a) { return volt_call<R, A...>::run(volt_fnval{(void *)F, nullptr}, std::forward<A>(a)...); }\n};\n\n// a copy of Volt memory made for a call (a std::string of a str, a std::vector of a slice), with the\n// same bytes: registered while the call's full expression lasts, so a result pointing into it can\n// point at the same place in the Volt memory instead (volt_cpp_rebased)\ntemplate <class E>\nstruct volt_cpp_tag {\n    static char id;\n};\ntemplate <class E>\nchar volt_cpp_tag<E>::id;\n\nstruct volt_cpp_copy_base {\n    const char *b;\n    size_t n;\n    const void *orig;\n    const void *tag;\n    volt_cpp_copy_base *prev;\n    static volt_cpp_copy_base *&top() {\n        static thread_local volt_cpp_copy_base *t = nullptr;\n        return t;\n    }\n};\n\ntemplate <class C, class E>\nstruct volt_cpp_kept_copy : volt_cpp_copy_base {\n    C c;\n    volt_cpp_kept_copy(C &&x, const void *o) : c(std::move(x)) {\n        b = (const char *)c.data();\n        n = c.size() * sizeof(E);\n        orig = o;\n        tag = &volt_cpp_tag<E>::id;\n        prev = top();\n        top() = this;\n    }\n    ~volt_cpp_kept_copy() { top() = prev; }\n};\n\n// p, when it points into a registered copy of E's (or just past its end): the same place in the\n// Volt memory it was made from\ntemplate <class E>\nstatic E *volt_cpp_moved(E *p) {\n    uintptr_t q = reinterpret_cast<uintptr_t>((const void *)p);\n    for (volt_cpp_copy_base *k = volt_cpp_copy_base::top(); p != nullptr && k != nullptr; k = k->prev) {\n        uintptr_t b = reinterpret_cast<uintptr_t>(k->b);\n        if (k->tag == &volt_cpp_tag<typename std::remove_cv<E>::type>::id && q >= b && q - b <= k->n) {\n            return (E *)((const char *)k->orig + (q - b));\n        }\n    }\n    return p;\n}\n\ntemplate <class T>\nstatic T *volt_cpp_rebased(T *p) { return volt_cpp_moved(p); }\ntemplate <class T>\nstatic T &volt_cpp_rebased(T &r) { return *volt_cpp_moved(&r); }\n#if VOLT_HOSTED && __cplusplus >= 201703L\ntemplate <class C, class Tr>\nstatic std::basic_string_view<C, Tr> volt_cpp_rebased(std::basic_string_view<C, Tr> v) { return std::basic_string_view<C, Tr>(volt_cpp_moved(v.data()), v.size()); }\n#endif\n\n// a C++ map's entries given to the Volt fn value at fp, one call each (a mutable std::map&'s, back\n// into the Volt map once the call returns: map_arg)\ntemplate <class M>\nstatic void volt_cpp_map_back(M &m, void *fp) {\n    volt_fnval f = *(volt_fnval *)fp;\n    for (typename M::iterator i = m.begin(); i != m.end(); ++i) {\n        volt_call<void, const typename M::key_type &, const typename M::mapped_type &>::run(f, i->first, i->second);\n    }\n}\n\n#if VOLT_HOSTED\n// a Volt fn value (at p) as a std::function\ntemplate <class R, class... A>\nstatic std::function<R(A...)> volt_cpp_fn(void *p) {\n    volt_fnval f = *(volt_fnval *)p;\n    return [f](A... a) -> R { return volt_call<R, A...>::run(f, std::forward<A>(a)...); };\n}\n\n// a std::function a field keeps: the closure's function (fv's) with the boxed closure as its env,\n// the box deleted by drop when the last copy goes\ntemplate <class S>\nstruct volt_owned_fn_of;\n\ntemplate <class R, class... A>\nstruct volt_owned_fn_of<R(A...)> {\n    static std::function<R(A...)> make(void *fv, void *box, void (*drop)(void *)) {\n        volt_fnval f = *(volt_fnval *)fv;\n        f.env = box;\n        std::shared_ptr<void> keep(box, drop);\n        return [f, keep](A... a) -> R { return volt_call<R, A...>::run(f, std::forward<A>(a)...); };\n    }\n    static std::function<R(A...)> lend(void *fv) {\n        volt_fnval f = *(volt_fnval *)fv;\n        return [f](A... a) -> R { return volt_call<R, A...>::run(f, std::forward<A>(a)...); };\n    }\n};\n\ntemplate <class S>\nstatic std::function<S> volt_cpp_owned_fn(void *fv, void *box, void (*drop)(void *)) {\n    return volt_owned_fn_of<S>::make(fv, box, drop);\n}\n\n// a std::function a by-value parameter takes (k: the Volt fn value's fn and env, then the closure\n// moved into a box and the Volt fn deleting it): owning the box (the env), or, with none (a fn\n// value), calling the fn value as it is (lent: good while the call is)\ntemplate <class S>\nstatic std::function<S> volt_cpp_kept_fn(void *k) {\n    void **p = (void **)k;\n    if (p[2]) {\n        return volt_owned_fn_of<S>::make(p, p[2], (void (*)(void *))p[3]);\n    }\n    return volt_owned_fn_of<S>::lend(p);\n}\n\n// a std::function C++ gave Volt (stdcxx::function), and its callable for one signature (sig: that\n// signature's tag)\ntemplate <class S>\nstruct volt_sig {\n    static char tag;\n};\n\ntemplate <class S>\nchar volt_sig<S>::tag = 0;\n\nstruct volt_fn_box {\n    const void *sig;\n    explicit volt_fn_box(const void *s) : sig(s) {}\n    virtual ~volt_fn_box() = default;\n};\n\ntemplate <class S>\nstruct volt_fn_holder : volt_fn_box {\n    std::function<S> f;\n    volt_fn_holder(std::function<S> g) : volt_fn_box(&volt_sig<S>::tag), f(std::move(g)) {}\n};\n\ntemplate <class S>\nstatic std::function<S> &volt_cpp_holder(void *p) {\n    volt_fn_box *b = (volt_fn_box *)p;\n    volt_fn_holder<S> *h = b && b->sig == &volt_sig<S>::tag ? static_cast<volt_fn_holder<S> *>(b) : nullptr;\n    if (!h) {\n        VOLT_CPP_DIE(\"a stdcxx::function called with another signature's arguments, or empty\");\n    }\n    return h->f;\n}\n#else\n// (no std::function: a functor holding the Volt fn value, which a template takes as its type)\ntemplate <class S>\nstruct volt_cpp_func;\ntemplate <class R, class... A>\nstruct volt_cpp_func<R(A...)> {\n    volt_fnval f;\n    R operator()(A... a) const { return volt_call<R, A...>::run(f, std::forward<A>(a)...); }\n};\ntemplate <class R, class... A>\nstatic volt_cpp_func<R(A...)> volt_cpp_fn(void *p) {\n    volt_cpp_func<R(A...)> g = {*(volt_fnval *)p};\n    return g;\n}\n#endif\n#endif\n\n\n// a handle's object for a by-value parameter: moved from when the handle owns it, copied when it\n// only borrows it (as_Base's: the object is something else's) and Volt found it copies (C: C++'s\n// is_copy_constructible says yes for a class whose copy doesn't compile)\nstruct volt_handle {\n    void *cpp;\n    bool borrowed;\n};\n\n#if __cplusplus >= 201103L\ntemplate <class T>\nstatic T volt_cpp_copy(T &o, std::true_type) {\n    return o;\n}\n\ntemplate <class T>\nstatic T volt_cpp_copy(T &, std::false_type) {\n    VOLT_CPP_DIE(\"a borrowed C++ object passed by value, and it can't be copied\");\n}\n#endif\n\ntemplate <class T, bool C>\nstatic T volt_cpp_take(void *h) {\n    volt_handle *v = (volt_handle *)h;\n    T &o = volt_cpp_obj<T>(v->cpp);\n#if __cplusplus >= 201103L\n    if (v->borrowed) {\n        return volt_cpp_copy(o, std::integral_constant<bool, C>());\n    }\n    return std::move(o);\n#else\n    return o; // no moves before C++11: copied either way\n#endif\n}\n\n// what needs RTTI: an object's dynamic type's name, a cast to a derived class (without RTTI they stop\n// the program, when called)\nVOLT_NORETURN static void volt_cpp_no_rtti(const char *what) {\n#if VOLT_HOSTED\n    std::fprintf(stderr, \"panic: %s needs RTTI, and the C++ was built without it (-fno-rtti)\\n\", what);\n    std::exit(101);\n#else\n    volt_rt_panic(\"this needs RTTI (and std's typeid), and the C++ was built without it\", what);\n#endif\n}\n\ntemplate <class D, class B>\nstatic D *volt_cpp_down(B *p) {\n#if VOLT_RTTI\n    return dynamic_cast<D *>(p);\n#else\n    volt_cpp_no_rtti(\"a cast to a derived class (as_)\");\n#endif\n}\n\n#if VOLT_HOSTED\nstatic inline std::string volt_cpp_demangle(const char *name);\n\ntemplate <class T>\nstatic std::string volt_cpp_type_name(const T &o) {\n#if VOLT_RTTI\n    return volt_cpp_demangle(typeid(o).name());\n#else\n    volt_cpp_no_rtti(\"cpp_type_name\");\n#endif\n}\n\n// a type's name as C++ writes it (typeid's, demangled where the C++ library can)\nstatic inline std::string volt_cpp_demangle(const char *name) {\n#if __has_include(<cxxabi.h>)\n    int status = 0;\n    char *d = abi::__cxa_demangle(name, 0, 0, &status);\n    if (d) {\n        std::string s = d;\n        VOLT_CPP_FREE(d);\n        return s;\n    }\n#endif\n    return name;\n}\n#else\ntemplate <class T>\nstatic const char *volt_cpp_type_name(const T &) {\n    volt_cpp_no_rtti(\"cpp_type_name\");\n}\n#endif\n\n// Volt's subclasses of C++ classes (derive): a type spelled anywhere\n#if __cplusplus >= 201103L\ntemplate <class T>\nusing volt_id = T;\n#endif\n\n#if __cplusplus >= 201103L\n// a range Volt loops over (for (x) in r): what begin(r) and end(r) give (end's may be a sentinel), and\n// *it++ by value\nnamespace volt_rng {\n#if VOLT_HOSTED\nusing std::begin;\nusing std::end;\n#else\ntemplate <class R>\nauto begin(R &r) -> decltype(r.begin()) {\n    return r.begin();\n}\ntemplate <class R>\nauto end(R &r) -> decltype(r.end()) {\n    return r.end();\n}\ntemplate <class T, size_t N>\nT *begin(T (&a)[N]) {\n    return a;\n}\ntemplate <class T, size_t N>\nT *end(T (&a)[N]) {\n    return a + N;\n}\n#endif\ntemplate <class R>\nauto b(R &r) -> decltype(begin(r)) {\n    return begin(r);\n}\ntemplate <class R>\nauto e(R &r) -> decltype(end(r)) {\n    return end(r);\n}\n}\ntemplate <class R>\nstruct volt_range_of {\n    typedef decltype(volt_rng::b(std::declval<R &>())) it;\n    typedef decltype(volt_rng::e(std::declval<R &>())) end;\n    typedef typename std::decay<decltype(*std::declval<it &>())>::type elem;\n};\n#else\n// before C++11 (no decltype or std::begin): R::iterator, or R::const_iterator for a const R, from\n// r.begin() and r.end(), and the element its value_type\ntemplate <class R>\nstruct volt_range_of {\n    typedef typename R::iterator it;\n    typedef typename R::iterator end;\n    typedef typename std::iterator_traits<it>::value_type elem;\n};\ntemplate <class R>\nstruct volt_range_of<const R> {\n    typedef typename R::const_iterator it;\n    typedef typename R::const_iterator end;\n    typedef typename std::iterator_traits<it>::value_type elem;\n};\nnamespace volt_rng {\ntemplate <class R>\ntypename volt_range_of<R>::it b(R &r) {\n    return r.begin();\n}\ntemplate <class R>\ntypename volt_range_of<R>::end e(R &r) {\n    return r.end();\n}\n}\n#endif\ntemplate <class R>\nstatic void volt_range_start(R &r, void *it, void *end) {\n    new (it) typename volt_range_of<R>::it(volt_rng::b(r));\n    new (end) typename volt_range_of<R>::end(volt_rng::e(r));\n}\ntemplate <class R>\nstatic bool volt_range_done(void *it, void *end) {\n    return *(typename volt_range_of<R>::it *)it == *(typename volt_range_of<R>::end *)end;\n}\ntemplate <class R>\nstatic typename volt_range_of<R>::elem volt_range_take(void *it) {\n    typename volt_range_of<R>::it &i = *(typename volt_range_of<R>::it *)it;\n    typename volt_range_of<R>::elem v = *i;\n    ++i;\n    return v;\n}\n// the same with the iterators on C++'s heap, for those Volt can't hold in its own words (not\n// trivially copyable or destructible, or aligned past 8): made by volt_range_open, freed by\n// volt_range_close\ntemplate <class R>\nstruct volt_range_box {\n    typename volt_range_of<R>::it i;\n    typename volt_range_of<R>::end e;\n    volt_range_box(R &r) : i(volt_rng::b(r)), e(volt_rng::e(r)) {}\n};\ntemplate <class R>\nstatic void *volt_range_open(R &r) {\n    return new volt_range_box<R>(r);\n}\ntemplate <class R>\nstatic bool volt_range_done_box(void *b) {\n    return ((volt_range_box<R> *)b)->i == ((volt_range_box<R> *)b)->e;\n}\ntemplate <class R>\nstatic typename volt_range_of<R>::elem volt_range_take_box(void *b) {\n    return volt_range_take<R>(&((volt_range_box<R> *)b)->i);\n}\ntemplate <class R>\nstatic void volt_range_close(void *b) {\n    delete (volt_range_box<R> *)b;\n}\n\n#if __cplusplus >= 201103L\n// a Volt tuple's field I, where C lays out a struct of the fields T...\ntemplate <size_t I, size_t At, class... T>\nstruct volt_field;\ntemplate <size_t At, class F, class... T>\nstruct volt_field<0, At, F, T...> {\n    static const size_t at = (At + alignof(F) - 1) / alignof(F) * alignof(F);\n    typedef F type;\n};\ntemplate <size_t I, size_t At, class F, class... T>\nstruct volt_field<I, At, F, T...> : volt_field<I - 1, (At + alignof(F) - 1) / alignof(F) * alignof(F) + sizeof(F), T...> {};\ntemplate <size_t I, class... T>\nstatic const typename volt_field<I, 0, T...>::type &volt_tuple_at(const void *p) {\n    return *(const typename volt_field<I, 0, T...>::type *)((const char *)p + volt_field<I, 0, T...>::at);\n}\n#else\n// ...and before C++11, a Volt tuple of two (a std::pair's)\ntemplate <size_t I, class A, class B>\nstruct volt_field;\ntemplate <class A, class B>\nstruct volt_field<0, A, B> {\n    static const size_t at = 0;\n    typedef A type;\n};\ntemplate <class A, class B>\nstruct volt_field<1, A, B> {\n    static const size_t at = (sizeof(A) + __alignof(B) - 1) / __alignof(B) * __alignof(B);\n    typedef B type;\n};\ntemplate <size_t I, class A, class B>\nstatic const typename volt_field<I, A, B>::type &volt_tuple_at(const void *p) {\n    return *(const typename volt_field<I, A, B>::type *)((const char *)p + volt_field<I, A, B>::at);\n}\n#endif\n#if VOLT_HOSTED && __cplusplus >= 201703L\n// a variant-like made from the Volt enum it reads as: its u32 tag, then the variant's value where C\n// puts the union of them\ntemplate <class... A>\nstruct volt_max_align {\n    static const size_t v = 1;\n};\ntemplate <class F, class... A>\nstruct volt_max_align<F, A...> {\n    static const size_t v = alignof(F) > volt_max_align<A...>::v ? alignof(F) : volt_max_align<A...>::v;\n};\ntemplate <class X, size_t I, size_t Off, class... A>\nstruct volt_alt_in {\n    static X make(const char *, uint32_t) { volt_cpp_throw(\"a Volt enum's tag names no variant\"); }\n};\ntemplate <class X, size_t I, size_t Off, class F, class... A>\nstruct volt_alt_in<X, I, Off, F, A...> {\n    static X make(const char *p, uint32_t tag) {\n        if (tag == I) {\n            return X(std::in_place_index<I>, *(const F *)(p + Off));\n        }\n        return volt_alt_in<X, I + 1, Off, A...>::make(p, tag);\n    }\n};\ntemplate <class X, class... A>\nstatic X volt_variant_in(const void *p) {\n    const size_t al = volt_max_align<A...>::v;\n    return volt_alt_in<X, 0, (sizeof(uint32_t) + al - 1) / al * al, A...>::make((const char *)p, *(const uint32_t *)p);\n}\n#endif\n\n// a reference result: the address of what it refers to (operator& or not), for a borrowed handle\ntemplate <class T>\nstatic void *volt_cpp_addr(const T &r) {\n    return (void *)&reinterpret_cast<const volatile char &>(r);\n}\n\n// a T* parameter from a Volt H* (null, or the handle's object)\ntemplate <class T>\nstatic T *volt_cpp_ptr(void *h) {\n    return h ? (T *)((volt_handle *)h)->cpp : 0;\n}\n\n#if __cplusplus >= 201103L\ntemplate <class T>\nstatic T *volt_cpp_clone(T *p, std::true_type) {\n    return volt_cpp_new_ok(new T(*p));\n}\n\ntemplate <class T>\nstatic T *volt_cpp_clone(T *, std::false_type) {\n    VOLT_CPP_DIE(\"a borrowed C++ object handed over to be owned, and it can't be copied\");\n}\n\n// a std::unique_ptr parameter's object: the handle's, which it no longer owns (its delete does\n// nothing), or a copy of a borrowed one's\ntemplate <class T, bool C>\nstatic T *volt_cpp_release(void *h) {\n    volt_handle *v = (volt_handle *)h;\n    T *p = &volt_cpp_obj<T>(v->cpp);\n    if (v->borrowed) {\n        return volt_cpp_clone(p, std::integral_constant<bool, C>());\n    }\n    v->cpp = 0;\n    return p;\n}\n#endif\n";
+val CPP_PRELUDE: str = "\n// a symbol as an asm label spells it (with the platform's leading underscore, on Mach-O)\n#define VOLT_CPP_S2(x) #x\n#define VOLT_CPP_S(x) VOLT_CPP_S2(x)\n\n// p, made by plain new for a handle below C++17: it can't be aligned past what new aligns\n// (two pointers' worth), so one that is doesn't compile\ntemplate <bool B>\nstruct volt_cpp_needs_cxx17_aligned_new;\ntemplate <>\nstruct volt_cpp_needs_cxx17_aligned_new<true> {};\ntemplate <class T>\nstatic T *volt_cpp_new_ok(T *p) {\n    (void)sizeof(volt_cpp_needs_cxx17_aligned_new<(__cplusplus >= 201703L || __alignof(T) <= 2 * sizeof(void *))>);\n    return p;\n}\n\n// T as one name (pick_twin's types: const T & stays a const T when T is a pointer)\ntemplate <class T>\nstruct volt_cpp_id {\n    typedef T type;\n};\n// a pointer read as C++ wants it, a T& or a T* (a per-use call with both in its parameters)\ntemplate <class T>\nstruct volt_cpp_either {\n    T *p;\n    operator T &() const { return *p; }\n    operator T *() const { return p; }\n};\ntemplate <class T>\nvolt_cpp_either<T> volt_either(T *p) {\n    volt_cpp_either<T> e = {p};\n    return e;\n}\n\n// f16, f128 and i128 as cpp_mirror's layout check spells them: the type the C backend's prelude\n// picks where the compiler has one, else Volt's bytes (nothing to check against)\n#if defined(__SIZEOF_INT128__)\n__extension__ typedef __int128 volt_c_i128;\n#else\ntypedef struct __attribute__((aligned(16))) { unsigned char b[16]; } volt_c_i128;\n#endif\n#if defined(__FLT16_MAX__)\n__extension__ typedef _Float16 volt_c_f16;\n#else\ntypedef struct __attribute__((aligned(2))) { unsigned char b[2]; } volt_c_f16;\n#endif\n#if defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113\n__extension__ typedef long double volt_c_f128;\n#elif defined(__SIZEOF_FLOAT128__)\n__extension__ typedef __float128 volt_c_f128;\n#else\ntypedef struct __attribute__((aligned(16))) { unsigned char b[16]; } volt_c_f128;\n#endif\n\n// an exception that reaches Volt stops the program, like a panic (volt_rt_panic is declared in\n// CPP_UNIT_HEAD: clang wants [[noreturn]] on a function's first declaration only)\nVOLT_NORETURN static void volt_cpp_throw(const char *what) {\n#if VOLT_HOSTED\n    std::fprintf(stderr, \"panic: C++ exception: %s\\n\", what);\n    std::exit(101);\n#else\n    volt_rt_panic(what, \"a C++ exception\");\n#endif\n}\n\n// a Volt value (a number, a pointer) in a call worked out per use: an rvalue in any standard, as\n// the call's probe has it, so a T& parameter doesn't take it (and change only a copy)\ntemplate <class T>\nstatic T volt_cpp_val(const T &v) {\n    return v;\n}\n\n// the object behind a handle (Volt holds a class that isn't trivially copyable by pointer)\ntemplate <class T>\nstatic T &volt_cpp_obj(void *p) {\n    if (!p) {\n#if VOLT_HOSTED\n        VOLT_CPP_DIE(\"a C++ object Volt holds by handle was never made (its handle is empty)\");\n#else\n        volt_rt_panic(\"a C++ object Volt holds by handle was never made (its handle is empty)\", \"a C++ call\");\n#endif\n    }\n    return *(T *)p;\n}\n\n// an object as const (a const method's overload, picked by the alias Volt names it with)\ntemplate <class T>\nstatic const T &volt_cpp_const(const T &x) {\n    return x;\n}\n\n#if __cplusplus >= 201103L\n// ...as a const rvalue (a const && method's; the temporary lives to the end of the call's statement)\ntemplate <class T>\nstatic const T &&volt_cpp_const_rv(const T &x) {\n    return static_cast<const T &&>(x);\n}\n#endif\n\n// C++ exceptions and Volt. Every wrapper catches what its call throws (volt_cpp_caught): in a try_\n// form's call (catch mode: kinds, the import's function numbering exceptions) it records which and\n// returns a zero value, the try_ form returning the error; inside a call C++ made into Volt (jump:\n// that call's, volt_cpp_enter) it keeps the exception (pending) and, once out of its catch, jumps\n// back there, and C++ gets it rethrown with its own type (the Volt frames between are left, their\n// deletes not run); otherwise it stops the program, like a panic. One state for all of a program's\n// C++ units, whatever their standards\n#if VOLT_CATCHING\nstruct volt_cpp_state {\n    int (*kinds)();\n    int kind;\n    void *jump;    // a std::jmp_buf\n    void *pending; // a std::exception_ptr\n};\nextern \"C\" {\n__attribute__((weak)) __thread volt_cpp_state volt_cpp_st = {0, 0, 0, 0};\n}\n\ntemplate <class T>\nstatic T volt_cpp_zero() {\n    return T();\n}\n\nstatic void volt_cpp_caught() {\n    if (volt_cpp_st.kinds) {\n        if (!volt_cpp_st.kind) {\n            volt_cpp_st.kind = volt_cpp_st.kinds();\n        }\n        return;\n    }\n#if __cplusplus >= 201103L\n    if (volt_cpp_st.jump) {\n        if (!volt_cpp_st.pending) {\n            volt_cpp_st.pending = new std::exception_ptr(std::current_exception());\n        }\n        return;\n    }\n#endif\n    VOLT_TRY {\n        throw;\n    } catch (const std::exception &e) {\n        volt_cpp_throw(e.what());\n    } catch (...) {\n        volt_cpp_throw(\"an exception that isn't a std::exception\");\n    }\n}\n\nstatic void volt_cpp_after() {\n#if __cplusplus >= 201103L\n    if (volt_cpp_st.pending && volt_cpp_st.jump) {\n        std::longjmp(*(std::jmp_buf *)volt_cpp_st.jump, 1);\n    }\n#endif\n}\n\n// a try_ form: catch mode on (the mode it was in comes back to be put back, with the exception the\n// scope around it caught: volt_cpp_catch_kind before), then which exception its call threw (0: none)\nstatic int volt_cpp_catch_kind() {\n    return volt_cpp_st.kind;\n}\n\n// what the exception a try_ form caught said (a kinds function sets it)\nstatic VOLT_TLS std::string volt_cpp_last;\n\n// what the scope around a try_ form had caught, its text kept while the form's own call runs (the\n// kind comes back from the caller: volt_cpp_catch_kind before begin)\nstruct volt_cpp_scope {\n    int (*kinds)();\n    std::string last;\n};\n\nstatic void *volt_cpp_catch_begin(int (*kinds)()) {\n    void *prev = (void *)volt_cpp_st.kinds;\n    if (volt_cpp_st.kind) {\n        volt_cpp_scope *s = new volt_cpp_scope;\n        s->kinds = volt_cpp_st.kinds;\n        s->last = volt_cpp_last;\n        prev = s;\n    }\n    volt_cpp_st.kinds = kinds;\n    volt_cpp_st.kind = 0;\n    return prev;\n}\n\nstatic int volt_cpp_catch_end(void *prev, int outer) {\n    int k = volt_cpp_st.kind;\n    if (outer) {\n        volt_cpp_scope *s = (volt_cpp_scope *)prev;\n        volt_cpp_st.kinds = s->kinds;\n        volt_cpp_last = s->last;\n        delete s;\n    } else {\n        volt_cpp_st.kinds = (int (*)())prev;\n    }\n    volt_cpp_st.kind = outer;\n    return k;\n}\n\n// an object the Volt fn's statements made for the call (a std::map's copy), unless one of them\n// threw in a try_ form's call (catch mode keeps the first exception): then C++ isn't called with\n// part of it\ntemplate <class T>\nstatic T &volt_cpp_made(T &x) {\n    if (volt_cpp_st.kind) {\n        throw 0;\n    }\n    return x;\n}\n\n#if __cplusplus >= 201103L\n// C++ calling Volt (f): where an exception thrown in a C++ call the Volt code makes comes back to,\n// to be rethrown here\ntemplate <class R>\nstruct volt_cpp_leave {\n    template <class F>\n    static R run(F &f, const volt_cpp_state &saved) {\n        R r = f();\n        volt_cpp_st = saved;\n        return r;\n    }\n};\n\ntemplate <>\nstruct volt_cpp_leave<void> {\n    template <class F>\n    static void run(F &f, const volt_cpp_state &saved) {\n        f();\n        volt_cpp_st = saved;\n    }\n};\n\ntemplate <class F>\nstatic auto volt_cpp_enter(F f) -> decltype(f()) {\n    std::jmp_buf jb;\n    const volt_cpp_state saved = volt_cpp_st;\n    if (setjmp(jb) != 0) {\n        std::exception_ptr *p = (std::exception_ptr *)volt_cpp_st.pending;\n        volt_cpp_st = saved;\n        std::exception_ptr e = *p;\n        delete p;\n        std::rethrow_exception(e);\n    }\n    volt_cpp_st.kinds = 0;\n    volt_cpp_st.kind = 0;\n    volt_cpp_st.jump = &jb;\n    volt_cpp_st.pending = 0;\n    return volt_cpp_leave<decltype(f())>::run(f, saved);\n}\n#endif\n#else\n// nothing to catch (built with -fno-exceptions, or std has no std::exception to catch by): a\n// wrapper's call runs as it is, and an exception, where one can happen, stops the program as C++\n// would; the try_ forms always succeed\nstruct volt_cpp_state {\n    int (*kinds)();\n    int kind;\n    void *jump;\n    void *pending;\n};\nextern \"C\" {\n__attribute__((weak)) __thread volt_cpp_state volt_cpp_st = {0, 0, 0, 0};\n}\ntemplate <class T>\nstatic T volt_cpp_zero() {\n    return T();\n}\nstatic void volt_cpp_caught() {}\nstatic void volt_cpp_after() {}\nstatic int volt_cpp_catch_kind() {\n    return 0;\n}\nstatic void *volt_cpp_catch_begin(int (*kinds)()) {\n    (void)kinds;\n    return 0;\n}\nstatic int volt_cpp_catch_end(void *prev, int outer) {\n    (void)prev;\n    (void)outer;\n    return 0;\n}\ntemplate <class T>\nstatic T &volt_cpp_made(T &x) {\n    return x;\n}\n#if __cplusplus >= 201103L\ntemplate <class F>\nstatic auto volt_cpp_enter(F f) -> decltype(f()) {\n    return f();\n}\n#endif\n#endif\n\n// Volt's str and T[..]\nstruct volt_str {\n    const unsigned char *ptr;\n    size_t len;\n};\n\ntemplate <class T>\nstruct volt_slice {\n    T *ptr;\n    size_t len;\n    // to a slice of an integer the same size (long and long long are both 64 bits where int64_t is\n    // long long: macOS)\n#if __cplusplus >= 201103L\n    template <class U>\n    explicit operator volt_slice<U>() const {\n        volt_slice<U> s = {(U *)ptr, len};\n        return s;\n    }\n#endif\n};\n\n// a std::vector V from a Volt slice, each level of a nested one made in turn (a T[..][..]'s element\n// is a slice); the innermost level's elements copied as a flat one's are\ntemplate <class V, class E>\nstatic V volt_cpp_vec(volt_slice<E> s) {\n    return V(s.ptr, s.ptr + s.len);\n}\n\ntemplate <class V, class E>\nstatic V volt_cpp_vec(volt_slice<volt_slice<E> > s) {\n    V v;\n    v.reserve(s.len);\n    for (size_t i = 0; i < s.len; i++) {\n        v.push_back(volt_cpp_vec<typename V::value_type>(s.ptr[i]));\n    }\n    return v;\n}\n\n// a std::vector V of a class Volt holds by handle from its objects' addresses (a Volt slice of\n// handles' cpp): each object copied\ntemplate <class V>\nstatic V volt_cpp_vec_objs(volt_slice<void *> s) {\n    V v;\n    v.reserve(s.len);\n    for (size_t i = 0; i < s.len; i++) {\n        v.push_back(*(const typename V::value_type *)s.ptr[i]);\n    }\n    return v;\n}\n\n// a std::vector V of std::strings from a Volt str[..]: each made from its text\ntemplate <class V>\nstatic V volt_cpp_vec_strs(volt_slice<volt_str> s) {\n    V v;\n    v.reserve(s.len);\n    for (size_t i = 0; i < s.len; i++) {\n        v.push_back(typename V::value_type((const char *)s.ptr[i].ptr, s.ptr[i].len));\n    }\n    return v;\n}\n\n// text copied out of C++, in memory the Volt side frees (std::free); and a view's bytes\nstatic inline volt_str volt_cpp_dup(const char *s, size_t n) {\n    unsigned char *p = (unsigned char *)VOLT_CPP_MALLOC(n ? n : 1);\n    if (!p) {\n        volt_cpp_throw(\"out of memory\");\n    }\n    VOLT_CPP_MEMCPY(p, s, n);\n    volt_str r = {p, n};\n    return r;\n}\n\nstatic inline volt_str volt_cpp_view(const char *s, size_t n) {\n    volt_str r = {(const unsigned char *)s, n};\n    return r;\n}\n\n#if VOLT_HOSTED && __cplusplus >= 201703L\nstatic inline volt_str volt_cpp_dup(std::string_view s) {\n    return volt_cpp_dup(s.data(), s.size());\n}\n\nstatic inline volt_str volt_cpp_view(std::string_view s) {\n    return volt_cpp_view(s.data(), s.size());\n}\n#elif VOLT_HOSTED\nstatic inline volt_str volt_cpp_dup(const std::string &s) {\n    return volt_cpp_dup(s.data(), s.size());\n}\n\nstatic inline volt_str volt_cpp_dup(const char *s) {\n    return volt_cpp_dup(s, VOLT_CPP_STRLEN(s));\n}\n\nstatic inline volt_str volt_cpp_view(const std::string &s) {\n    return volt_cpp_view(s.data(), s.size());\n}\n\nstatic inline volt_str volt_cpp_view(const char *s) {\n    return volt_cpp_view(s, VOLT_CPP_STRLEN(s));\n}\n#else\nstatic inline volt_str volt_cpp_dup(const char *s) {\n    return volt_cpp_dup(s, VOLT_CPP_STRLEN(s));\n}\n\nstatic inline volt_str volt_cpp_view(const char *s) {\n    return volt_cpp_view(s, VOLT_CPP_STRLEN(s));\n}\n#endif\n\n#if VOLT_HOSTED\n// a std::vector of a class Volt holds by handle given back: each element moved (copied before C++11)\n// into an object of its own, their addresses copied out (the Volt side makes owning handles)\ntemplate <class T>\nstatic volt_slice<void *> volt_cpp_new_each(std::vector<T> v) {\n    void **p = (void **)VOLT_CPP_MALLOC(sizeof(void *) * (v.size() ? v.size() : 1));\n    if (!p) {\n        volt_cpp_throw(\"out of memory\");\n    }\n    for (size_t i = 0; i < v.size(); i++) {\n#if __cplusplus >= 201103L\n        p[i] = (void *)new T(std::move(v[i]));\n#else\n        p[i] = (void *)new T(v[i]);\n#endif\n    }\n    volt_slice<void *> r = {p, v.size()};\n    return r;\n}\n\n// a std::vector's elements copied out the same way\ntemplate <class T>\nstatic volt_slice<T> volt_cpp_dup_vec(const std::vector<T> &v) {\n#if __cplusplus >= 201103L\n    static_assert(std::is_trivially_copyable<T>::value, \"Volt copies out a std::vector of plain values\");\n#endif\n    T *p = (T *)VOLT_CPP_MALLOC(sizeof(T) * (v.size() ? v.size() : 1));\n    if (!p) {\n        volt_cpp_throw(\"out of memory\");\n    }\n    std::copy(v.begin(), v.end(), p);\n    volt_slice<T> r = {p, v.size()};\n    return r;\n}\n\n#endif\n\n// the types Volt reads by what they can do (form_of in voltc): an optional-like's value, a\n// contiguous one's elements (viewed where they are, or copied out into memory the Volt side frees),\n// a fixed-size one's, a tuple-like's and a variant-like's, into the Volt side's locals; and an\n// optional-like, contiguous or fixed-size one made from Volt's\ntemplate <class O, class T>\nstatic bool volt_cpp_opt_out(const O &o, T &out) {\n    if (!(o ? true : false)) {\n        return false;\n    }\n    out = (T)(*o);\n    return true;\n}\n\ntemplate <class T>\nstruct volt_opt {\n    T v;\n    bool has;\n};\n\ntemplate <class O, class T>\nstatic O volt_cpp_opt_in(const void *p) {\n    const volt_opt<T> *o = (const volt_opt<T> *)p;\n    if (o->has) {\n        return O(o->v);\n    }\n    return O();\n}\n\ntemplate <class C>\nstruct volt_seq {\n    const C &c;\n    bool dup;\n    template <class T>\n    operator volt_slice<T>() const {\n        size_t n = c.size();\n        T *p = (T *)c.data();\n        if (dup) {\n            p = (T *)VOLT_CPP_MALLOC(sizeof(T) * (n ? n : 1));\n            if (!p) {\n                volt_cpp_throw(\"out of memory\");\n            }\n            for (size_t i = 0; i < n; i++) {\n                p[i] = (T)c.data()[i];\n            }\n        }\n        volt_slice<T> r = {p, n};\n        return r;\n    }\n    operator volt_str() const {\n        if (dup) {\n            return volt_cpp_dup((const char *)c.data(), c.size());\n        }\n        return volt_cpp_view((const char *)c.data(), c.size());\n    }\n};\n\ntemplate <class C>\nstatic volt_seq<C> volt_cpp_seq_view(const C &c) {\n    volt_seq<C> s = {c, false};\n    return s;\n}\n\ntemplate <class C>\nstatic volt_seq<C> volt_cpp_seq_dup(const C &c) {\n    volt_seq<C> s = {c, true};\n    return s;\n}\n\ntemplate <class C>\nstatic void volt_cpp_copy_out(const C &c, void *out) {\n    VOLT_CPP_MEMCPY(out, (const void *)c.data(), sizeof(*c.data()) * c.size());\n}\n\ntemplate <class C>\nstatic C volt_cpp_copy_in(const void *p) {\n    C c;\n    VOLT_CPP_MEMCPY((void *)c.data(), p, sizeof(*c.data()) * c.size());\n    return c;\n}\n\n#if VOLT_HOSTED && __cplusplus >= 201103L\ntemplate <size_t I, class P>\nstatic void volt_cpp_get(const P &) {}\n\ntemplate <size_t I, class P, class T, class... R>\nstatic void volt_cpp_get(const P &p, T &out, R &... rest) {\n    using std::get;\n    out = (T)(get<I>(p));\n    volt_cpp_get<I + 1>(p, rest...);\n}\n\ntemplate <size_t I, class V>\nstatic void volt_cpp_alt(const V &, size_t) {}\n\ntemplate <size_t I, class V, class T, class... R>\nstatic void volt_cpp_alt(const V &v, size_t i, T &out, R &... rest) {\n    using std::get;\n    if (i == I) {\n        out = (T)(get<I>(v));\n    } else {\n        volt_cpp_alt<I + 1>(v, i, rest...);\n    }\n}\n\ntemplate <class V, class... T>\nstatic size_t volt_cpp_variant_out(const V &v, T &... out) {\n    size_t i = v.index();\n    if (i >= sizeof...(T)) {\n        volt_cpp_throw(\"a variant with no value (valueless by exception)\");\n    }\n    volt_cpp_alt<0>(v, i, out...);\n    return i;\n}\n#elif VOLT_HOSTED\n// before C++11 the tuple-like is a std::pair (form_of in voltc): its two parts\ntemplate <size_t I, class P, class A, class B>\nstatic void volt_cpp_get(const P &p, A &a, B &b) {\n    a = (A)(p.first);\n    b = (B)(p.second);\n}\n#endif\n\n#if __cplusplus >= 201103L\n// std::function and Volt: a Volt fn(...) value is its function (taking the env first) and its env;\n// what a Volt function takes and gives for a C++ type (text as volt_str, an enum as its integer)\nstruct volt_fnval {\n    void *fn;\n    void *env;\n};\n\ntemplate <class T, class = void>\nstruct volt_abi {\n    typedef T type;\n    static T in(T v) { return v; }\n    static T out(T v) { return v; }\n};\n\ntemplate <class T>\nstruct volt_abi<T, typename std::enable_if<std::is_enum<T>::value>::type> {\n    typedef typename std::underlying_type<T>::type type;\n    static type in(T v) { return (type)v; }\n    static T out(type v) { return (T)v; }\n};\n\n// a class Volt holds by handle (one that isn't trivially copyable): its object's address, which the\n// Volt fn's adapter makes a borrowed handle\ntemplate <class T>\nstruct volt_abi<T, typename std::enable_if<std::is_class<T>::value && !std::is_trivially_copyable<T>::value>::type> {\n    typedef void *type;\n    static void *in(const T &v) { return (void *)&reinterpret_cast<const volatile char &>(v); }\n};\n\n#if VOLT_HOSTED && __cplusplus >= 201703L\ntemplate <>\nstruct volt_abi<std::string_view> {\n    typedef volt_str type;\n    static volt_str in(std::string_view s) { return volt_cpp_view(s); }\n};\n#endif\n\n#if VOLT_HOSTED\ntemplate <>\nstruct volt_abi<std::string> {\n    typedef volt_str type;\n    static volt_str in(const std::string &s) { return volt_cpp_view(s); }\n};\n#endif\n\n// what a Volt function takes for a parameter of type A: volt_abi's for its value, but a non-const\n// T& of a number, enum, pointer or class Volt lays out is its address (a Volt T&), and a\n// std::string& its address too (the Volt fn's adapter copies it into a Volt std::string and back)\ntemplate <class A, class = void>\nstruct volt_arg : volt_abi<typename std::decay<A>::type> {};\n\ntemplate <class T>\nstruct volt_arg<T &, typename std::enable_if<!std::is_const<T>::value && !(std::is_class<T>::value && !std::is_trivially_copyable<T>::value)>::type> {\n    typedef T *type;\n    static T *in(T &v) { return &v; }\n};\n\n#if VOLT_HOSTED\ntemplate <>\nstruct volt_arg<std::string &> {\n    typedef void *type;\n    static void *in(std::string &s) { return (void *)&s; }\n};\n#endif\n\n// a call of the Volt fn f, giving R (or nothing); O: R is a class Volt holds by handle, which the\n// Volt fn's adapter makes in C++'s storage (its last argument)\ntemplate <class R, bool O, class... A>\nstruct volt_call_as {\n    static R run(volt_fnval f, A... a) {\n        typedef typename volt_abi<R>::type (*Fn)(void *, typename volt_arg<A>::type...);\n        return volt_abi<R>::out(volt_cpp_enter([&]() { return ((Fn)f.fn)(f.env, volt_arg<A>::in(std::forward<A>(a))...); }));\n    }\n};\n\ntemplate <class R, class... A>\nstruct volt_call_as<R, true, A...> {\n    static R run(volt_fnval f, A... a) {\n        typedef void (*Fn)(void *, typename volt_arg<A>::type..., void *);\n        alignas(R) unsigned char buf[sizeof(R)];\n        volt_cpp_enter([&]() { ((Fn)f.fn)(f.env, volt_arg<A>::in(std::forward<A>(a))..., (void *)buf); });\n        R *p = (R *)buf;\n        R r(std::move(*p));\n        p->~R();\n        return r;\n    }\n};\n\ntemplate <class R, class... A>\nstruct volt_call {\n    static R run(volt_fnval f, A... a) { return volt_call_as<R, std::is_class<R>::value && !std::is_trivially_copyable<R>::value, A...>::run(f, std::forward<A>(a)...); }\n};\n\ntemplate <class... A>\nstruct volt_call<void, A...> {\n    static void run(volt_fnval f, A... a) {\n        volt_cpp_enter([&]() { ((void (*)(void *, typename volt_arg<A>::type...))f.fn)(f.env, volt_arg<A>::in(std::forward<A>(a))...); });\n    }\n};\n\n// a function C++ can call for the Volt fn F (a thunk: volt_call passes it C++'s arguments), for a\n// function pointer type R (*)(A...) a cast of a Volt fn can't be (a class Volt holds by handle in it)\ntemplate <class S, class T, T *F>\nstruct volt_thunk_of;\n\ntemplate <class R, class... A, class T, T *F>\nstruct volt_thunk_of<R(A...), T, F> {\n    static R call(A... a) { return volt_call<R, A...>::run(volt_fnval{(void *)F, nullptr}, std::forward<A>(a)...); }\n};\n\n// a copy of Volt memory made for a call (a std::string of a str, a std::vector of a slice), with the\n// same bytes: registered while the call's full expression lasts, so a result pointing into it can\n// point at the same place in the Volt memory instead (volt_cpp_rebased)\ntemplate <class E>\nstruct volt_cpp_tag {\n    static char id;\n};\ntemplate <class E>\nchar volt_cpp_tag<E>::id;\n\nstruct volt_cpp_copy_base {\n    const char *b;\n    size_t n;\n    const void *orig;\n    const void *tag;\n    volt_cpp_copy_base *prev;\n    static volt_cpp_copy_base *&top() {\n        static thread_local volt_cpp_copy_base *t = nullptr;\n        return t;\n    }\n};\n\ntemplate <class C, class E>\nstruct volt_cpp_kept_copy : volt_cpp_copy_base {\n    C c;\n    volt_cpp_kept_copy(C &&x, const void *o) : c(std::move(x)) {\n        b = (const char *)c.data();\n        n = c.size() * sizeof(E);\n        orig = o;\n        tag = &volt_cpp_tag<E>::id;\n        prev = top();\n        top() = this;\n    }\n    ~volt_cpp_kept_copy() { top() = prev; }\n};\n\n// p, when it points into a registered copy of E's (or just past its end): the same place in the\n// Volt memory it was made from\ntemplate <class E>\nstatic E *volt_cpp_moved(E *p) {\n    uintptr_t q = reinterpret_cast<uintptr_t>((const void *)p);\n    for (volt_cpp_copy_base *k = volt_cpp_copy_base::top(); p != nullptr && k != nullptr; k = k->prev) {\n        uintptr_t b = reinterpret_cast<uintptr_t>(k->b);\n        if (k->tag == &volt_cpp_tag<typename std::remove_cv<E>::type>::id && q >= b && q - b <= k->n) {\n            return (E *)((const char *)k->orig + (q - b));\n        }\n    }\n    return p;\n}\n\ntemplate <class T>\nstatic T *volt_cpp_rebased(T *p) { return volt_cpp_moved(p); }\ntemplate <class T>\nstatic T &volt_cpp_rebased(T &r) { return *volt_cpp_moved(&r); }\n#if VOLT_HOSTED && __cplusplus >= 201703L\ntemplate <class C, class Tr>\nstatic std::basic_string_view<C, Tr> volt_cpp_rebased(std::basic_string_view<C, Tr> v) { return std::basic_string_view<C, Tr>(volt_cpp_moved(v.data()), v.size()); }\n#endif\n\n// a C++ map's entries given to the Volt fn value at fp, one call each (a mutable std::map&'s, back\n// into the Volt map once the call returns: map_arg)\ntemplate <class M>\nstatic void volt_cpp_map_back(M &m, void *fp) {\n    volt_fnval f = *(volt_fnval *)fp;\n    for (typename M::iterator i = m.begin(); i != m.end(); ++i) {\n        volt_call<void, const typename M::key_type &, const typename M::mapped_type &>::run(f, i->first, i->second);\n    }\n}\n\n#if VOLT_HOSTED\n// a Volt fn value (at p) as a std::function\ntemplate <class R, class... A>\nstatic std::function<R(A...)> volt_cpp_fn(void *p) {\n    volt_fnval f = *(volt_fnval *)p;\n    return [f](A... a) -> R { return volt_call<R, A...>::run(f, std::forward<A>(a)...); };\n}\n\n// a std::function a field keeps: the closure's function (fv's) with the boxed closure as its env,\n// the box deleted by drop when the last copy goes\ntemplate <class S>\nstruct volt_owned_fn_of;\n\ntemplate <class R, class... A>\nstruct volt_owned_fn_of<R(A...)> {\n    static std::function<R(A...)> make(void *fv, void *box, void (*drop)(void *)) {\n        volt_fnval f = *(volt_fnval *)fv;\n        f.env = box;\n        std::shared_ptr<void> keep(box, drop);\n        return [f, keep](A... a) -> R { return volt_call<R, A...>::run(f, std::forward<A>(a)...); };\n    }\n    static std::function<R(A...)> lend(void *fv) {\n        volt_fnval f = *(volt_fnval *)fv;\n        return [f](A... a) -> R { return volt_call<R, A...>::run(f, std::forward<A>(a)...); };\n    }\n};\n\ntemplate <class S>\nstatic std::function<S> volt_cpp_owned_fn(void *fv, void *box, void (*drop)(void *)) {\n    return volt_owned_fn_of<S>::make(fv, box, drop);\n}\n\n// a std::function a by-value parameter takes (k: the Volt fn value's fn and env, then the closure\n// moved into a box and the Volt fn deleting it): owning the box (the env), or, with none (a fn\n// value), calling the fn value as it is (lent: good while the call is)\ntemplate <class S>\nstatic std::function<S> volt_cpp_kept_fn(void *k) {\n    void **p = (void **)k;\n    if (p[2]) {\n        return volt_owned_fn_of<S>::make(p, p[2], (void (*)(void *))p[3]);\n    }\n    return volt_owned_fn_of<S>::lend(p);\n}\n\n// a std::function C++ gave Volt (stdcxx::function), and its callable for one signature (sig: that\n// signature's tag)\ntemplate <class S>\nstruct volt_sig {\n    static char tag;\n};\n\ntemplate <class S>\nchar volt_sig<S>::tag = 0;\n\nstruct volt_fn_box {\n    const void *sig;\n    explicit volt_fn_box(const void *s) : sig(s) {}\n    virtual ~volt_fn_box() = default;\n};\n\ntemplate <class S>\nstruct volt_fn_holder : volt_fn_box {\n    std::function<S> f;\n    volt_fn_holder(std::function<S> g) : volt_fn_box(&volt_sig<S>::tag), f(std::move(g)) {}\n};\n\ntemplate <class S>\nstatic std::function<S> &volt_cpp_holder(void *p) {\n    volt_fn_box *b = (volt_fn_box *)p;\n    volt_fn_holder<S> *h = b && b->sig == &volt_sig<S>::tag ? static_cast<volt_fn_holder<S> *>(b) : nullptr;\n    if (!h) {\n        VOLT_CPP_DIE(\"a stdcxx::function called with another signature's arguments, or empty\");\n    }\n    return h->f;\n}\n#else\n// (no std::function: a functor holding the Volt fn value, which a template takes as its type)\ntemplate <class S>\nstruct volt_cpp_func;\ntemplate <class R, class... A>\nstruct volt_cpp_func<R(A...)> {\n    volt_fnval f;\n    R operator()(A... a) const { return volt_call<R, A...>::run(f, std::forward<A>(a)...); }\n};\ntemplate <class R, class... A>\nstatic volt_cpp_func<R(A...)> volt_cpp_fn(void *p) {\n    volt_cpp_func<R(A...)> g = {*(volt_fnval *)p};\n    return g;\n}\n#endif\n#endif\n\n\n// a handle's object for a by-value parameter: moved from when the handle owns it, copied when it\n// only borrows it (as_Base's: the object is something else's) and Volt found it copies (C: C++'s\n// is_copy_constructible says yes for a class whose copy doesn't compile)\nstruct volt_handle {\n    void *cpp;\n    bool borrowed;\n};\n\n#if __cplusplus >= 201103L\ntemplate <class T>\nstatic T volt_cpp_copy(T &o, std::true_type) {\n    return o;\n}\n\ntemplate <class T>\nstatic T volt_cpp_copy(T &, std::false_type) {\n    VOLT_CPP_DIE(\"a borrowed C++ object passed by value, and it can't be copied\");\n}\n#endif\n\ntemplate <class T, bool C>\nstatic T volt_cpp_take(void *h) {\n    volt_handle *v = (volt_handle *)h;\n    T &o = volt_cpp_obj<T>(v->cpp);\n#if __cplusplus >= 201103L\n    if (v->borrowed) {\n        return volt_cpp_copy(o, std::integral_constant<bool, C>());\n    }\n    return std::move(o);\n#else\n    return o; // no moves before C++11: copied either way\n#endif\n}\n\n// what needs RTTI: an object's dynamic type's name, a cast to a derived class (without RTTI they stop\n// the program, when called)\nVOLT_NORETURN static void volt_cpp_no_rtti(const char *what) {\n#if VOLT_HOSTED\n    std::fprintf(stderr, \"panic: %s needs RTTI, and the C++ was built without it (-fno-rtti)\\n\", what);\n    std::exit(101);\n#else\n    volt_rt_panic(\"this needs RTTI (and std's typeid), and the C++ was built without it\", what);\n#endif\n}\n\ntemplate <class D, class B>\nstatic D *volt_cpp_down(B *p) {\n#if VOLT_RTTI\n    return dynamic_cast<D *>(p);\n#else\n    volt_cpp_no_rtti(\"a cast to a derived class (as_)\");\n#endif\n}\n\n#if VOLT_HOSTED\nstatic inline std::string volt_cpp_demangle(const char *name);\n\ntemplate <class T>\nstatic std::string volt_cpp_type_name(const T &o) {\n#if VOLT_RTTI\n    return volt_cpp_demangle(typeid(o).name());\n#else\n    volt_cpp_no_rtti(\"cpp_type_name\");\n#endif\n}\n\n// a type's name as C++ writes it (typeid's, demangled where the C++ library can)\nstatic inline std::string volt_cpp_demangle(const char *name) {\n#if __has_include(<cxxabi.h>)\n    int status = 0;\n    char *d = abi::__cxa_demangle(name, 0, 0, &status);\n    if (d) {\n        std::string s = d;\n        VOLT_CPP_FREE(d);\n        return s;\n    }\n#endif\n    return name;\n}\n#else\ntemplate <class T>\nstatic const char *volt_cpp_type_name(const T &) {\n    volt_cpp_no_rtti(\"cpp_type_name\");\n}\n#endif\n\n// Volt's subclasses of C++ classes (derive): a type spelled anywhere\n#if __cplusplus >= 201103L\ntemplate <class T>\nusing volt_id = T;\n#endif\n\n#if __cplusplus >= 201103L\n// a range Volt loops over (for (x) in r): what begin(r) and end(r) give (end's may be a sentinel), and\n// *it++ by value\nnamespace volt_rng {\n#if VOLT_HOSTED\nusing std::begin;\nusing std::end;\n#else\ntemplate <class R>\nauto begin(R &r) -> decltype(r.begin()) {\n    return r.begin();\n}\ntemplate <class R>\nauto end(R &r) -> decltype(r.end()) {\n    return r.end();\n}\ntemplate <class T, size_t N>\nT *begin(T (&a)[N]) {\n    return a;\n}\ntemplate <class T, size_t N>\nT *end(T (&a)[N]) {\n    return a + N;\n}\n#endif\ntemplate <class R>\nauto b(R &r) -> decltype(begin(r)) {\n    return begin(r);\n}\ntemplate <class R>\nauto e(R &r) -> decltype(end(r)) {\n    return end(r);\n}\n}\ntemplate <class R>\nstruct volt_range_of {\n    typedef decltype(volt_rng::b(std::declval<R &>())) it;\n    typedef decltype(volt_rng::e(std::declval<R &>())) end;\n    typedef typename std::decay<decltype(*std::declval<it &>())>::type elem;\n};\n#else\n// before C++11 (no decltype or std::begin): R::iterator, or R::const_iterator for a const R, from\n// r.begin() and r.end(), and the element its value_type\ntemplate <class R>\nstruct volt_range_of {\n    typedef typename R::iterator it;\n    typedef typename R::iterator end;\n    typedef typename std::iterator_traits<it>::value_type elem;\n};\ntemplate <class R>\nstruct volt_range_of<const R> {\n    typedef typename R::const_iterator it;\n    typedef typename R::const_iterator end;\n    typedef typename std::iterator_traits<it>::value_type elem;\n};\nnamespace volt_rng {\ntemplate <class R>\ntypename volt_range_of<R>::it b(R &r) {\n    return r.begin();\n}\ntemplate <class R>\ntypename volt_range_of<R>::end e(R &r) {\n    return r.end();\n}\n}\n#endif\ntemplate <class R>\nstatic void volt_range_start(R &r, void *it, void *end) {\n    new (it) typename volt_range_of<R>::it(volt_rng::b(r));\n    new (end) typename volt_range_of<R>::end(volt_rng::e(r));\n}\ntemplate <class R>\nstatic bool volt_range_done(void *it, void *end) {\n    return *(typename volt_range_of<R>::it *)it == *(typename volt_range_of<R>::end *)end;\n}\ntemplate <class R>\nstatic typename volt_range_of<R>::elem volt_range_take(void *it) {\n    typename volt_range_of<R>::it &i = *(typename volt_range_of<R>::it *)it;\n    typename volt_range_of<R>::elem v = *i;\n    ++i;\n    return v;\n}\n// the same with the iterators on C++'s heap, for those Volt can't hold in its own words (not\n// trivially copyable or destructible, or aligned past 8): made by volt_range_open, freed by\n// volt_range_close\ntemplate <class R>\nstruct volt_range_box {\n    typename volt_range_of<R>::it i;\n    typename volt_range_of<R>::end e;\n    volt_range_box(R &r) : i(volt_rng::b(r)), e(volt_rng::e(r)) {}\n};\ntemplate <class R>\nstatic void *volt_range_open(R &r) {\n    return new volt_range_box<R>(r);\n}\ntemplate <class R>\nstatic bool volt_range_done_box(void *b) {\n    return ((volt_range_box<R> *)b)->i == ((volt_range_box<R> *)b)->e;\n}\ntemplate <class R>\nstatic typename volt_range_of<R>::elem volt_range_take_box(void *b) {\n    return volt_range_take<R>(&((volt_range_box<R> *)b)->i);\n}\ntemplate <class R>\nstatic void volt_range_close(void *b) {\n    delete (volt_range_box<R> *)b;\n}\n\n#if __cplusplus >= 201103L\n// a Volt tuple's field I, where C lays out a struct of the fields T...\ntemplate <size_t I, size_t At, class... T>\nstruct volt_field;\ntemplate <size_t At, class F, class... T>\nstruct volt_field<0, At, F, T...> {\n    static const size_t at = (At + alignof(F) - 1) / alignof(F) * alignof(F);\n    typedef F type;\n};\ntemplate <size_t I, size_t At, class F, class... T>\nstruct volt_field<I, At, F, T...> : volt_field<I - 1, (At + alignof(F) - 1) / alignof(F) * alignof(F) + sizeof(F), T...> {};\ntemplate <size_t I, class... T>\nstatic const typename volt_field<I, 0, T...>::type &volt_tuple_at(const void *p) {\n    return *(const typename volt_field<I, 0, T...>::type *)((const char *)p + volt_field<I, 0, T...>::at);\n}\n#else\n// ...and before C++11, a Volt tuple of two (a std::pair's)\ntemplate <size_t I, class A, class B>\nstruct volt_field;\ntemplate <class A, class B>\nstruct volt_field<0, A, B> {\n    static const size_t at = 0;\n    typedef A type;\n};\ntemplate <class A, class B>\nstruct volt_field<1, A, B> {\n    static const size_t at = (sizeof(A) + __alignof(B) - 1) / __alignof(B) * __alignof(B);\n    typedef B type;\n};\ntemplate <size_t I, class A, class B>\nstatic const typename volt_field<I, A, B>::type &volt_tuple_at(const void *p) {\n    return *(const typename volt_field<I, A, B>::type *)((const char *)p + volt_field<I, A, B>::at);\n}\n#endif\n#if VOLT_HOSTED && __cplusplus >= 201703L\n// a variant-like made from the Volt enum it reads as: its u32 tag, then the variant's value where C\n// puts the union of them\ntemplate <class... A>\nstruct volt_max_align {\n    static const size_t v = 1;\n};\ntemplate <class F, class... A>\nstruct volt_max_align<F, A...> {\n    static const size_t v = alignof(F) > volt_max_align<A...>::v ? alignof(F) : volt_max_align<A...>::v;\n};\ntemplate <class X, size_t I, size_t Off, class... A>\nstruct volt_alt_in {\n    static X make(const char *, uint32_t) { volt_cpp_throw(\"a Volt enum's tag names no variant\"); }\n};\ntemplate <class X, size_t I, size_t Off, class F, class... A>\nstruct volt_alt_in<X, I, Off, F, A...> {\n    static X make(const char *p, uint32_t tag) {\n        if (tag == I) {\n            return X(std::in_place_index<I>, *(const F *)(p + Off));\n        }\n        return volt_alt_in<X, I + 1, Off, A...>::make(p, tag);\n    }\n};\ntemplate <class X, class... A>\nstatic X volt_variant_in(const void *p) {\n    const size_t al = volt_max_align<A...>::v;\n    return volt_alt_in<X, 0, (sizeof(uint32_t) + al - 1) / al * al, A...>::make((const char *)p, *(const uint32_t *)p);\n}\n#endif\n\n// a reference result: the address of what it refers to (operator& or not), for a borrowed handle\ntemplate <class T>\nstatic void *volt_cpp_addr(const T &r) {\n    return (void *)&reinterpret_cast<const volatile char &>(r);\n}\n\n// a T* parameter from a Volt H* (null, or the handle's object)\ntemplate <class T>\nstatic T *volt_cpp_ptr(void *h) {\n    return h ? (T *)((volt_handle *)h)->cpp : 0;\n}\n\n#if __cplusplus >= 201103L\ntemplate <class T>\nstatic T *volt_cpp_clone(T *p, std::true_type) {\n    return volt_cpp_new_ok(new T(*p));\n}\n\ntemplate <class T>\nstatic T *volt_cpp_clone(T *, std::false_type) {\n    VOLT_CPP_DIE(\"a borrowed C++ object handed over to be owned, and it can't be copied\");\n}\n\n// a std::unique_ptr parameter's object: the handle's, which it no longer owns (its delete does\n// nothing), or a copy of a borrowed one's\ntemplate <class T, bool C>\nstatic T *volt_cpp_release(void *h) {\n    volt_handle *v = (volt_handle *)h;\n    T *p = &volt_cpp_obj<T>(v->cpp);\n    if (v->borrowed) {\n        return volt_cpp_clone(p, std::integral_constant<bool, C>());\n    }\n    v->cpp = 0;\n    return p;\n}\n#endif\n";
 
 // a C++ unit of the program: the headers of the imports compiled under its standard, and a wrapper
 // for each C++ call they make (empty when they make none)

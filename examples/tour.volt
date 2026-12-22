@@ -81,7 +81,7 @@ namespace fs {
         id: u128;               // the type's number in this build (@typeid(T) is the same in every build)
 
         // names
-        canonical_name: str;    // e.g. "std::mem::box<i32, std::mem::default_allocator>"
+        canonical_name: str;    // e.g. "std::mem::box<i32>" (an argument that's the default is left out)
         short_name: str;        // e.g. "box"
         module_path: str;       // e.g. "std::mem" ("" at the top level)
 
@@ -180,6 +180,8 @@ namespace fs {
         ALIGN: usize,     // @align(16)
         DEPRECATED: str,  // @deprecated("use x instead")
         OWNS: str,        // @owns("ptr"): the struct owns what that field points at, like box
+        SEND, SYNC,       // the type may go to another thread, or be shared by reference, whatever its fields
+        NOT_SEND, NOT_SYNC, // it may not
         THREAD_LOCAL,     // a global var each thread has its own copy of
         CFG: (str, str),  // @cfg("os", "linux") or @cfg("key"): only in builds where it holds
         DERIVE: (...),    // @derive(eq, hash, fmt, json): attach those traits
@@ -204,7 +206,7 @@ namespace fs {
  *    // heap memory is owned through box<T>, never through a plain T&
  *    public, internal, // visibility: a package's declarations are its own unless public; a program's files
  *                      // need no public (internal keeps one to the program). struct fields go with their
- *                      // struct (internal on one hides nothing yet), enum/error variants take neither
+ *                      // struct (internal on one hides it outside the package), enum/error variants take neither
  *    attach, struct, enum, fn, error, trait,
  *    comptime, async, await, suspend, resume,
  *    extern, export,
@@ -550,7 +552,8 @@ fn shapes() -> void {
 
 // Rules:
 //  - size of shape = largest member + tag. One huge member makes every shape huge, so box that member
-//  - generic trait fns work too (instantiated per member), only static this fns cant be called through it
+//  - generic trait fns work too (instantiated per member). a static this fn is called through a value
+//    (v.f(): the member v holds says whose), never as the trait's own some_trait::f()
 //  - the member list is closed at compile time. fine for whole-program builds (one C program),
 //    but a precompiled Volt library cant add members to it later
 

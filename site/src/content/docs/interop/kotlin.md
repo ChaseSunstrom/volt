@@ -8,7 +8,7 @@ sidebar:
 ## Volt calls Kotlin
 
 The other way, Kotlin calling a Volt library, is in
-[Other languages](/volt-bootstrap/interop/other-languages/#kotlinnative).
+[Other languages](/volt/interop/other-languages/#kotlinnative).
 
 One line imports Kotlin files, as one imports a C header:
 
@@ -34,8 +34,11 @@ as `public` ones (only `private` and `protected` ones are left out). voltc runs 
 reads the files' declarations, writes a shim of `@CName` functions that call them, and builds both
 with `kotlinc-native -produce static` into one archive with the Kotlin/Native runtime. It caches the
 result and redoes it when a file (or the compiler) changes. It works the same with
-`voltc run main.volt` and in a bolt package. bolt reads `$KOTLINC_NATIVE` for the compiler, else
-`kotlinc-native` on the PATH.
+`voltc run main.volt` and in a bolt package.
+
+It needs Kotlin/Native: bolt reads `$KOTLINC_NATIVE` for the compiler, else `kotlinc-native` on the
+PATH. The program links the archive from bolt's cache, and two Kotlin imports in one program share
+one runtime.
 
 | Kotlin | Volt |
 | --- | --- |
@@ -62,11 +65,20 @@ result and redoes it when a file (or the compiler) changes. It works the same wi
 | a nested class, `enum class` or `object` (`Garage.Car`, a companion object's too) | `Garage_Car`, as nested C++ types are named; an `inner class` is left out |
 | a `suspend fun` | what it gives, when it finishes without suspending; one that suspends throws (nothing would resume it): the plain form stops the program, `try_f` gives `PANIC` |
 
-Generic functions, interfaces, a function whose result type isn't written (`fun f() = ...`), an
-extension of a type Volt can't attach to (a nullable or generic one), an extension property and a
-`vararg` that isn't last aren't callable from Volt; they're left out, listed in a comment of the generated declarations
-(`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them). Each Volt fn has
-the Kotlin declaration it calls in a comment above it (`// Kotlin: fun scaled(k: Double): Point`),
-which an editor's hover shows. A Kotlin name that is a Volt keyword gets a `_` after it (`move` is
-`move_`). The program links the archive from bolt's cache with `-lpthread -ldl -lm -lstdc++`; two Kotlin imports in one program share one
-runtime.
+Each Volt fn has the Kotlin declaration it calls in a comment above it
+(`// Kotlin: fun scaled(k: Double): Point`), which an editor's hover shows. A Kotlin name that is a
+Volt keyword gets a `_` after it (`move` is `move_`).
+
+### What's left out
+
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
+what isn't callable from Volt:
+
+- generic functions and interfaces;
+- a function whose result type isn't written (`fun f() = ...`): write it;
+- an extension of a type Volt can't attach to (a nullable or generic one), and an extension
+  property;
+- a `vararg` that isn't last;
+- a function with a type's name (`fun Shape(): Shape` next to `interface Shape`): give Volt one of
+  another name that calls it;
+- anything whose glue Kotlin rejects, with its reason.

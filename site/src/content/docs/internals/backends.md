@@ -16,8 +16,10 @@ comment naming its Volt declaration.
 Checked arithmetic becomes calls to the prelude's `volt_add_i32` and friends, which use the C
 compiler's overflow builtins; release builds use plain wrapping arithmetic.
 
-`emit-c -o DIR` splits the output into `volt.h`, one `.c` per source file, `glue.c` and
-`runtime.c`, with a `program.c` that includes them.
+`emit-c -o DIR` splits the output into `prelude.h`, `runtime.c`, `volt.h`, one `.c` per source file
+and `glue.c`, with a `program.c` that includes them. The C headers a program imports are in
+`volt.h`, after the runtime, so none of their macros reaches it. Each name of one that the program's
+own C uses too is put back to what it was once the headers are read (`#pragma push_macro`).
 
 ## lgen: LLVM
 
@@ -38,35 +40,50 @@ A few rules keep the LLVM output correct:
 - struct layouts from C headers that Volt can only partly read come from libclang, as the C
   backend's do.
 
-## The runtime, moving into Volt
+## The runtime
 
-Every hosted program is compiled with a small runtime: today the C prelude and runtime in
-`runtime/`. It is moving into Volt one function at a time. On [bare metal](/volt-bootstrap/voltc/bare-metal/)
-(`--target`) there's no C at all already: `std/bare.volt` has the runtime functions the compiler's
-code calls (panics, bounds, printing, the heap) and the ones LLVM calls (`memcpy`, 64-bit division
-on 32-bit cores), and voltc's start code (`voltc/src/target.volt`) replaces C's `crt0`. A function in std marked `@runtime("volt_print_f64")` is std's Volt version of that runtime
-function: both compilers call it wherever they'd call the C one, and both backends can inline it.
-The C version stays for programs built without std (`--no-std`).
+A hosted program is compiled with a small runtime. Part of it is C, in `runtime/`: `prelude.h`, which
+every C unit of Volt's starts with, and `runtime.h`, which one unit has (threads, the allocator, argv
+and `bolt hot`'s sampler). voltc carries both as text, in `voltc/src/runtime_c.volt`, which a test
+keeps the same as the files.
 
-Printing text goes to the runtime as bytes and a length (`volt_put`), with no `printf` format, and
-C strings and error names print through std's `volt_print_cstr`. Format specs are in Volt too:
-padding counts UTF-8 characters, integers of any base and width (`i128` included) are divided in
-32-bit pieces, so 32-bit cores need no 128-bit division, and a float with a precision (`{:.3}`,
-`{:.5e}`) is written from its exact decimal expansion, a big integer for the whole part and one
-digit per multiplication by 10 for the fraction, rounded half to even as `printf` does. A test
-checks it against `snprintf` on random values. Printing numbers is in Volt
-(`std/fmt.volt`): integers by a digit loop, and floats by
-Ryu (Ulf Adams, PLDI 2018), the shortest text that reads back as the same value, found by exact
-integer arithmetic on the bits. Ryu replaced up to 17 rounds of `snprintf` and `strtod` per float
-(the `print` benchmark measures it). Its tables are generated with exact big-integer
-arithmetic. Reading floats is in Volt as well (`std/text.volt`, for `parse_float` and JSON numbers), in
-three tries, as Go's `strconv` does: a number under 2^52 times or over a power of ten up to 10^22
-is exact in `f64` arithmetic (Clinger); otherwise the first 19 digits times a 128-bit power of ten,
-whose high bits are the answer unless the power's error could reach the rounding bit (Eisel and
-Lemire); otherwise the digits as a big decimal, shifted by powers of two until 53 bits can be taken
-and rounded once. A test compares it with `strtod`, bit for bit, on random doubles' texts and on
-the exact midpoints between neighbours. It's about 9 ns a number for short ones and 23 ns for 17
-digits, against glibc `strtod`'s 28 and 53.
+The rest is in Volt, and more of it moves there over time. A function in std marked
+`@runtime("volt_print_f64")` is std's Volt version of that runtime function: the compiler calls it
+wherever it would call the C one, and both backends can inline it. The C version stays for programs
+built without std (`--no-std`). On [bare metal](/volt/voltc/bare-metal/) (`--target`) there's no C at
+all: `std/bare.volt` has the runtime functions the compiler's code calls (panics, bounds, printing,
+the heap) and the ones LLVM calls (`memcpy`, 64-bit division on 32-bit cores), and voltc's start code
+(`voltc/src/target.volt`) replaces C's `crt0`.
+
+**Printing** is in `std/fmt.volt`. Text goes to the runtime as bytes and a length (`volt_put`), with
+no `printf` format.
+
+- Integers are written by a digit loop. Any base and width (`i128` included) is divided in 32-bit
+  pieces, so 32-bit cores need no 128-bit division; padding counts UTF-8 characters.
+- An `f16`, `f32` or `f64` is written by Ryu (Ulf Adams, PLDI 2018): the shortest text that reads
+  back as the same value, found by exact integer arithmetic on the bits. It replaced up to 17 rounds
+  of `snprintf` and `strtod` per float (the `print` benchmark measures it). Its tables are generated
+  with exact big-integer arithmetic.
+- A float with a precision (`{:.3}`, `{:.5e}`) is written from its exact decimal expansion, a big
+  integer for the whole part and one digit per multiplication by 10 for the fraction, rounded half to
+  even as `printf` does. A test checks it against `snprintf` on random values.
+- An `f128` is written, either way, from a fraction of two big integers, one digit after another
+  (Steele and White's algorithm, with Burger and Dybvig's scaling): Ryu's tables for its exponents
+  would be far bigger than the code. It's slower, a few microseconds for an everyday value, and only
+  a program that prints an `f128` has it.
+
+**Reading floats** is in `std/text.volt`, for `parse_float` and JSON numbers, in three tries, as Go's
+`strconv` does:
+
+1. A number under 2^52 times or over a power of ten up to 10^22 is exact in `f64` arithmetic
+   (Clinger).
+2. Otherwise the first 19 digits times a 128-bit power of ten, whose high bits are the answer unless
+   the power's error could reach the rounding bit (Eisel and Lemire).
+3. Otherwise the digits as a big decimal, shifted by powers of two until 53 bits can be taken and
+   rounded once.
+
+A test compares it with `strtod`, bit for bit, on random doubles' texts and on the exact midpoints
+between neighbours.
 
 ## Compatibility
 

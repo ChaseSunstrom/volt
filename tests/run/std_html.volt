@@ -37,6 +37,8 @@ fn main() -> !void {
     show("<ul>\n{{for p in pages}}\n<li>{{p.title}}</li>\n{{end}}\n</ul>", &data);
     show("{{for p in title}}{{end}}", &data);
     show("a\n{{{body}}\nb", &data);
+    show("{{ n }} {{{ body }}} {{{  }}}", &data);
+    show("{{ n }} {{{ body }}}", &data);
     val none = std::html::template::read("/no/such/dir/page.html") catch |e| {
         std::println("read: {}: {}", e, std::html::why());
         return;
@@ -56,4 +58,6 @@ fn main() -> !void {
 // expect: render: MISSING: line 3: {{p.title}}: no value
 // expect: render: MISSING: line 1: {{for p in title}}: no list
 // expect: parse: SYNTAX: line 2: {{{: no }}} after it
+// expect: parse: SYNTAX: line 1: {{{  }}}: not a path (names joined by dots)
+// expect: 3 <b>bold</b>
 // expect: read: READ: /no/such/dir/page.html: can't be read

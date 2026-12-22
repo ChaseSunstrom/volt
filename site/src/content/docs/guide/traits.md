@@ -6,13 +6,14 @@ sidebar:
 ---
 
 A trait names a set of functions. A type attaches a trait by providing them in an
-`attach trait -> type { ... }` block. Traits do two jobs.
+`attach trait -> type { ... }` block. A trait does two jobs: it says what a template needs of a type
+([As constraints](#as-constraints)), and it's a type of its own, holding a value of any type that
+attaches it ([As types](#as-types)).
 
 A trait's functions are signatures only, with no default bodies. An attach block must provide every
 one of them (but the [optional](#optional-functions-and-closed-traits) ones), each taking the same
-number of arguments; it may add helpers of its own. The compiler
-checks each block where it's written, so a missing function is reported at the block, not later in
-some template that calls it.
+number of arguments; it may add helpers of its own. The compiler checks each block where it's written,
+so a missing function is reported at the block, not later in some template that calls it.
 
 ## As constraints
 
@@ -107,7 +108,7 @@ fn main() -> void {
 ```
 
 A struct marked `@attributes([@attach_as("name")])` stands for that trait: `attach S -> T` and
-`<T: S>` mean `name`. That's how a [C++ class's](/volt-bootstrap/interop/cpp/) virtual methods are
+`<T: S>` mean `name`. That's how a [C++ class's](/volt/interop/cpp/) virtual methods are
 overridden, by attaching the class.
 
 ## As types
@@ -169,18 +170,21 @@ Things to keep in mind:
   a `match` on it needs no arms), and runs with values once a type in the program attaches it.
   Nothing can make one before that: a literal, `x as plugin` or a coercion is an error. It's the
   size of the tag, 2 bytes.
-- A precompiled library (`voltc lib`) can declare such a trait and take it as a parameter. A
-  function with a trait union in its parameters or result is never taken from the library: each
-  program builds it with that program's member list, so a type the program attaches reaches it.
-  A package with a global whose type holds a trait union isn't taken from its library at all: the
-  program builds it from source (and the linked packages that use it), with a warning naming the
-  global or fn, since the library's code that touches the global was built with the library's member list.
-  So is one with an `export fn` taking or giving trait values: the library defines that function,
-  and its switch knows only the library's members. A local inside a function compiled
-  without the trait in its signature still sees the library's member list, none here: keep trait
-  values in signatures.
 - `@typeid(v)` of a trait value is the id of the type it holds, the same id `@typeid(circle)` gives;
-  see [type ids](/volt-bootstrap/guide/comptime/#type-ids-typeid).
+  see [type ids](/volt/guide/comptime/#type-ids-typeid).
+
+### Trait values and precompiled libraries
+
+A library built by [`voltc lib`](/volt/voltc/commands/) was compiled before the program was, so it
+knows only its own members of a trait. What that means for a package that uses trait values:
+
+- A function with one in its parameters or result is never taken from the library: each program builds
+  it with its own member list, so a type the program attaches reaches it.
+- A package with a global that holds one, or an `export fn` that takes or gives one, isn't taken from
+  its library at all: the program builds it from source (and the linked packages that use it), with a
+  warning naming the global or function.
+- A local inside a function compiled without the trait in its signature still sees the library's
+  member list, so keep trait values in signatures.
 
 ## Generic trait functions and generic traits
 
@@ -238,7 +242,7 @@ value is neither, since what it calls can't be seen.
 A generic bound asks for them: `<T: send>`, `<T: sync>` or `<T: send + sync>`. A type that doesn't
 meet one warns where the generic is used, naming the part to blame. As with Volt's borrow findings,
 it's a warning, and the program still builds; nothing is checked at run time.
-`std::thread::spawn` bounds its closure by `send`:
+`std::thread::spawn` bounds its closure by `send` this way:
 
 ```volt
 use std::io;
@@ -266,4 +270,4 @@ and sync whenever its type arguments are, whatever its fields: std's `vec`, `map
 `shared` and `file` are marked that way, and `arena` is `@send` but `@not_sync`. `@not_send` and
 `@not_sync` take them away from a type tied to its thread. Rust's `Send` and `Sync` carry over: a
 crate fn's `T: Send` is a `send` bound, and a crate type's handle is marked as rustdoc says (see
-[Volt calls Rust](/volt-bootstrap/interop/rust-and-zig/#volt-calls-rust)).
+[Volt calls Rust](/volt/interop/rust-and-zig/#volt-calls-rust)).

@@ -1,9 +1,10 @@
 // bolt end to end: a new package with a path dependency, a git dependency (a local repo), a build
 // file with steps, tests, and libraries that aren't rebuilt when nothing changed; workspaces,
-// features, profiles and targets; and every command (add/remove, update, tree, metadata, install...).
+// features, profiles and targets; every command (add/remove, update, tree, metadata, install...); and
+// mistakes, stale caches and awkward directories.
 mod common;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// write a file, making its directories
 fn write(p: &Path, text: &str) {
@@ -157,11 +158,11 @@ fn bolt() {
     assert!(!o.status.success() && err.contains("$VOLT_STD") && err.contains("no-such-std"), "{err}");
 
     // a dependency's build file adds C flags (-I, -D) that its own library and the programs built on
-    // it get, like Cargo's build-script link lines
+    // it get, like Cargo's build-script link lines; its paths are the package's, wherever bolt runs
     let cdep = tmp.join("cdep");
     write(&cdep.join("include/cdep.h"), "static inline int cdep_scale(int x) { return x * CDEP_SCALE; }\n");
     write(&cdep.join("bolt.toml"), "[package]\nname = \"cdep\"\nversion = \"0.1.0\"\n\n[build]\nfiles = [\"build.volt\"]\n");
-    write(&cdep.join("build.volt"), &format!("fn main() -> void {{\n    bolt::cc_arg(\"-I{}\");\n    bolt::cc_arg(\"-DCDEP_SCALE=7\");\n}}\n", cdep.join("include").display().to_string().replace('\\', "/")));
+    write(&cdep.join("build.volt"), "fn main() -> void {\n    bolt::cc_arg(\"-Iinclude\");\n    bolt::cc_arg(\"-DCDEP_SCALE=7\");\n}\n");
     write(&cdep.join("lib/cdep.volt"), "use {{ \"cdep.h\" }} as c;\npublic fn scaled(x: i32) -> i32 {{ return c::cdep_scale(x); }}\n".replace("{{", "{").replace("}}", "}").as_str());
     let uses_cdep = tmp.join("uses_cdep");
     write(&uses_cdep.join("bolt.toml"), &format!("[package]\nname = \"uses_cdep\"\nversion = \"0.1.0\"\n\n[dependencies]\ncdep = {{ path = '{}' }}\n", cdep.display()));
@@ -201,15 +202,13 @@ impl Env {
         std::fs::create_dir_all(&tmp).unwrap();
         Env { tmp }
     }
+    fn command(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
+        c.args(args).current_dir(dir).env("VOLTC", common::voltc()).env("BOLT_HOME", self.tmp.join("cache")).env_remove("BOLT_INSTALL_ROOT");
+        c
+    }
     fn run(&self, dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_bolt"))
-            .args(args)
-            .current_dir(dir)
-            .env("VOLTC", common::voltc())
-            .env("BOLT_HOME", self.tmp.join("cache"))
-            .env_remove("BOLT_INSTALL_ROOT")
-            .output()
-            .unwrap()
+        self.command(dir, args).output().unwrap()
     }
     /// stdout + stderr of a bolt command that must succeed
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
@@ -428,7 +427,7 @@ fn targets_and_commands() {
 }
 
 /// a dependency's export fn taking a trait union: its prebuilt library switches on the tags it saw,
-/// so a program attaching another type builds the package from source instead, and says why (T-0601)
+/// so a program attaching another type builds the package from source instead, and says why
 #[test]
 fn export_fn_union_builds_from_source() {
     let e = Env::new("union");
@@ -466,4 +465,287 @@ fn run_backtrace() {
     assert!(plain.contains("panic: bottom") && plain.contains("note: build with --backtrace"), "{plain}");
     let traced = e.fails(&app, &["run", "--backtrace"]);
     assert!(traced.contains("panic: bottom") && traced.contains("  in deep, called from") && traced.contains("main.volt:5:12") && traced.contains("main.volt:8:5") && traced.contains("  in main"), "{traced}");
+}
+
+/// words, options and values a command has no use for are errors that say so, not skipped over; and a
+/// reader that stops early (bolt help | head) is no reason to crash
+#[test]
+fn command_line_mistakes() {
+    let e = Env::new("mistakes");
+    let app = e.tmp.join("app");
+    write(&app.join("bolt.toml"), "[package]\nname = \"app\"\n");
+    write(&app.join("src/main.volt"), "fn main() -> void {}\n");
+    for (args, why) in [
+        (&["run", "foo"][..], "after --"),
+        (&["check", "foo"], "doesn't take 'foo'"),
+        (&["test", "a", "b"], "doesn't take 'b'"),
+        (&["test", "--", "x"], "-- is for run and hot"),
+        (&["build", "--release=false"], "--release takes no value"),
+        (&["build", "--target-dir="], "--target-dir needs a value"),
+        (&["build", "--message-format", "xml"], "human, short or json"),
+        (&["build", "-Dmode"], "-Dmode=VALUE"),
+        (&["install", "app"], "--path DIR"),
+        (&["new", "x", "y"], "doesn't take 'y'"),
+        (&["new", "x", "--vcs", "svn"], "--vcs takes git or none"),
+        (&["clean", "--target-dir", "src"], "isn't a directory bolt built in"),
+        (&["add", "--path", "../x", "--git", "../y"], "--path DIR, or --git URL"),
+        (&["nope"], "no command 'nope'"),
+    ] {
+        let err = e.fails(&app, args);
+        assert!(err.contains(why) && !err.contains("panicked"), "bolt {}: {err}", args.join(" "));
+    }
+    assert!(app.join("src/main.volt").is_file(), "bolt clean --target-dir src took the sources");
+    let mut c = e.command(&app, &["help"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    drop(c.stdout.take());
+    let err = String::from_utf8_lossy(&c.wait_with_output().unwrap().stderr).to_string();
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+/// a mistake in bolt.toml is reported with where it is and what would be right
+#[test]
+fn manifest_mistakes() {
+    let e = Env::new("manifest");
+    let app = e.tmp.join("app");
+    write(&app.join("src/main.volt"), "fn main() -> void {}\n");
+    write(&app.join("tests/both.volt"), "fn main() -> void {}\n");
+    let toml = app.join("bolt.toml");
+    for (text, why) in [
+        ("[package\n", "line 1, column 9: expected ]"),
+        ("name = \"app\"\n", "unknown key 'name'"),
+        ("[package]\nname = \"app\"\nname = \"b\"\n", "line 3, column 1: 'name' is set twice"),
+        ("[package]\nname = \"fn\"\n", "a word of the language"),
+        ("[package]\nname = \"std\"\n", "the standard library's"),
+        ("[package]\nname = \"app\"\n[bin]\nname = \"x\"\n", "[[bin]]"),
+        ("[package]\nname = \"app\"\n[[bin]]\nname = \"deps\"\n", "can't be called 'deps'"),
+        ("[package]\nname = \"app\"\n[[bin]]\nname = \"../x\"\n", "can only have letters"),
+        ("[package]\nname = \"app\"\n[[bin]]\nname = \"x\"\n[[bin]]\nname = \"x\"\n", "two [[bin]]"),
+        ("[package]\nname = \"app\"\ndefault-run = \"zz\"\n", "'zz'"),
+        ("[package]\nname = \"app\"\n[lib]\npath = \"gone\"\n", "there's no gone"),
+        ("[package]\nname = \"app\"\n[profile.\"../../x\"]\ninherits = \"dev\"\n", "a profile's name"),
+        ("[package]\nname = \"app\"\n[dependencies]\n\"../x\" = { path = \"..\" }\n", "has to be a Volt name"),
+        ("[package]\nname = \"app\"\n[dependencies]\nx = { path = \"src\" }\n", "has no bolt.toml"),
+        ("[workspace]\nmembers = [\"gone\"]\n", "member 'gone' has no bolt.toml"),
+    ] {
+        write(&toml, text);
+        let err = e.fails(&app, &["tree"]);
+        assert!(err.contains(why) && !err.contains("panicked"), "{text}: {err}");
+    }
+    // a directory of data under tests/ is no test
+    write(&toml, "[package]\nname = \"app\"\n");
+    write(&app.join("tests/data/input.txt"), "x\n");
+    let out = e.ok(&app, &["test"]);
+    assert!(out.contains("test both ... ok") && out.contains("1 passed; 0 failed"), "{out}");
+}
+
+/// what a build is made of decides whether it's made again: a source removed or put back older, a C
+/// header, the C compiler; and nothing else does
+#[test]
+fn rebuilds_what_changed() {
+    let e = Env::new("fresh");
+    let lib = e.tmp.join("lib");
+    write(&lib.join("bolt.toml"), "[package]\nname = \"parts\"\n");
+    write(&lib.join("lib/a.volt"), "public fn a() -> i32 { return 1; }\n");
+    write(&lib.join("lib/b.volt"), "public fn b() -> i32 { return 1; }\n");
+    let app = e.tmp.join("app");
+    write(&app.join("bolt.toml"), "[package]\nname = \"app\"\n[dependencies]\nparts = { path = \"../lib\" }\n[build]\nfiles = [\"build.volt\"]\n");
+    write(&app.join("build.volt"), "use std::io;\nfn main() -> void {\n    std::println(\"build file runs\");\n    bolt::c_source(\"c src/k.c\");\n}\n");
+    write(&app.join("c src/k.c"), "#include \"k.h\"\nint k(void) { return K; }\n");
+    write(&app.join("c src/k.h"), "#define K 1\n");
+    write(&app.join("src/main.volt"), "use std::io;\nextern \"C\" fn k() -> i32;\nfn main() -> void { std::println(\"sum {}\", parts::a() * 100 + parts::b() * 10 + k()); }\n");
+    // a test and a type check get the build file's C code as the program does
+    write(&app.join("tests/k.volt"), "extern \"C\" fn k() -> i32;\nfn main() -> i32 { return k() - 1; }\n");
+
+    let out = e.ok(&app, &["run"]);
+    assert!(out.contains("sum 111") && out.matches("build file runs").count() == 1, "{out}");
+    let out = e.ok(&app, &["run", "--color", "always"]);
+    assert!(out.contains("sum 111") && !out.contains("Compiling"), "{out}");
+    assert!(e.ok(&app, &["test"]).contains("test k ... ok"));
+    e.ok(&app, &["check", "--all-targets"]);
+
+    write(&app.join("c src/k.h"), "#define K 2\n");
+    assert!(e.ok(&app, &["run"]).contains("sum 112"));
+    // an older file in a source's place (a checkout, cp -p, an unpacked archive)
+    let old = lib.join("a.old");
+    write(&old, "public fn a() -> i32 { return 3; }\n");
+    let year_2001 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(year_2001).unwrap();
+    std::fs::rename(&old, lib.join("lib/a.volt")).unwrap();
+    assert!(e.ok(&app, &["run"]).contains("sum 312"));
+    std::fs::remove_file(lib.join("lib/b.volt")).unwrap();
+    let err = e.fails(&app, &["run"]);
+    assert!(err.contains("unknown name 'b'"), "{err}");
+    write(&lib.join("lib/b.volt"), "public fn b() -> i32 { return 4; }\n");
+    assert!(e.ok(&app, &["run"]).contains("sum 342"));
+    // CPATH is where the C compiler looks for headers
+    let o = e.command(&app, &["build"]).env("CPATH", e.tmp.join("elsewhere")).output().unwrap();
+    assert!(ok(o, "bolt build (CPATH)").contains("Compiling app"));
+}
+
+/// the git cache mends itself: checkouts cut short or removed are made again, branches renamed or
+/// force-pushed upstream are followed, and a relative url is relative to its bolt.toml
+#[test]
+fn git_dependencies_survive() {
+    let e = Env::new("git");
+    let lib = e.tmp.join("glib");
+    write(&lib.join("bolt.toml"), "[package]\nname = \"glib\"\nversion = \"1.0.0\"\n");
+    write(&lib.join("lib/a.volt"), "public fn v() -> str { return \"one\"; }\n");
+    e.git(&lib, &["init", "-q"]);
+    e.git(&lib, &["add", "."]);
+    e.git(&lib, &["commit", "-q", "-m", "one"]);
+    e.git(&lib, &["branch", "topic"]);
+    let app = e.tmp.join("app");
+    let manifest = |dep: &str| write(&app.join("bolt.toml"), &format!("[package]\nname = \"app\"\n[dependencies]\nglib = {{ {dep} }}\n"));
+    manifest("git = \"../glib\"");
+    write(&app.join("src/main.volt"), "use std::io;\nfn main() -> void { std::println(\"glib {}\", glib::v()); }\n");
+
+    // from a subdirectory, and inside a git hook, whose GIT_DIR is another repository's
+    let hook = e.tmp.join("hook");
+    std::fs::create_dir_all(&hook).unwrap();
+    e.git(&hook, &["init", "-q"]);
+    let o = e.command(&app.join("src"), &["run"]).env("GIT_DIR", hook.join(".git")).env("GIT_INDEX_FILE", hook.join(".git/index")).output().unwrap();
+    assert!(ok(o, "bolt run in a hook").contains("glib one"));
+    assert!(!hook.join(".git/index").exists(), "bolt's git wrote in the hook's repository");
+
+    let checkouts = e.tmp.join("cache/git/checkouts");
+    let checkout = || std::fs::read_dir(&checkouts).unwrap().flatten().map(|d| d.path()).find(|p| p.is_dir()).unwrap();
+    // cut short: files are missing and nothing says it was finished
+    let co = checkout();
+    std::fs::remove_file(co.join("lib/a.volt")).unwrap();
+    std::fs::remove_file(format!("{}.ok", co.display())).unwrap();
+    assert!(e.ok(&app, &["run"]).contains("glib one"));
+    std::fs::remove_dir_all(&checkouts).unwrap();
+    assert!(e.ok(&app, &["run"]).contains("glib one"));
+
+    // upstream: topic becomes topic/x (git keeps no file and directory of one name), and the default
+    // branch another
+    e.git(&lib, &["branch", "-q", "-D", "topic"]);
+    e.git(&lib, &["branch", "topic/x"]);
+    e.git(&lib, &["branch", "-m", "main", "trunk"]);
+    write(&lib.join("lib/a.volt"), "public fn v() -> str { return \"two\"; }\n");
+    e.git(&lib, &["commit", "-q", "-am", "two"]);
+    e.ok(&app, &["update"]);
+    assert!(e.ok(&app, &["run"]).contains("glib two"));
+
+    for (dep, why) in [("rev = \"nope\"", "has no revision 'nope'"), ("branch = \"nope\"", "has no branch 'nope'"), ("tag = \"nope\"", "has no tag 'nope'")] {
+        manifest(&format!("git = \"../glib\", {dep}"));
+        let err = e.fails(&app, &["build"]);
+        assert!(err.contains(why), "{err}");
+    }
+    manifest("git = \"../glib\"");
+    for text in ["<<<<<<< HEAD\n", "[[git]]\nurl = \"x\"\nrev = \"\"\ncommit = \"é1234567890ab\"\n", "[[git]]\nurl = \"x\"\nrev = \"\"\ncommit = \"--upload-pack=x\"\n"] {
+        write(&app.join("bolt.lock"), text);
+        let err = e.fails(&app, &["build"]);
+        assert!(err.contains("bolt.lock is damaged") && err.contains("delete it"), "{err}");
+    }
+}
+
+/// two members of a workspace can have a test of the same name: both run, each its own
+#[test]
+fn members_with_the_same_tests() {
+    let e = Env::new("same");
+    write(&e.tmp.join("bolt.toml"), "[workspace]\nmembers = [\"*\"]\n");
+    for (name, code) in [("one", 0), ("two", 3)] {
+        write(&e.tmp.join(name).join("bolt.toml"), &format!("[package]\nname = \"{name}\"\n"));
+        write(&e.tmp.join(name).join("lib/l.volt"), "test \"block\" {\n}\n");
+        write(&e.tmp.join(name).join("tests/basic.volt"), &format!("fn main() -> i32 {{ return {code}; }}\n"));
+    }
+    let o = e.run(&e.tmp, &["test", "--workspace"]);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(!o.status.success() && out.contains("test basic ... ok") && out.contains("test basic ... FAILED (exit code 3)") && out.contains("3 passed; 1 failed"), "{out}{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// a dependency's own dev-dependencies are nothing to do with the packages using it
+#[test]
+fn dependency_with_dev_dependencies() {
+    let e = Env::new("devdeps");
+    write(&e.tmp.join("geo/bolt.toml"), "[package]\nname = \"geo\"\n[dev-dependencies]\ngone = { path = \"../gone\" }\n");
+    write(&e.tmp.join("geo/lib/geo.volt"), "public fn one() -> i32 { return 1; }\n");
+    write(&e.tmp.join("app/bolt.toml"), "[package]\nname = \"app\"\n[dependencies]\ngeo = { path = \"../geo\" }\n");
+    write(&e.tmp.join("app/src/main.volt"), "use std::io;\nfn main() -> void { std::println(\"geo {}\", geo::one()); }\n");
+    assert!(e.ok(&e.tmp.join("app"), &["run"]).contains("geo 1"));
+}
+
+/// add and remove change just their entry, however the file is written
+#[test]
+fn edits_manifests_in_place() {
+    let e = Env::new("edit");
+    let ws = e.tmp.join("ws");
+    write(&ws.join("bolt.toml"), "[workspace]\nmembers = [\"app\", \"libs/geo\"]\n");
+    write(&ws.join("libs/geo/bolt.toml"), "[package]\nname = \"geo\"\nversion = \"0.2.0\"\n");
+    write(&ws.join("libs/geo/lib/geo.volt"), "public fn one() -> i32 { return 1; }\n");
+    write(&ws.join("app/src/main.volt"), "fn main() -> void {}\n");
+    let toml = ws.join("app/bolt.toml");
+    let p = "[package]\nname = \"app\"\n";
+    let geo = "geo = { path = \"../libs/geo\" }";
+    let add = &["add", "-p", "app", "--path", "libs/geo"][..];
+    let remove = &["remove", "-p", "app", "geo"][..];
+    // (the path is as the package sees it, not as typed from the workspace's root)
+    for (before, args, after) in [
+        (format!("{p}[dependencies]  # deps\n\n[features]\n"), add, format!("{p}[dependencies]  # deps\n{geo}\n\n[features]\n")),
+        (format!("{p}[dependencies]"), add, format!("{p}[dependencies]\n{geo}\n")),
+        (format!("{p}[dependencies]\ngeo = {{ path = \"../libs/geo\", features = [\n] }} # keep\n[features]\n"), add, format!("{p}[dependencies]\n{geo} # keep\n[features]\n")),
+        (format!("{p}[dependencies]\n\"geo\" = {{ path = \"../libs/geo\" }}\n"), remove, format!("{p}[dependencies]\n")),
+        (format!("{p}[dependencies]\ngeo.path = \"../libs/geo\"\ngeo.version = \"0.2\"\n"), remove, format!("{p}[dependencies]\n")),
+        (format!("dependencies.{geo}\n{p}"), remove, p.to_string()),
+        (format!("{p}[dependencies]\n").replace('\n', "\r\n"), add, format!("{p}[dependencies]\n{geo}\n").replace('\n', "\r\n")),
+    ] {
+        write(&toml, &before);
+        e.ok(&ws, args);
+        assert_eq!(std::fs::read_to_string(&toml).unwrap(), after, "{} on\n{before}", args.join(" "));
+    }
+    let table = format!("{p}[dependencies.geo]\npath = \"../libs/geo\"\n");
+    write(&toml, &table);
+    assert!(e.fails(&ws, remove).contains("[dependencies.geo] table"));
+    assert_eq!(std::fs::read_to_string(&toml).unwrap(), table);
+    // new refuses names code couldn't say, and init leaves the code that's there alone
+    assert!(e.fails(&e.tmp, &["new", "struct"]).contains("a word of the language"));
+    let had = e.tmp.join("had");
+    write(&had.join("src/app.volt"), "fn main() -> void {}\n");
+    write(&had.join(".gitignore"), "*.o");
+    e.ok(&had, &["init"]);
+    assert!(!had.join("src/main.volt").exists());
+    assert_eq!(std::fs::read_to_string(had.join(".gitignore")).unwrap(), "*.o\n/target\n");
+    e.ok(&had, &["run"]);
+}
+
+/// spaces, other alphabets and links that loop in the paths; several bolts at once in a directory; a
+/// --target-dir given from a subdirectory
+#[test]
+fn awkward_directories() {
+    let e = Env::new("awkward");
+    let app = e.tmp.join("sp ace ünï/app");
+    write(&app.join("bolt.toml"), "[package]\nname = \"app\"\n");
+    write(&app.join("lib/hi.volt"), "public fn hi() -> str { return \"hi\"; }\n");
+    write(&app.join("src/main.volt"), "use std::io;\nfn main() -> void { std::println(\"{} {}\", app::hi(), std::process::arg(1) ?? \"-\"); }\n");
+    write(&app.join("tests/t.volt"), "fn main() -> void {}\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".", app.join("src/loop")).unwrap();
+    let together: Vec<_> = (0..3).map(|_| e.command(&app, &["build"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+    let outs: Vec<String> = together.into_iter().map(|c| ok(c.wait_with_output().unwrap(), "bolt build beside others")).collect();
+    assert_eq!(outs.iter().filter(|o| o.contains("Compiling app")).count(), 1, "{}", outs.join("---\n"));
+    assert!(e.ok(&app, &["run", "--", "a b"]).contains("hi a b"));
+    let out = e.ok(&app.join("src"), &["test", "--target-dir", "../out"]);
+    assert!(out.contains("test t ... ok"), "{out}");
+    e.ok(&app, &["clean", "--target-dir", "out"]);
+    assert!(!app.join("out").exists() && app.join("target/debug").is_dir());
+    // no git dependencies, no need of a place to clone them
+    let o = e.command(&app, &["build"]).env_remove("BOLT_HOME").env_remove("XDG_CACHE_HOME").env_remove("HOME").env_remove("USERPROFILE").output().unwrap();
+    ok(o, "bolt build without a home");
+    // tree and metadata only read: no target/ comes from asking
+    e.ok(&app, &["clean"]);
+    e.ok(&app, &["tree"]);
+    e.ok(&app, &["metadata"]);
+    assert!(!app.join("target").exists());
+}
+
+/// a program a signal ended gives the status a shell would, and says which signal
+#[cfg(unix)]
+#[test]
+fn run_reports_signals() {
+    let e = Env::new("signal");
+    write(&e.tmp.join("bolt.toml"), "[package]\nname = \"app\"\n");
+    write(&e.tmp.join("src/main.volt"), "extern \"C\" fn abort() -> void;\nfn main() -> void { abort(); }\n");
+    let o = e.run(&e.tmp, &["run"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.code() == Some(134) && err.contains("signal 6"), "{:?} {err}", o.status);
 }

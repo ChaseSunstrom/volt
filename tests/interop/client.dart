@@ -31,6 +31,12 @@ void main() {
   } on math_error catch (e) {
     print('error ${e.code == math_error.NEGATIVE ? 'negative' : '?'}');
   }
+  final word = 'word ${mathlib_ml_word(ml_word.None).value} ${mathlib_ml_word(ml_word.HUGE).value}';
+  try {
+    mathlib_ml_word(ml_word.self);
+  } on ml_odd catch (e) {
+    print('$word ${e.code == ml_odd.class_ ? 'class' : '?'}');
+  }
   print('greet ${ml_greet('volt')}');
   print('repeat ${ml_repeat('ab', 2)}');
   try {

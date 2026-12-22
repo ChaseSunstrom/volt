@@ -7,6 +7,9 @@ sidebar:
 
 ## Declaring dependencies
 
+`bolt add --path ../geo` and `bolt add --git https://github.com/someone/json.git --tag v1.2` write
+these lines in `bolt.toml` (and `bolt remove geo` takes one out):
+
 ```toml
 [dependencies]
 geo = { path = "../geo" }
@@ -15,7 +18,8 @@ json = { git = "https://github.com/someone/json.git", tag = "v1.2" }
 
 A dependency's library is reached by its name: `geo::distance(a, b)`. Dependencies are libraries
 only; their programs and tests never run for you, and their build files only add C compiler
-arguments (see [Build files](/volt-bootstrap/bolt/build-files/)).
+arguments (see [Build files](/volt/bolt/build-files/#wrapping-a-c-library)). The name on the left is
+the package's own name: two packages of one name can't be in the same build.
 
 bolt has no registry. Dependencies come from paths and git repositories:
 
@@ -74,4 +78,5 @@ A branch that's off isn't checked, so it can use an optional dependency that isn
 
 ## Dev-dependencies
 
-`[dev-dependencies]` are only for tests, examples and benchmarks.
+`[dev-dependencies]` are only for tests, examples and benchmarks; whoever depends on the package
+doesn't get them. `bolt add --dev --path ../testkit` writes one. They can't be `optional`.

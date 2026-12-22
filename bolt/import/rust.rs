@@ -12,11 +12,12 @@
 //   Option<T> -> T?; Result<T, E> -> rust_error!T (the Err's to_string()); char -> u32
 //   a struct whose fields are all pub and plain -> a Volt struct, by value; any other struct, an
 //   enum with data, a #[non_exhaustive] struct -> an owned handle (delete drops it, copy clones it
-//   when it's Clone, a method taking self takes the handle and leaves it empty)
+//   when it's Clone, a method taking self takes the handle and leaves it empty, a struct's pub
+//   field f is f() and set_f(v))
 //   a fieldless enum -> a Volt enum; pub const of a number, bool or string -> val; pub mod -> namespace
 // Generics, traits, closures and references returned into Rust-owned data are left out, with a
 // comment in the Volt source (VOLT_SHOW_IMPORT=1 makes voltc print it).
-use super::glue::{ident, number, prim, substitute, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, TraitDef, TraitInst, Ty, TypeDef, TypeInfo, Variant};
+use super::glue::{base, blame, ident, key_of, number, prim, substitute, tag, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, TraitDef, TraitInst, Ty, TypeDef, TypeInfo, Variant};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use crate::foreign::{int_value, lex, tok_text, toks_line, Cur, Tok};
 use crate::json::Json;
@@ -74,6 +75,8 @@ pub fn import(r: &Req) -> Result<(), String> {
         return Ok(());
     }
 
+    super::runs("rust", &std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()), "--version", "install Rust, or set $CARGO to the cargo to use")?;
+
     // the shim crate (its lib.rs comes from the model): rustdoc documents the crate as its
     // dependency, so nothing is written into the crate (not even a Cargo.lock)
     let shim_dir = r.out.join("shim");
@@ -118,11 +121,14 @@ pub fn import(r: &Req) -> Result<(), String> {
     let lang = Rust { lib: lib.clone(), tokio };
     // the shim crate, with the instances of generics asked for: its own target directory, cargo run
     // from the crate's (its rust-toolchain.toml); its Volt side, or cargo's errors
-    let build = |lines: &[String], skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
+    let barred = RefCell::default();
+    let build = |lines: &[String], skip: &BTreeMap<String, String>| super::build_glue(&barred, lines, |lines, barred| {
         let mut m = model.clone();
+        m.barred = barred.clone();
         instances(&mut m, lines, &r.alias, &lib, skip);
-        let (shim, volt) = Gen::new(&m, &r.alias, &lang).write("the crate");
-        crate::build::write_if_changed(&shim_dir.join("lib.rs"), &shim)?;
+        let (shim, volt, parts) = Gen::new(&m, &r.alias, &lang).write("the crate");
+        let shim_file = shim_dir.join("lib.rs");
+        crate::build::write_if_changed(&shim_file, &shim)?;
         let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
         c.current_dir(&dir).args(["rustc", "-q", "--lib", "--crate-type", "staticlib", "--manifest-path"]).arg(shim_dir.join("Cargo.toml")).arg("--target-dir").arg(r.out.join("target"));
         if r.release {
@@ -134,8 +140,8 @@ pub fn import(r: &Req) -> Result<(), String> {
         c.args(["--", "--print", "native-static-libs"]);
         let o = c.output().map_err(|e| format!("can't run cargo: {e}"))?;
         let err = String::from_utf8_lossy(&o.stderr).into_owned();
-        if o.status.success() { Ok((volt, err)) } else { Err(err) }
-    };
+        if o.status.success() { Ok((volt, err)) } else { Err(super::Rejected { parts: blame(&parts, &shim_file, &err), errors: err }) }
+    });
     let methods = |l: &str, skip: &BTreeMap<String, String>| -> Vec<String> {
         let mut probe = model.clone();
         let made = instances(&mut probe, std::slice::from_ref(&l.to_string()), &r.alias, &lib, skip);
@@ -257,9 +263,9 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
         let segs: Vec<String> = path.split("::").map(String::from).collect();
         let Some((name, owner)) = segs.split_last() else { continue };
         // a generic type's instance: the type with its arguments in place, and its methods
-        if let Some(gt) = m.types.iter().find(|t| t.module[..] == owner[..] && t.name == *name && !t.params.is_empty()).cloned() {
+        if let Some(gt) = m.types.iter().find(|t| t.module[..] == owner[..] && base(&t.name) == name && !t.params.is_empty()).cloned() {
             let what = format!("{path}<{}>", args.join(", "));
-            let inst = format!("{name}__{}", args.iter().map(|a| ident(a)).collect::<Vec<_>>().join("_"));
+            let inst = format!("{}__{}", gt.name, args.iter().map(|a| ident(a)).collect::<Vec<_>>().join("_"));
             if types.contains_key(&inst) {
                 continue;
             }
@@ -283,18 +289,26 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
             d.name = inst.clone();
             d.generic = false;
             d.params.clear();
-            d.rust_name = Some(format!("{name}<{}>", rust.join(", ")));
+            d.rust_name = Some(format!("{}<{}>", raw(name), rust.join(", ")));
+            // (a derived Clone asks it of T too)
+            d.clone = d.clone && subst.values().all(|t| cloneable(t, m));
             d.fields = d.fields.map(|fs| fs.into_iter().map(|(n, p, t)| (n, p, t.map(|t| substitute(&t, &subst)))).collect());
-            subst.insert(format!("type {name}"), Ty::Named(inst.clone()));
+            subst.insert(format!("type {}", gt.name), Ty::Named(inst.clone()));
+            let put = |mut s: Sig| {
+                s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| substitute(t, &subst)))).collect();
+                s.ret = s.ret.as_ref().map(|t| substitute(t, &subst));
+                s
+            };
+            // its fields read as the types they have here (a T that's a String isn't copied)
+            let fields: Vec<Sig> = gt.fields.iter().flatten().filter(|f| f.1).flat_map(|(f, _, t)| field_fns(&gt.name, f, t.as_ref().map(|t| substitute(t, &subst)).as_ref())).collect();
+            m.fields.insert(inst.clone(), fields);
             let mut ms: Vec<Sig> = Vec::new();
-            for mut s in m.methods.get(name).cloned().unwrap_or_default() {
+            for s in m.methods.get(&gt.name).cloned().unwrap_or_default() {
                 if let Some(w) = skip.get(&format!("{line}::{}", s.name)) {
                     m.left_out.push(format!("{inst}::{} (rustc: {w})", s.name));
                     continue;
                 }
-                s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| substitute(t, &subst)))).collect();
-                s.ret = s.ret.as_ref().map(|t| substitute(t, &subst));
-                ms.push(s);
+                ms.push(put(s));
             }
             m.methods.insert(inst.clone(), ms);
             *made.last_mut().unwrap() = Some(inst.clone());
@@ -303,7 +317,8 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
             continue;
         }
         // a method of a type (the segment before it names one in that module), or a fn
-        let method = owner.last().filter(|t| types.get(*t).is_some_and(|tm| tm[..] == owner[..owner.len() - 1]));
+        let method = owner.split_last().and_then(|(t, tm)| types.iter().find(|(key, m)| base(key) == t && m[..] == *tm)).map(|(key, _)| key.clone());
+        let method = method.as_ref();
         let found = match method {
             Some(t) => m.methods.get(t).and_then(|ms| ms.iter().find(|s| s.name == *name && !s.generics.is_empty())).cloned(),
             None => m.fns.iter().find(|(md, s)| md[..] == owner[..] && s.name == *name && !s.generics.is_empty()).map(|x| x.1.clone()),
@@ -353,7 +368,7 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
         s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| substitute(t, &subst)))).collect();
         s.ret = s.ret.as_ref().map(|t| substitute(t, &subst));
         s.generics.clear();
-        s.call = Some(if rust.is_empty() { name.to_string() } else { format!("{name}::<{}>", rust.join(", ")) });
+        s.call = Some(if rust.is_empty() { raw(name) } else { format!("{}::<{}>", raw(name), rust.join(", ")) });
         s.name = inst;
         s.src = format!("{} [{}]", s.src, g.generics.iter().zip(&args).map(|(p, a)| format!("{p} = {a}")).collect::<Vec<_>>().join(", "));
         match method {
@@ -362,6 +377,30 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
         }
     }
     made
+}
+
+/// a lent number as a closure or a Volt type's method takes it: by reference (none: a char or a
+/// String, which Volt has nothing to refer to)
+fn number_ref(t: Ty) -> Option<Ty> {
+    match t {
+        Ty::Lent(x) if matches!(*x, Ty::Prim(_)) => Some(Ty::Ref(x, false)),
+        Ty::Lent(_) => None,
+        t => Some(t),
+    }
+}
+
+/// is t Clone, as far as its own types say?
+fn cloneable(t: &Ty, m: &Model) -> bool {
+    match t {
+        Ty::Named(n) => m.types.iter().find(|t| t.name == *n).is_none_or(|t| t.clone),
+        Ty::Opt(x) | Ty::Vec(x) | Ty::Array(x, _) | Ty::Boxed(x) => cloneable(x, m),
+        _ => true,
+    }
+}
+
+/// a path's first type argument (Option<T>'s T)
+fn first_arg(t: &Json) -> Option<&Json> {
+    t.get("resolved_path")?.get("args")?.get("angle_bracketed")?.get("args")?.arr().first()?.get("type")
 }
 
 /// &Vec<T> or &mut Vec<T> (both readers): a borrowed Vec the shim makes from Volt's T[..] (a slice,
@@ -406,6 +445,86 @@ fn coll_in(g: &Gen, t: &Ty) -> Option<(String, String)> {
     })
 }
 
+/// a name as Rust code writes it: r#match for a keyword (rustdoc and the reader drop the r#)
+fn raw(n: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let", "loop",
+        "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where",
+        "while", "yield",
+    ];
+    if KEYWORDS.contains(&n) { format!("r#{n}") } else { n.to_string() }
+}
+
+/// the handle of trait `name`'s objects, as the model names it: dyn_Shape, geo::dyn_Shape
+fn dyn_key(name: &str) -> String {
+    let own = base(name);
+    format!("{}dyn_{own}", &name[..name.len() - own.len()])
+}
+
+/// how a field of type t is read in place, as $p names it: a copy of what's Copy, the rest lent (a
+/// reference to it, or its own parts'), and the type that gives; None for what can't be (a closure,
+/// a trait's object). Nothing is moved out of the field, or cloned: rustdoc doesn't always say
+/// whether a type can be
+fn lend(t: &Ty, p: &str) -> Option<(String, Ty)> {
+    // the parts of something that holds one
+    let part = |x: &Ty| lend(x, "(*w)").map(|(e, t)| (format!("|w| {e}"), t));
+    Some(match t {
+        t if copied(t) => (p.to_string(), t.clone()),
+        Ty::Ref(x, _) => (format!("&*{p}"), Ty::Ref(x.clone(), false)),
+        Ty::Slice(e, _) => (format!("&*{p}"), Ty::Slice(e.clone(), false)),
+        Ty::String => (format!("{p}.as_str()"), Ty::Str),
+        Ty::Vec(e) | Ty::Array(e, _) => (format!("{p}.as_slice()"), Ty::Slice(e.clone(), false)),
+        Ty::Named(_) | Ty::SelfTy => (format!("&{p}"), Ty::Ref(Box::new(t.clone()), false)),
+        // what a Box, an Rc or an Arc points to; what a Cow holds
+        Ty::Boxed(x) | Ty::Shared(x, _) => lend(x, &format!("(*{p})"))?,
+        Ty::Cow(x) => (format!("&*{p}"), (**x).clone()),
+        Ty::Opt(x) => {
+            let (e, t) = part(x)?;
+            (format!("{p}.as_ref().map({e})"), Ty::Opt(Box::new(t)))
+        }
+        Ty::Res(x) => {
+            let (e, t) = part(x)?;
+            (format!("{p}.as_ref().map({e})"), Ty::Res(Box::new(t)))
+        }
+        Ty::Fails(x, err) => {
+            let (e, t) = part(x)?;
+            (format!("{p}.as_ref().map({e})"), Ty::Fails(Box::new(t), err.clone()))
+        }
+        Ty::Tuple(es) => {
+            let parts = es.iter().enumerate().map(|(i, (n, x))| lend(x, &format!("{p}.{i}")).map(|(e, t)| (e, (n.clone(), t)))).collect::<Option<Vec<_>>>()?;
+            let (exprs, tys): (Vec<String>, Vec<(String, Ty)>) = parts.into_iter().unzip();
+            (format!("({},)", exprs.join(", ")), Ty::Tuple(tys))
+        }
+        // its entries, which a map or set result is stored from
+        Ty::Map(k, v) => (format!("{p}.iter().map(|(k, v)| ({}, {}))", lend(k, "(*k)")?.0, lend(v, "(*v)")?.0), t.clone()),
+        Ty::Set(x) => (format!("{p}.iter().map({})", part(x)?.0), t.clone()),
+        _ => return None,
+    })
+}
+
+/// a type that's Copy, whatever it names
+fn copied(t: &Ty) -> bool {
+    match t {
+        Ty::Unit | Ty::Prim(_) | Ty::Char | Ty::Str | Ty::Ptr(..) | Ty::Ref(_, false) | Ty::Slice(_, false) => true,
+        Ty::Opt(x) | Ty::Array(x, _) => copied(x),
+        Ty::Tuple(es) => es.iter().all(|(_, x)| copied(x)),
+        _ => false,
+    }
+}
+
+/// a handle's public field f: f(), a copy of it (lent, where a method's & result would be), and
+/// set_f(v), for a type the value can be moved into (one that borrows can't: Volt's text is freed)
+fn field_fns(ty: &str, f: &str, t: Option<&Ty>) -> Vec<Sig> {
+    let place = format!("$r.{}", raw(f));
+    let (get, ret) = t.and_then(|t| lend(t, &place)).unzip();
+    let sig = |name: String, recv: Recv, params, ret, call| Sig { name, recv, params, ret, skip: None, src: format!("{ty}'s field {f}"), generics: Vec::new(), thread_bounds: Vec::new(), field: true, call: Some(call) };
+    let mut out = vec![sig(f.to_string(), Recv::Ref, Vec::new(), ret, get.unwrap_or_else(|| place.clone()))];
+    if let Some(t) = t.filter(|t| arg_ok(t) || matches!(t, Ty::Map(k, v) if arg_ok(k) && arg_ok(v)) || matches!(t, Ty::Set(e) if arg_ok(e))) {
+        out.push(sig(format!("set_{f}"), Recv::Mut, vec![("value".to_string(), Some(t.clone()))], Some(Ty::Unit), format!("{place} = $a")));
+    }
+    out
+}
+
 /// a type as Rust code names it from the shim
 fn rust_ty(t: &Ty, lib: &str, types: &BTreeMap<String, Vec<String>>) -> String {
     match t {
@@ -423,8 +542,8 @@ fn rust_ty(t: &Ty, lib: &str, types: &BTreeMap<String, Vec<String>>) -> String {
         Ty::Inst(n, args) => format!("{}<{}>", rust_ty(&Ty::Named(n.clone()), lib, types), args.iter().map(|a| rust_ty(a, lib, types)).collect::<Vec<_>>().join(", ")),
         Ty::Named(n) => {
             let mut p = vec![lib.to_string()];
-            p.extend(types.get(n).cloned().unwrap_or_default());
-            p.push(n.clone());
+            p.extend(types.get(n).iter().flat_map(|m| m.iter()).map(|m| raw(m)));
+            p.push(raw(base(n)));
             format!("::{}", p.join("::"))
         }
         _ => "_".into(),
@@ -507,13 +626,13 @@ fn without(m: &mut Model, gone: &[(Vec<String>, String)]) {
     let has = |module: &Vec<String>, name: &str| gone.iter().any(|(gm, gn)| gm == module && gn == name);
     m.fns.retain(|(module, s)| !has(module, &s.name));
     m.consts.retain(|(module, name, _, _)| !has(module, name));
-    let types: Vec<String> = m.types.iter().filter(|t| has(&t.module, &t.name)).map(|t| t.name.clone()).collect();
+    let types: Vec<String> = m.types.iter().filter(|t| has(&t.module, base(&t.name))).map(|t| t.name.clone()).collect();
     // a trait gone takes its objects' handle (dyn_T) with it
-    let traits: Vec<String> = m.traits.iter().filter(|t| has(&t.module, &t.name)).map(|t| format!("dyn_{}", t.name)).collect();
-    m.traits.retain(|t| !has(&t.module, &t.name));
-    m.types.retain(|t| !has(&t.module, &t.name) && !traits.contains(&t.name));
-    let gone_traits: Vec<String> = traits.iter().map(|t| t["dyn_".len()..].to_string()).collect();
-    m.impls.retain(|(ty, tr)| !traits.contains(ty) && !gone_traits.contains(tr) && !types.contains(ty));
+    let traits: Vec<String> = m.traits.iter().filter(|t| has(&t.module, base(&t.name))).map(|t| t.name.clone()).collect();
+    let dyns: Vec<String> = traits.iter().map(|t| dyn_key(t)).collect();
+    m.traits.retain(|t| !traits.contains(&t.name));
+    m.types.retain(|t| !types.contains(&t.name) && !dyns.contains(&t.name));
+    m.impls.retain(|(ty, tr)| !dyns.contains(ty) && !traits.contains(tr) && !types.contains(ty));
     for t in types {
         m.methods.remove(&t);
     }
@@ -524,7 +643,8 @@ struct Doc<'a> {
     idx: &'a BTreeMap<String, Json>,
     dir: &'a Path,
     m: Model,
-    /// each public type's name, by id: its shallowest public path's
+    /// each public type's name (or path, when another has the name: key_of), by id: its shallowest
+    /// public path's
     names: BTreeMap<String, String>,
     /// the items under a #[cfg] that names doc (rustdoc sets it; the build doesn't)
     doc_only: Vec<(Vec<String>, String)>,
@@ -566,13 +686,16 @@ impl<'a> Doc<'a> {
         if root_items > 0 && items.is_empty() && idx.values().filter(|it| it.get("crate_id").and_then(Json::key).as_deref() == Some("0")).any(|it| it.get("visibility").and_then(Json::str) == Some("public") && it.get("inner").and_then(|i| i.get("function")).is_some()) {
             return None;
         }
-        for (_, id, name) in &items {
+        for (module, id, name) in &items {
             let inner = d.idx.get(id).and_then(|it| it.get("inner"));
+            // (two modules' types of one name are told apart by their paths: key_of)
             if inner.is_some_and(|i| i.get("struct").is_some() || i.get("enum").is_some()) && !d.names.contains_key(id) {
-                d.names.insert(id.clone(), name.clone());
+                let key = key_of(module, name, |n| d.names.values().any(|x| x == n));
+                d.names.insert(id.clone(), key);
             }
             if inner.is_some_and(|i| i.get("trait").is_some()) && !d.traits.contains_key(id) {
-                d.traits.insert(id.clone(), name.clone());
+                let key = key_of(module, name, |n| d.traits.values().any(|x| x == n));
+                d.traits.insert(id.clone(), key);
             }
         }
         for (id, name) in d.traits.clone() {
@@ -594,13 +717,17 @@ impl<'a> Doc<'a> {
             } else if let Some(body) = inner.get("struct").or_else(|| inner.get("enum")) {
                 // a type re-exported again is the same type, under its shallowest path
                 if made.insert(id.clone()) {
-                    d.typedef(module, name, it, body, inner.get("enum").is_some());
+                    let key = d.names.get(&id).cloned().unwrap_or(name);
+                    d.typedef(module, key, it, body, inner.get("enum").is_some());
                 }
             } else if let Some(c) = inner.get("constant") {
                 d.constant(module, name, c);
+            } else if inner.get("static").is_some() {
+                d.m.left_out.push(format!("static {name} (a pub fn returning it can be called)"));
             } else if let Some(t) = inner.get("trait") {
                 if made.insert(id.clone()) {
-                    d.traitdef(module, name, t);
+                    let key = d.traits.get(&id).cloned().unwrap_or(name);
+                    d.traitdef(module, key, t);
                 }
             }
         }
@@ -622,7 +749,7 @@ impl<'a> Doc<'a> {
             self.inst(&ty, &tr, args, &recv, &types);
         }
         for (e, fields) in self.struct_errs.take() {
-            self.m.enums.entry(e.clone()).or_insert_with(|| (vec![Variant { name: e, fields, named: true, tuple: false, whole: true }], false));
+            self.m.enums.entry(e.clone()).or_insert_with(|| (vec![Variant { name: base(&e).to_string(), fields, named: true, tuple: false, whole: true }], false));
         }
         for (h, (tr, args)) in self.dyn_insts.take() {
             let (Some(td), Some((gps, assoc))) = (self.m.traits.iter().find(|t| t.name == tr).cloned(), self.trait_params.get(&tr).cloned()) else { continue };
@@ -656,7 +783,7 @@ impl<'a> Doc<'a> {
                 } else if count[&(ty.clone(), c.clone())] > 1 {
                     self.m.left_out.push(format!("{ty}'s {tr}::{c} (another trait's const has its name)"));
                 } else {
-                    self.m.methods.entry(ty.clone()).or_default().push(Sig { name: c.clone(), recv: Recv::None, params: Vec::new(), ret: Some(cty), skip: None, src: format!("const {c} (of {tr})"), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("<{recv} as {tpath}>::{c}")) });
+                    self.m.methods.entry(ty.clone()).or_default().push(Sig { name: c.clone(), recv: Recv::None, params: Vec::new(), ret: Some(cty), skip: None, src: format!("const {c} (of {tr})"), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("<{recv} as {tpath}>::{}", raw(&c))) });
                 }
             }
         }
@@ -713,7 +840,7 @@ impl<'a> Doc<'a> {
                 let mut s = s.clone();
                 s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| substitute(t, &map)))).collect();
                 s.ret = s.ret.as_ref().map(|t| substitute(t, &map));
-                s.call = Some(format!("<{recv} as {tpath}{gargs}>::{}", s.name));
+                s.call = Some(format!("<{recv} as {tpath}{gargs}>::{}", raw(&s.name)));
                 (s, *provided)
             })
             .collect();
@@ -723,8 +850,8 @@ impl<'a> Doc<'a> {
 
     fn trait_rust_path(&self, td: &TraitDef) -> String {
         let mut p = vec![self.lib.clone()];
-        p.extend(td.module.iter().cloned());
-        p.push(td.name.clone());
+        p.extend(td.module.iter().map(|m| raw(m)));
+        p.push(raw(base(&td.name)));
         format!("::{}", p.join("::"))
     }
 
@@ -758,7 +885,7 @@ impl<'a> Doc<'a> {
         if !args.iter().all(arg_ok) {
             return None;
         }
-        let handle = format!("dyn_{name}_{}", args.iter().map(mangle_ty).collect::<Vec<_>>().join("_"));
+        let handle = format!("{}_{}", dyn_key(&name), args.iter().map(mangle_ty).collect::<Vec<_>>().join("_"));
         // (one name, one instance)
         let mut insts = self.dyn_insts.borrow_mut();
         if insts.get(&handle).is_some_and(|x| x.1 != args) {
@@ -832,7 +959,7 @@ impl<'a> Doc<'a> {
 
     /// a function or method, under the name it's called by
     fn sig(&self, it: &Json, f: &Json, name: &str) -> Sig {
-        let mut s = Sig { name: name.to_string(), recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: self.src(it, name), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+        let mut s = Sig { name: name.to_string(), recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: self.src(it, name), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
         let generics = f.get("generics");
         let is_async = f.get("header").and_then(|h| h.get("is_async")).and_then(Json::bool) == Some(true);
         // type parameters make a generic fn, built per instance a program uses (their bounds are
@@ -923,7 +1050,7 @@ impl<'a> Doc<'a> {
             // a pattern (a tuple, _) is no name
             let named = !pname.is_empty() && pname != "_" && pname.chars().all(|c| c.is_alphanumeric() || c == '_');
             let pname = if named { pname.to_string() } else { format!("a{n}") };
-            let mut ty = self.ty(pt);
+            let mut ty = self.lent(pt).or_else(|| self.ty(pt));
             if ty.is_none() && pt.get("impl_trait").is_some() {
                 // (each call's argument type, rustc checking the bound; the shim's call leaves it
                 // to inference, as Rust names no impl Trait argument)
@@ -935,7 +1062,13 @@ impl<'a> Doc<'a> {
         }
         s.ret = match sig.get("output") {
             None | Some(Json::Null) => Some(Ty::Unit),
-            Some(t) => self.ty(t),
+            // (Option<&i32> and Result<&i32, E> too)
+            Some(t) => self.lent(t).or_else(|| match (self.ty(t)?, first_arg(t).and_then(|a| self.lent(a))) {
+                (Ty::Opt(_), Some(x @ Ty::Lent(_))) => Some(Ty::Opt(Box::new(x))),
+                (Ty::Res(_), Some(x @ Ty::Lent(_))) => Some(Ty::Res(Box::new(x))),
+                (Ty::Fails(_, e), Some(x @ Ty::Lent(_))) => Some(Ty::Fails(Box::new(x), e)),
+                (t, _) => Some(t),
+            }),
         };
         // an async fn's result comes from a future
         if is_async {
@@ -968,15 +1101,30 @@ impl<'a> Doc<'a> {
             let pa = tr.get("args").and_then(|a| a.get("parenthesized"))?;
             let mut ps = Vec::new();
             for i in pa.get("inputs").map_or(&[][..], Json::arr) {
-                ps.push(self.ty(i)?);
+                ps.push(match self.lent(i) {
+                    Some(t) => number_ref(t)?,
+                    None => self.ty(i)?,
+                });
             }
             let r = match pa.get("output") {
                 None | Some(Json::Null) => Ty::Unit,
+                Some(o) if self.lent(o).is_some() => return None,
                 Some(o) => self.ty(o)?,
             };
             return Some(Ty::Fn(ps, Box::new(r), pass, kind == "FnOnce"));
         }
         None
+    }
+
+    /// a &i32, &char or &String (and a &mut i32), when t is one
+    fn lent(&self, t: &Json) -> Option<Ty> {
+        let r = t.get("borrowed_ref")?;
+        let mutable = r.get("is_mutable").and_then(Json::bool) == Some(true);
+        match self.ty(r.get("type")?)? {
+            x @ Ty::Prim(_) if mutable => Some(Ty::Ref(Box::new(x), true)),
+            x @ (Ty::Prim(_) | Ty::Char | Ty::String) if !mutable => Some(Ty::Lent(Box::new(x))),
+            _ => None,
+        }
     }
 
     /// the crate's trait a bound list names, when that's all it asks (Send, Sync and Sized aside)
@@ -1001,8 +1149,8 @@ impl<'a> Doc<'a> {
     /// (dyn_T) when it can make them; it and that handle attached by the types implementing it
     fn traitdef(&mut self, module: Vec<String>, name: String, t: &Json) {
         let mut path = vec![String::new(), self.lib.clone()];
-        path.extend(module.iter().cloned());
-        path.push(name.clone());
+        path.extend(module.iter().map(|m| raw(m)));
+        path.push(raw(base(&name)));
         let path = path.join("::");
         let mut td = TraitDef { module: module.clone(), name: name.clone(), methods: Vec::new(), skip: None, params: Vec::new(), foreign: false };
         // its type parameters, then its associated types: Volt's trait takes them all (Source<Item>)
@@ -1037,7 +1185,13 @@ impl<'a> Doc<'a> {
             let mname = it.get("name").and_then(Json::str).unwrap_or("_");
             if let Some(f) = inner.get("function") {
                 let mut s = self.sig(it, f, mname);
-                s.call = Some(format!("{path}::{mname}"));
+                // (a Volt type's method, which Rust calls: &i32 is an i32&, as a closure's is)
+                for (_, t) in &mut s.params {
+                    if let Some(Ty::Lent(_)) = t {
+                        *t = t.take().and_then(number_ref);
+                    }
+                }
+                s.call = Some(format!("{path}::{}", raw(mname)));
                 td.methods.push((s, f.get("has_body").and_then(Json::bool) == Some(true)));
             } else if inner.get("assoc_type").is_some() {
                 td.params.push(mname.to_string());
@@ -1099,7 +1253,7 @@ impl<'a> Doc<'a> {
         }
         let dyn_ok = t.get("is_dyn_compatible").or_else(|| t.get("is_object_safe")).and_then(Json::bool) == Some(true);
         if dyn_ok && td.skip.is_none() && plain {
-            let h = format!("dyn_{name}");
+            let h = dyn_key(&name);
             self.m.types.push(TypeDef { module, name: h.clone(), generic: false, fields: None, variants: None, is_enum: false, clone: false, opaque: true, params: Vec::new(), rust_name: Some(format!("{DYN_BOX}{path}>")) });
             self.m.impls.push((h.clone(), name.clone()));
             for sup in &supers {
@@ -1140,16 +1294,19 @@ impl<'a> Doc<'a> {
         let mut d = TypeDef { module, name: name.clone(), generic: generic(body.get("generics")), fields: None, variants: None, is_enum, clone: false, opaque, params, rust_name: None };
         if let Some(p) = body.get("kind").and_then(|k| k.get("plain")) {
             let mut fields = Vec::new();
+            // (no reference to a #[repr(packed)] struct's field can be made: only what's Copy is read)
+            let packed = it.get("attrs").map_or(&[][..], Json::arr).iter().any(|a| a.get("repr").and_then(|r| r.get("packed")).is_some_and(|p| !p.is_null()) || a.str().or(a.get("other").and_then(Json::str)).is_some_and(|s| s.contains("repr") && s.contains("packed")));
             for fid in p.get("fields").map_or(&[][..], Json::arr) {
                 let Some(f) = fid.key().and_then(|k| self.idx.get(&k)) else { continue };
                 let public = f.get("visibility").and_then(Json::str) == Some("public");
-                let ty = f.get("inner").and_then(|i| i.get("struct_field")).and_then(|t| self.ty(t));
+                let ty = f.get("inner").and_then(|i| i.get("struct_field")).and_then(|t| self.ty(t)).filter(|t| !packed || copied(t));
                 fields.push((f.get("name").and_then(Json::str).unwrap_or("_").to_string(), public, ty));
             }
             // fields rustdoc doesn't show are private
             if p.get("has_stripped_fields").and_then(Json::bool) == Some(true) {
                 fields.push(("_".into(), false, None));
             }
+            self.m.fields.insert(name.clone(), fields.iter().filter(|f| f.1).flat_map(|(f, _, t)| field_fns(&name, f, t.as_ref())).collect());
             d.fields = Some(fields);
         }
         if is_enum {
@@ -1177,11 +1334,11 @@ impl<'a> Doc<'a> {
                 if var.and_then(|x| x.get("kind")).and_then(Json::str) != Some("plain") {
                     plain = false;
                 }
-                if let Some(n) = var.and_then(|x| x.get("discriminant")).and_then(|x| x.get("value")).and_then(Json::str).and_then(|x| int_text(x).parse().ok()) {
+                if let Some(n) = var.and_then(|x| x.get("discriminant")).and_then(|x| x.get("value")).and_then(Json::str).map(|x| int_text(x).parse().unwrap_or(i128::MAX)) {
                     next = n;
                 }
                 vs.push((v.get("name").and_then(Json::str).unwrap_or("_").to_string(), next));
-                next += 1;
+                next = next.wrapping_add(1);
             }
             d.variants = plain.then_some(vs);
             self.m.enums.insert(name.clone(), (full, stripped || opaque));
@@ -1230,7 +1387,7 @@ impl<'a> Doc<'a> {
         // (Volt's own compare and hash it)
         let have: BTreeSet<String> = self.m.methods.get(&name).map(|v| v.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
         let me = Ty::Ref(Box::new(Ty::Named(name.clone())), false);
-        let mk = |n: &str, call: Option<&str>, params: Vec<(String, Option<Ty>)>, ret: Ty, tr: &str| Sig { name: n.into(), recv: Recv::Ref, params, ret: Some(ret), skip: None, src: format!("{n} (impl {tr} for {name})"), generics: Vec::new(), thread_bounds: Vec::new(), call: call.map(String::from) };
+        let mk = |n: &str, call: Option<&str>, params: Vec<(String, Option<Ty>)>, ret: Ty, tr: &str| Sig { name: n.into(), recv: Recv::Ref, params, ret: Some(ret), skip: None, src: format!("{n} (impl {tr} for {name})"), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: call.map(String::from) };
         let mut extra = Vec::new();
         if std_tr.contains("Display") {
             extra.push(mk("to_string", None, Vec::new(), Ty::String, "std::fmt::Display"));
@@ -1451,7 +1608,7 @@ fn mangle_ty(t: &Ty) -> String {
         Ty::Char => "char".into(),
         Ty::Str => "str".into(),
         Ty::String => "string".into(),
-        Ty::Named(n) => n.clone(),
+        Ty::Named(n) => n.replace("::", "_"),
         Ty::Vec(e) => format!("vec_{}", mangle_ty(e)),
         Ty::Opt(e) => format!("opt_{}", mangle_ty(e)),
         Ty::Array(e, n) => format!("arr{n}_{}", mangle_ty(e)),
@@ -1652,10 +1809,14 @@ impl Walker {
                             plain = false;
                         }
                         if let Some(eq) = v.iter().position(|x| *x == Tok::P("=".into())) {
-                            next = int_value(&v[eq + 1..]).unwrap_or(next);
+                            let Some(x) = int_value(&v[eq + 1..]) else {
+                                self.m.left_out.push(format!("{name} (an enum whose {vn} has a value bolt can't work out)"));
+                                return;
+                            };
+                            next = x;
                         }
                         vs.push((vn.clone(), next));
-                        next += 1;
+                        next = next.wrapping_add(1);
                     }
                     d.variants = plain.then_some(vs);
                 }
@@ -1807,7 +1968,7 @@ fn sig(item: &[Tok]) -> Sig {
         _ => String::new(),
     };
     let head = item.iter().position(|x| matches!(x, Tok::P(p) if p == "{" || p == ";")).unwrap_or(item.len());
-    let mut s = Sig { name, recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: toks_line(&item[..head]), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+    let mut s = Sig { name, recv: Recv::None, params: Vec::new(), ret: Some(Ty::Unit), skip: None, src: toks_line(&item[..head]), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
     if item[..k].iter().any(|x| *x == Tok::Id("async".into())) {
         s.skip = Some("it's async");
     }
@@ -1940,8 +2101,8 @@ impl Rust {
             return r.clone();
         }
         let mut p = vec![self.lib.clone()];
-        p.extend(def.module.iter().cloned());
-        p.push(def.rust_name.clone().unwrap_or_else(|| def.name.clone()));
+        p.extend(def.module.iter().map(|m| raw(m)));
+        p.push(def.rust_name.clone().unwrap_or_else(|| raw(base(&def.name))));
         format!("::{}", p.join("::"))
     }
 
@@ -1975,8 +2136,8 @@ impl Rust {
     /// a trait's Rust path, from the shim
     fn trait_path(&self, t: &TraitDef) -> String {
         let mut p = vec![self.lib.clone()];
-        p.extend(t.module.iter().cloned());
-        p.push(t.name.clone());
+        p.extend(t.module.iter().map(|m| raw(m)));
+        p.push(raw(base(&t.name)));
         format!("::{}", p.join("::"))
     }
 
@@ -2150,6 +2311,18 @@ impl Lang for Rust {
                 let mut q = self.param(g, l, a)?;
                 q.arg = format!("&{}", q.arg);
                 return Some(q);
+            }
+            // &i32, &String: the value, made for the call
+            Ty::Lent(x) => {
+                let mut q = self.param(g, x, a)?;
+                q.arg = format!("&{}", q.arg);
+                return Some(q);
+            }
+            // &mut i32: Volt's, where it is
+            Ty::Ref(x, true) if matches!(**x, Ty::Prim(_)) => {
+                let Ty::Prim(x) = **x else { return None };
+                p.params.push(format!("{a}: *mut {x}"));
+                p.arg = format!("&mut *{a}");
             }
             // Rc<T> or Arc<T> of a value (&Rc<T>: lent): one made for the call
             Ty::Shared(x, arc) if shared_value(g, x) => {
@@ -2536,6 +2709,17 @@ impl Lang for Rust {
                 q.store = q.store.replace("$v", "(*$v)");
                 q
             }
+            Ty::Lent(x) => {
+                let mut q = self.out(g, x, o, owned)?;
+                q.store = q.store.replace("$v", "(*$v)");
+                q
+            }
+            Ty::Opt(x) if matches!(**x, Ty::Lent(_)) => {
+                let Ty::Lent(x) = &**x else { return None };
+                let mut q = self.out(g, &Ty::Opt(x.clone()), o, owned)?;
+                q.store = q.store.replace("$v", "$v.cloned()");
+                q
+            }
             // the value out of its box
             Ty::Boxed(x) if matches!(**x, Ty::Named(_) | Ty::Prim(_) | Ty::Char | Ty::String | Ty::Vec(_)) => {
                 let mut q = self.out(g, x, o, owned)?;
@@ -2774,7 +2958,7 @@ impl Lang for Rust {
                     (format!(" -> {}", self.cb_rust_ty(g, r)?), p1.iter().map(|l| format!("{l} ")).collect(), format!(" {v}"))
                 }
             };
-            let head = format!("fn {n}({}){rret}", rps.join(", "));
+            let (head, method) = (format!("fn {}({}){rret}", raw(n), rps.join(", ")), format!("{tp}::{}", raw(n)));
             let pre = ppre.iter().map(|l| format!("{l} ")).collect::<String>() + &pre;
             let post: String = post.iter().map(|l| format!(" {l}")).collect();
             let call = |f: &str| format!("unsafe {{ {pre}{f}({});{post}{value} }}", args.join(", "));
@@ -2788,12 +2972,12 @@ impl Lang for Rust {
             let me = if s.recv == Recv::Mut { "&mut " } else { "&" };
             let mut fwd = vec![format!("{me}self.0")];
             fwd.extend(names.iter().cloned());
-            fwds.push((n.clone(), format!("    {head} {{\n        {tp}::{n}({})\n    }}\n", fwd.join(", ")), *provided));
+            fwds.push((n.clone(), format!("    {head} {{\n        {method}({})\n    }}\n", fwd.join(", ")), *provided));
             if *provided {
                 fields.push(format!("    m_{n}: Option<{fty}>,"));
                 let mut d = vec![format!("{me}d")];
                 d.extend(names.iter().cloned());
-                let default = format!("{{\n                let {}d = Def_{mg}_{n}(Volt_{mg} {{ env: self.env, t: VT_{mg} {{ drop: None, ..self.t }} }});\n                {tp}::{n}({})\n            }}", if s.recv == Recv::Mut { "mut " } else { "" }, d.join(", "));
+                let default = format!("{{\n                let {}d = Def_{mg}_{n}(Volt_{mg} {{ env: self.env, t: VT_{mg} {{ drop: None, ..self.t }} }});\n                {method}({})\n            }}", if s.recv == Recv::Mut { "mut " } else { "" }, d.join(", "));
                 let _ = write!(imp, "    {head} {{\n        match self.t.m_{n} {{\n            Some(f) => {{\n                let mut w = false;\n                match {asked} {{\n                    Some(v) => v,\n                    None => {default},\n                }}\n            }}\n            None => {default}\n        }}\n    }}\n");
             } else {
                 fields.push(format!("    m_{n}: {fty},"));
@@ -2817,17 +3001,21 @@ impl Lang for Rust {
 
     fn call(&self, _g: &Gen, module: &[String], s: &Sig, self_ty: Option<&TypeInfo>, recv: Option<&str>, args: &[String]) -> String {
         let args = args.join(", ");
+        // a field of a handle's: read, or set to $a
+        if let (Some(r), Some(f), true) = (recv, &s.call, s.field) {
+            return f.replace("$r", r).replace("$a", &args);
+        }
         match (recv, self_ty) {
             // a trait's method: Trait::method(recv, ..), whichever other traits have one so named
             (Some(r), _) if s.call.as_ref().is_some_and(|c| c.starts_with("::") || c.starts_with('<')) => format!("{}({r}{}{args})", s.call.as_ref().unwrap(), if args.is_empty() { "" } else { ", " }),
             // an associated const: <T as Trait>::NAME, its value
             (None, Some(_)) if s.call.as_ref().is_some_and(|c| c.starts_with('<')) => s.call.clone().unwrap_or_default(),
-            (Some(r), _) => format!("{r}.{}({args})", s.call.as_ref().unwrap_or(&s.name)),
-            (None, Some(ti)) => format!("<{}>::{}({args})", self.path(&ti.def), s.call.as_ref().unwrap_or(&s.name)),
+            (Some(r), _) => format!("{r}.{}({args})", s.call.clone().unwrap_or_else(|| raw(&s.name))),
+            (None, Some(ti)) => format!("<{}>::{}({args})", self.path(&ti.def), s.call.clone().unwrap_or_else(|| raw(&s.name))),
             (None, None) => {
                 let mut p = vec![self.lib.clone()];
-                p.extend(module.iter().cloned());
-                p.push(s.call.clone().unwrap_or_else(|| s.name.clone()));
+                p.extend(module.iter().map(|m| raw(m)));
+                p.push(s.call.clone().unwrap_or_else(|| raw(&s.name)));
                 format!("::{}({args})", p.join("::"))
             }
         }
@@ -2885,7 +3073,7 @@ impl Lang for Rust {
         for (vi, v) in vs.iter().enumerate() {
             let binds: Vec<String> = (0..v.fields.len()).map(|fi| format!("f{fi}")).collect();
             // with .. (a #[non_exhaustive] variant's fields may grow; V() is a tuple variant)
-            let mut fs: Vec<String> = if v.named { v.fields.iter().zip(&binds).map(|((n, _), b)| format!("{n}: {b}")).collect() } else { binds.clone() };
+            let mut fs: Vec<String> = if v.named { v.fields.iter().zip(&binds).map(|((n, _), b)| format!("{}: {b}", raw(n))).collect() } else { binds.clone() };
             fs.push("..".into());
             let pat = match (v.tuple, v.named) {
                 (false, false) => String::new(),
@@ -2919,7 +3107,7 @@ impl Lang for Rust {
             if v.whole {
                 let _ = writeln!(arms, "            {ti_path}{pat} => {{ {st}}}");
             } else {
-                let _ = writeln!(arms, "            {ti_path}::{}{pat} => {{ {st}}}", v.name);
+                let _ = writeln!(arms, "            {ti_path}::{}{pat} => {{ {st}}}", raw(&v.name));
             }
         }
         // a variant the shim's view doesn't show (#[non_exhaustive], hidden): its text (none for a
@@ -2938,6 +3126,7 @@ impl Lang for Rust {
             Kind::Plain => {
                 let (mut fields, mut from, mut to) = (String::new(), String::new(), String::new());
                 for (f, _, t) in ti.def.fields.clone().unwrap_or_default() {
+                    let f = raw(&f);
                     match t {
                         Some(Ty::Prim(x)) => {
                             let _ = writeln!(fields, "    pub {f}: {x},");
@@ -2980,13 +3169,14 @@ impl Lang for Rust {
                 let mut from = format!("fn from_{mg}(x: i64) -> {rp} {{\n    match x {{\n");
                 let mut to = format!("fn to_{mg}(x: &{rp}) -> i64 {{\n    match x {{\n");
                 for (n, x) in &vs {
+                    let (n, x) = (raw(n), tag(*x));
                     let _ = writeln!(from, "        {x} => {rp}::{n},");
                     let _ = writeln!(to, "        {rp}::{n} => {x},");
                 }
-                let first = vs.first().map_or(String::new(), |x| x.0.clone());
+                let first = vs.first().map_or(String::new(), |x| raw(&x.0));
                 let _ = write!(from, "        _ => {rp}::{first},\n    }}\n}}\n");
                 // a wildcard for #[non_exhaustive] enums (unreachable, and allowed, for the others)
-                let _ = write!(to, "        _ => {},\n    }}\n}}\n\n", vs.first().map_or(0, |x| x.1));
+                let _ = write!(to, "        _ => {},\n    }}\n}}\n\n", vs.first().map_or(0, |x| tag(x.1)));
                 out.push_str(&from);
                 out.push_str(&to);
             }
@@ -3124,7 +3314,14 @@ mod tests {
         assert_eq!(g.types["Shape"].kind, Kind::Handle);
         assert!(g.types["Shape"].def.clone);
         assert_eq!(g.types["Color"].kind, Kind::Enum);
-        let (_, volt) = g.write("the crate");
+        // a variant's value that's an expression is worked out, or its enum is left out, saying so
+        let mut w = Walker::default();
+        w.walk(&lex("pub enum Mode { Read = 1 << 2, Write, All = 4 * 1024 }\npub enum Odd { A = BASE + 1, B }"), &[], Path::new("/none"));
+        let odd = w.model();
+        assert_eq!(odd.types.len(), 1);
+        assert_eq!(odd.types[0].variants, Some(vec![("Read".into(), 4), ("Write".into(), 5), ("All".into(), 4096)]));
+        assert_eq!(odd.left_out, ["Odd (an enum whose A has a value bolt can't work out)"]);
+        let (_, volt, _) = g.write("the crate");
         assert!(volt.contains("namespace shapes {") && volt.contains("attach fn new(static this: geom::shapes::Shape, n: str) -> geom::shapes::Shape") && volt.contains("val LIMIT: i32 = -3;"), "{volt}");
     }
 }

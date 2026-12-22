@@ -1,6 +1,6 @@
 // slice.sort on integers (a radix sort past 256 elements) gives the same order as sorting by cmp
-// (a merge sort), for signed and unsigned types of each size, with negatives, duplicates and
-// small inputs; sort_by keeps equal elements in their order
+// (a merge sort), for signed and unsigned types of each size (128 bits and odd widths too), with
+// negatives, duplicates and small inputs; sort_by keeps equal elements in their order
 use std::io;
 
 var seed: u64 = 88172645463325252;
@@ -41,6 +41,9 @@ fn main() -> void {
         var i32s: std::vec<i32> = {};
         var u16s: std::vec<u16> = {};
         var i8s: std::vec<i8> = {};
+        var i128s: std::vec<i128> = {};
+        var u100s: std::vec<u100> = {};
+        var i7s: std::vec<i7> = {};
         for (k) in 0..n {
             val r = next();
             i64s.push(@cast<i64>(r)) catch @panic("oom");
@@ -48,12 +51,19 @@ fn main() -> void {
             i32s.push(@cast<i32>(r % 2001) - 1000) catch @panic("oom");
             u16s.push(@cast<u16>(r >> 48)) catch @panic("oom");
             i8s.push(@cast<i8>(@cast<i64>(r % 256) - 128)) catch @panic("oom");
+            val wide = (@cast<u128>(r) << 64) | @cast<u128>(next());
+            i128s.push(@cast<i128>(wide)) catch @panic("oom");
+            u100s.push(@cast<u100>(wide)) catch @panic("oom");
+            i7s.push(@cast<i7>(@cast<i64>(r % 128) - 64)) catch @panic("oom");
         }
         if (agrees(&i64s)) { ok += 1; }
         if (agrees(&u64s)) { ok += 1; }
         if (agrees(&i32s)) { ok += 1; }
         if (agrees(&u16s)) { ok += 1; }
         if (agrees(&i8s)) { ok += 1; }
+        if (agrees(&i128s)) { ok += 1; }
+        if (agrees(&u100s)) { ok += 1; }
+        if (agrees(&i7s)) { ok += 1; }
     }
     // stability with a custom order: equal keys keep their tags' order
     var ks: std::vec<keyed> = {};
@@ -69,7 +79,7 @@ fn main() -> void {
             stable = false;
         }
     }
-    std::println("{} of 15 agree, stable {}", ok, stable);
+    std::println("{} of 24 agree, stable {}", ok, stable);
 }
 // flags: --leak-check
-// expect: 15 of 15 agree, stable true
+// expect: 24 of 24 agree, stable true

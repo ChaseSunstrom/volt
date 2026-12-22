@@ -167,6 +167,9 @@ function lists() {
     console.log("close_if", c1, m.close_if(null));
     console.log("close_all", m.close_all(ab));
     console.log("some", m.count_some([1, null, 3]));
+    const pier = { name: "pier", at: 4 };
+    const next = m.stop_after(pier, 3);
+    console.log("stop", next.name, next.at, +(m.stop_after(null, 3) === null), "total", m.stops_total([pier, null, pier]));
     console.log("rows", m.total_rows([[1, 2], [3]]));
     console.log("arrays", ...m.rotated([11, 12, 13]), ...m.swapped([1.5, 2.5]), ...m.bumped([1, 2, 3]));
     {

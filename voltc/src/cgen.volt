@@ -65,7 +65,7 @@ fn int_wrap_c(k: int_ty) -> str {
     return "volt_u128";
 }
 
-// n itself, or "" when n is a C keyword (put_member prefixes those with volt_kw_)
+// n itself, or "" when n is a C keyword
 fn c_member(n: str) -> str {
     val kw: str[49] = { "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local", "asm", "typeof", "bool", "true", "false" };
     for (k) in kw {
@@ -76,7 +76,6 @@ fn c_member(n: str) -> str {
     return n;
 }
 
-// n as a C member name, renamed volt_kw_n when it is a C keyword
 // the real type of C's complex when t is the import's cf32 or cf64 (volt_cf32, volt_cf64): a header
 // struct's member of that type is C's _Complex, laid out alike
 attach fn c_complex_of(this: cgen&, t: u32) -> str? {
@@ -103,6 +102,7 @@ attach fn complex_member(this: cgen&, t: u32, mt: u32) -> bool {
     }
 }
 
+// n as a C member name, renamed volt_kw_n when it is a C keyword
 attach fn put_member(this: cgen&, out: std::string&, n: str) -> void {
     if (n.len > 0 && n[0] == '@') {
         // padding in Volt's copy of a C struct (clang.volt's pad_fields): @pad0 is volt_pad0
@@ -537,7 +537,12 @@ attach fn member_name(this: cgen&, out: std::string&, agg: u32, i: u32) -> void 
                 out.append("?");
                 return;
             };
-            this.put_member(out, fs.at(@cast<usize>(i)).name);
+            val n = fs.at(@cast<usize>(i)).name;
+            if (this.c.header_struct(s) && !starts_with(n, "@")) {
+                out.append(this.c.c_member(s, @cast<usize>(i)) ?? n);
+                return;
+            }
+            this.put_member(out, n);
         },
         .TUPLE(ts, names) => {
             out.push('f');
@@ -700,7 +705,7 @@ fn q_op(op: binop_ir) -> str? {
 
 // an f128 constant of these bits for the prelude, exact on every path: volt_q_hex and the hex float
 // text (-0x1.8p+1) a native quad type reads when it's finite, else volt_q_lit and the double text
-// that is the same inf or NaN; the soft path's vector holds the bits (T-0477)
+// that is the same inf or NaN; the soft path's vector holds the bits
 fn quad_lit(out: std::string&, bits: u128) -> void {
     val e = @cast<i64>((bits >> 112) & 32767);
     var frac = bits & ((@cast<u128>(1) << 112) - 1);
@@ -766,7 +771,7 @@ attach fn q_conv(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
         out.append(", ");
         quad_lit(out, 0);
         out.append("))");
-    } else {
+    } else if (this.c.t.is_float(t)) {
         out.append("((");
         out.append(this.ty(t));
         out.append(")volt_q_to(");
@@ -774,6 +779,62 @@ attach fn q_conv(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
         out.append(", ");
         this.expr(out, x);
         out.append("))");
+    } else {
+        this.float_to_int(out, x, t);
+    }
+}
+
+// float x as int t: toward zero, a value past t's range giving its nearest end and a NaN 0 (the
+// prelude's volt_f64_to_*, as LLVM's saturating conversions; C leaves both undefined)
+attach fn float_to_int(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
+    var k = this.c.t.int_of(t) ?? int_ty::U32;
+    match (*this.c.t.get(t)) {
+        .ENUM(e) => { k = this.c.ei(e).tag; },
+        default => {},
+    }
+    if (this.in_init) {
+        // C takes no call in an initializer: the constant's value
+        val b = this.q_fold(x);
+        if (b) {
+            this.int_lit(out, sat_int(b, k), t);
+            return;
+        }
+    }
+    val kind = this.q_kind(t);
+    val clamp = k.bits() != 32 && k.bits() != 64 && k.bits() != 128;
+    out.append("((");
+    out.append(this.ty(t));
+    out.push(')');
+    if (clamp) {
+        out.append("volt_sat_");
+        out.append(kind);
+        out.push('(');
+    }
+    if (this.is_f128(this.c.ir.ty_of(x))) {
+        out.append("volt_f128_to_");
+    } else if (k.bits() > 64 && this.float_bits(this.c.ir.ty_of(x)) == 16) {
+        out.append("volt_f16_to_");
+    } else {
+        out.append("volt_f64_to_");
+    }
+    out.append(kind);
+    out.push('(');
+    this.full(out, x);
+    out.push(')');
+    if (clamp) {
+        out.append(", ");
+        out.append_uint(@cast<u64>(k.bits()));
+        out.push(')');
+    }
+    out.push(')');
+}
+
+// how many bits an integer or an enum's number has (0 for anything else)
+attach fn int_bits_of(this: cgen&, t: u32) -> u32 {
+    match (*this.c.t.get(t)) {
+        .INT(k) => { return k.bits(); },
+        .ENUM(e) => { return this.c.ei(e).tag.bits(); },
+        default => { return 0; },
     }
 }
 
@@ -798,7 +859,7 @@ attach fn q_fold(this: cgen&, n: u32) -> u128? {
             }
         },
         .INT(v) => {
-            if (this.c.t.int_of(t) != null) {
+            if (this.int_bits_of(t) != 0) {
                 // a u128's bits past i128's maximum read as a negative i128
                 if (v < 0 && t == int_id(int_ty::U128)) {
                     return std::softfloat::u128_to_f128(false, @cast<u128>(v));
@@ -898,6 +959,14 @@ attach fn int_lit(this: cgen&, out: std::string&, v: i128, t: u32) -> void {
     }
     if (!is_int) {
         // a float (or bool) holding an integer value
+        if (this.is_f128(t)) {
+            quad_lit(out, std::softfloat::i128_to_f128(v));
+            return;
+        }
+        if (v <= -18446744073709551616 || v >= 18446744073709551616) {
+            this.float_lit(out, @cast<f64>(v), t); // (past what append_uint writes)
+            return;
+        }
         var num: std::string = {};
         if (v < 0) {
             num.append("(-");
@@ -906,10 +975,6 @@ attach fn int_lit(this: cgen&, out: std::string&, v: i128, t: u32) -> void {
         } else {
             num.append_uint(@cast<u64>(v));
             num.append(".0");
-        }
-        if (this.is_f128(t)) {
-            quad_lit(out, std::softfloat::i128_to_f128(v));
-            return;
         }
         out.append("((");
         out.append(this.ty(t));
@@ -1471,6 +1536,16 @@ attach fn expr_node(this: cgen&, out: std::string&, n: u32) -> void {
                 out.append("((");
                 this.expr(out, x);
                 out.append(") != 0)");
+            } else if (this.c.t.is_float(xt) && !this.c.t.is_float(t)) {
+                this.float_to_int(out, x, t);
+            } else if (!this.in_init && this.float_bits(t) == 16 && this.int_bits_of(xt) > 16) {
+                out.append("((");
+                out.append(this.ty(t));
+                out.append(")volt_");
+                out.append(this.q_kind(xt));
+                out.append("_f16(");
+                this.full(out, x);
+                out.append("))");
             } else {
                 out.append("((");
                 out.append(this.ty(t));
@@ -1696,6 +1771,18 @@ attach fn signed_lanes(this: cgen&, t: u32) -> bool {
     }
 }
 
+// can divisor b, of int type k, be -1 where a release build divides by it? (A debug build has
+// checked for the overflow that makes; an initializer's constants are plain C.)
+attach fn may_be_minus_one(this: cgen&, b: u32, k: int_ty) -> bool {
+    if (!k.signed() || !this.c.opts.release || this.in_init) {
+        return false;
+    }
+    match (this.c.ir.at(b).kind) {
+        .INT(v) => { return v == -1; },
+        default => { return true; },
+    }
+}
+
 // a BINARY node with Volt's semantics in C: pointer arithmetic, wrapping int arithmetic, fmod for float REM
 attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t: u32) -> void {
     val at = this.c.ir.ty_of(a);
@@ -1812,6 +1899,22 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         out.append("))");
         return;
     }
+    if (k != null && (op == binop_ir::DIV || op == binop_ir::REM) && this.may_be_minus_one(b, k ?? int_ty::U8)) {
+        // the smallest value / -1 wraps, as the other operators do (an odd width's storage holds the
+        // quotient, which expr wraps to the width)
+        if (op == binop_ir::DIV) {
+            out.append("volt_div_");
+        } else {
+            out.append("volt_rem_");
+        }
+        out.append((k ?? int_ty::I32).storage().name());
+        out.push('(');
+        this.full_as(out, a, t);
+        out.append(", ");
+        this.full_as(out, b, t);
+        out.push(')');
+        return;
+    }
     if (k != null && (op == binop_ir::BITAND || op == binop_ir::BITOR || op == binop_ir::BITXOR || op == binop_ir::DIV || op == binop_ir::REM || op == binop_ir::SHR)) {
         // these can't overflow (signed division is checked earlier in debug builds); C promotes small ints,
         // so cast the result back
@@ -1826,12 +1929,25 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         out.append("))");
         return;
     }
-    if (this.c.t.is_float(t) && op == binop_ir::REM) {
+    // a float narrower than what C computes it in goes back to its type after each operation: the
+    // fmod is a double's, and C keeps _Float16 arithmetic in float (excess precision) up to a cast
+    val fb = this.float_bits(t);
+    val rem = fb > 0 && op == binop_ir::REM;
+    val narrow = fb == 16 || (rem && fb < 64);
+    if (narrow) {
+        out.append("((");
+        out.append(this.ty(t));
+        out.push(')');
+    }
+    if (rem) {
         out.append("__builtin_fmod(");
         this.expr(out, a);
         out.append(", ");
         this.expr(out, b);
         out.push(')');
+        if (narrow) {
+            out.push(')');
+        }
         return;
     }
     // comparisons, bool logic, float arithmetic; a pointer compared with null reads as pointer
@@ -1848,6 +1964,9 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         this.operand(out, b);
     }
     out.push(')');
+    if (narrow) {
+        out.push(')');
+    }
 }
 
 // a call; a direct callee (FN or RT) gets its args cast to the declared param types, a fn pointer is
@@ -2693,10 +2812,11 @@ struct c_file {
     text: std::string;
 }
 
-// the C for the whole program as files: volt.h (prelude, types, prototypes, global declarations),
-// runtime.c, one .c per Volt source file holding its functions and globals, glue.c (generated
-// helpers: drop and copy glue, error names), and program.c, which includes them all: the program
-// builds as that one unit, so nothing about linkage changes
+// the C for the whole program as files: prelude.h, runtime.c (before the C imports' headers, so none
+// of their macros reaches it), volt.h (those headers, types, prototypes, global declarations), one .c
+// per Volt source file holding its functions and globals, glue.c (generated helpers: drop and copy
+// glue, error names), and program.c, which includes them all: the program builds as that one unit, so
+// nothing about linkage changes
 attach fn c_files(this: checker&) -> std::vec<c_file> {
     var g: cgen = { c: this };
     val live = reachable(this);
@@ -2797,21 +2917,50 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     // every type is named by now, so its definitions can go out
     g.type_defs();
     var files: std::vec<c_file> = {};
-    var h = S("// volt.h: what every part of the program needs: the runtime prelude, C headers, the types,\n// and the declarations of every function and global\n");
+    var p = S("// prelude.h: what every part of the program needs, the runtime too\n");
+    // the layouts folded at compile time are only right for a C compiler with the same pointers
+    if (usize_bits == 32) {
+        p.append("#if __SIZEOF_POINTER__ != 4\n#error \"this C is for 32-bit pointers (--cfg pointer_bits=32)\"\n#endif\n");
+    } else {
+        p.append("#if __SIZEOF_POINTER__ != 8\n#error \"this C is for 64-bit pointers (voltc's --cfg pointer_bits=32 makes C for 32-bit ones)\"\n#endif\n");
+    }
+    p.append(this.c_first);
     if (!this.opts.release) {
-        h.append("#define VOLT_DEBUG_ALLOC 1\n");
+        p.append("#define VOLT_DEBUG_ALLOC 1\n");
     }
     // --backtrace: the call stack a panic lists; without it, a debug panic says how to get one
     if (this.opts.backtrace) {
-        h.append("#define VOLT_BACKTRACE 1\n");
+        p.append("#define VOLT_BACKTRACE 1\n");
     } else if (!this.opts.release) {
-        h.append("#define VOLT_PANIC_NOTE 1\n");
+        p.append("#define VOLT_PANIC_NOTE 1\n");
     }
-    h.append(PRELUDE_H);
-    h.push('\n');
-    for (inc&) in this.c_includes.items() {
-        h.append(*inc);
-        h.push('\n');
+    p.append(PRELUDE_H);
+    put(&files, { name: S("prelude.h"), text: move p });
+    if (this.opts.runtime) {
+        var rt = S("// runtime.c: the runtime (allocator, arguments), defined once in each program\n");
+        rt.append(RUNTIME_H);
+        put(&files, { name: S("runtime.c"), text: move rt });
+    }
+    var h = S("// volt.h: C headers, the types, and the declarations of every function and global\n");
+    // the C headers, whose macros are theirs: past them each name the program's C has is back to what
+    // it was
+    var rest: std::vec<str> = {};
+    put(&rest, g.fwd.as_str());
+    put(&rest, g.defs.as_str());
+    put(&rest, kept_defs.as_str());
+    put(&rest, protos.as_str());
+    put(&rest, global_decls.as_str());
+    for (t&) in parts.items() {
+        put(&rest, t.as_str());
+    }
+    val names = this.c_macros_in(&rest);
+    for (n) in names.items() {
+        h.append(fmt("#pragma push_macro(\"{}\")\n", S(n)).as_str());
+    }
+    val none: std::vec<str> = {};
+    h.append(this.c_unit_c(null, &none).as_str());
+    for (n) in names.items() {
+        h.append(fmt("#pragma pop_macro(\"{}\")\n", S(n)).as_str());
     }
     h.append("\n// ---------- types ----------\n\n");
     h.append(g.fwd.as_str());
@@ -2824,11 +2973,6 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
         h.append(global_decls.as_str());
     }
     put(&files, { name: S("volt.h"), text: move h });
-    if (this.opts.runtime) {
-        var rt = S("// runtime.c: the runtime (allocator, arguments), defined once in each program\n");
-        rt.append(RUNTIME_H);
-        put(&files, { name: S("runtime.c"), text: move rt });
-    }
     // a file per Volt source with code in it, named after it (a package's prefixed with the package)
     var taken: std::map<str, bool> = {};
     for (i) in 0..parts.len {
@@ -2871,8 +3015,8 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
         put(&files, { name: move name, text: move head });
     }
     // the unit that includes them all
-    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it\n#include \"volt.h\"\n");
-    for (k) in 1..files.len {
+    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it. voltc passes\n// -fwrapv -fno-strict-aliasing -ffp-contract=off, which this C counts on when it's optimized\n");
+    for (k) in 0..files.len {
         prog.append("#include \"");
         prog.append(files.at(k).name.as_str());
         prog.append("\"\n");

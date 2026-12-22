@@ -3,12 +3,16 @@
 
 use std::path::Path;
 
+/// the source files under dir, in every language the repository has, but for what a build leaves there
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
+        let ext = p.extension().and_then(|x| x.to_str());
         if p.is_dir() {
-            walk(&p, out);
-        } else if matches!(p.extension().and_then(|x| x.to_str()), Some("rs" | "volt" | "h")) {
+            if !matches!(p.file_name().and_then(|n| n.to_str()), Some("target" | "node_modules" | "out" | "bin" | "obj" | "classes" | "__pycache__" | ".zig-cache" | "zig-cache")) {
+                walk(&p, out);
+            }
+        } else if matches!(ext, Some("rs" | "volt" | "h" | "hpp" | "c" | "cpp" | "zig" | "go" | "java" | "cs" | "kt" | "swift" | "dart" | "js" | "mjs" | "ts" | "py" | "rb" | "lua" | "sh")) {
             out.push(p);
         }
     }
@@ -18,7 +22,7 @@ fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 fn every_source_file_has_a_header_comment() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    for d in ["bootstrap", "voltc", "bolt", "std", "runtime", "examples", "bench", "site/gen"] {
+    for d in ["bootstrap", "voltc", "bolt", "std", "runtime", "examples", "bench", "site/gen", "interop", "editors/vscode/src", "assets", ".github", "tests/common"] {
         walk(&root.join(d), &mut files);
     }
     for e in std::fs::read_dir(root.join("tests")).unwrap() {
@@ -29,11 +33,11 @@ fn every_source_file_has_a_header_comment() {
     }
     let bare: Vec<String> = files
         .iter()
-        .filter(|p| !p.components().any(|c| c.as_os_str() == "target"))
         .filter(|p| {
             let text = std::fs::read_to_string(p).unwrap();
             let first = text.lines().next().unwrap_or("");
-            !(first.starts_with("//") || first.starts_with("/*"))
+            // (Python's docstring, Lua's --, and # for the scripts, a #! line among them)
+            !["//", "/*", "#", "--", "\"\"\""].iter().any(|c| first.starts_with(c))
         })
         .map(|p| p.strip_prefix(root).unwrap().display().to_string())
         .collect();

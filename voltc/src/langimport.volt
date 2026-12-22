@@ -102,6 +102,10 @@ attach fn import_language(this: checker&, files: std::vec<std::string>&, span: s
 
 attach fn import_lang(this: checker&, lang: str, args: std::vec<std::string>&, alias: str, ns: u32, span: span) -> compile_error!void {
     val from = this.header_dir(span) ?? ".";
+    val base = user_cache();
+    if (base == null) {
+        return fail(span, fmt("use {}: there's no $HOME to keep what it builds in: set $VOLT_CACHE to a directory of yours", S(lang)));
+    }
     val bolt = find_bolt();
     val out = import_dir(lang, alias, from);
     var argv: std::vec<str> = {};
@@ -244,9 +248,9 @@ fn find_bolt() -> std::string {
     return S("bolt");
 }
 
-// Volt's cache: $VOLT_CACHE, else $XDG_CACHE_HOME/volt, else ~/.cache/volt (on Windows, where
-// there's usually no $HOME, %LOCALAPPDATA%/volt)
-fn cache_base() -> std::string {
+// the user's own cache: $VOLT_CACHE, else $XDG_CACHE_HOME/volt, else ~/.cache/volt (on Windows, where
+// there's usually no $HOME, %LOCALAPPDATA%/volt); null when none of them is set
+fn user_cache() -> std::string? {
     val vc = std::process::env("VOLT_CACHE");
     val xdg = std::process::env("XDG_CACHE_HOME");
     val home = std::process::env("HOME");
@@ -263,7 +267,13 @@ fn cache_base() -> std::string {
             return fmt("{}/volt", forward_slashes(local));
         }
     }
-    return S("/tmp/volt-cache");
+    return null;
+}
+
+// Volt's cache, for what has asked for a user_cache: without one nothing is kept (in /tmp another user
+// could have put files there first, to be run or linked)
+fn cache_base() -> std::string {
+    return user_cache() ?? S("");
 }
 
 // where bolt keeps one import's work: the cache's imports/LANG-ALIAS-<a hash of the importing

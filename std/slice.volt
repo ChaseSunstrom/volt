@@ -3,15 +3,18 @@
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
 // sorts in place, smallest first by cmp; stable (equal elements keep their order). Past 16 elements
-// it takes scratch room for n elements from allocator. Integers sort by their bits (a radix sort, in
-// a few passes over the elements, with no compares), the rest with a merge sort
+// it takes scratch room for n elements from allocator. Integers of up to 64 bits sort by their bits (a
+// radix sort, in a few passes over the elements, with no compares), the rest with a merge sort
 <T: type, A: std::mem::allocator = std::mem::default_allocator>
 public attach fn sort(this: T[..]&, allocator: A = {}) -> void {
     comptime match (@typeinfo(T).kind) {
         .INT(k) => {
-            if (this.len >= 256) {
-                std::radix_sort(*this, k.0, move allocator);
-                return;
+            // (past 64 bits a pass a byte would be as many passes as the merges)
+            comptime if (k.1 <= 64) {
+                if (this.len >= 256) {
+                    std::radix_sort(*this, k.0, move allocator);
+                    return;
+                }
             }
         },
         default => {},
@@ -19,8 +22,9 @@ public attach fn sort(this: T[..]&, allocator: A = {}) -> void {
     this.sort_by(|| (a: T&, b: T&) -> i32 { return a.cmp(b); }, move allocator);
 }
 
-// a stable LSD radix sort of integers, a byte at a time from the lowest; a signed type's top bit is
-// flipped, so negatives come first. A pass where every element has the same byte is skipped
+// a stable LSD radix sort of integers of up to 64 bits, a byte at a time from the lowest; a signed
+// type's top bit is flipped, so negatives come first. A pass where every element has the same byte is
+// skipped
 <T: type, A: std::mem::allocator>
 fn radix_sort(xs: T[..], signed: bool, allocator: A) -> void {
     val n = xs.len;
@@ -155,7 +159,7 @@ public attach fn sort_by(this: T[..]&, order: F, allocator: A = {}) -> void {
 public attach fn is_sorted(this: T[..]&) -> bool {
     val xs = *this;
     for (i) in 1..xs.len {
-        if (xs[i].cmp(&xs[i - 1]) < 0) {
+        if ((&xs[i]).cmp(&xs[i - 1]) < 0) {
             return false;
         }
     }
@@ -172,7 +176,7 @@ public attach fn lower_bound(this: T[..]&, x: T) -> usize {
 <T: type>
 public attach fn binary_search(this: T[..]&, x: T) -> usize? {
     val at = this.bound(&x);
-    if (at < this.len && (*this)[at].cmp(&x) == 0) {
+    if (at < this.len && (&(*this)[at]).cmp(&x) == 0) {
         return at;
     }
     return null;
@@ -186,7 +190,7 @@ attach fn bound(this: T[..]&, x: T&) -> usize {
     var hi = xs.len;
     while (lo < hi) {
         val mid = lo + (hi - lo) / 2;
-        if (xs[mid].cmp(x) < 0) {
+        if ((&xs[mid]).cmp(x) < 0) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -239,7 +243,7 @@ public attach fn min(this: T[..]&) -> T* {
     }
     var best: usize = 0;
     for (i) in 1..xs.len {
-        if (xs[i].cmp(&xs[best]) < 0) {
+        if ((&xs[i]).cmp(&xs[best]) < 0) {
             best = i;
         }
     }
@@ -255,7 +259,7 @@ public attach fn max(this: T[..]&) -> T* {
     }
     var best: usize = 0;
     for (i) in 1..xs.len {
-        if (xs[i].cmp(&xs[best]) > 0) {
+        if ((&xs[i]).cmp(&xs[best]) > 0) {
             best = i;
         }
     }

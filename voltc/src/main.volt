@@ -46,16 +46,147 @@ struct cli {
     prog_args: std::vec<str> = {};
 }
 
-fn usage() -> never {
-    std::eprintln("usage: voltc <command> FILES... [options]\ncommands:\n  parse FILE --sexp       parse only\n  check FILES            type check\n  expand FILE[:LINE] ... what the comptime code (on that line) became: values, branches, comptime\n                         for copies, generic instances, built types, declared fns and @derive output\n  emit-c FILES [-o DIR]  print the generated C, or write it as files to DIR\n  emit-llvm FILES        print the generated LLVM IR\n  build FILES [-o OUT]   compile to an executable\n  run FILES [-- ARGS]    build and run\n  lib NAME [-o OUT.a]    precompile package NAME's non-generic code into a static library; with\n                         --shared (OUT.so) or --static, a self-contained library other languages link\n  bindings NAME --lang L bindings of package NAME's export fns for L: c, cpp, rust, zig, python, pyi\n                         (its stubs), csharp, java, go, lua (a C module), dart, swift, kotlin, ruby (a C\n                         extension), node (a Node-API addon's C), js (its loader), ts (its types), or\n                         json (the model, for generators of your own)\n  std-dir                print where the std package is\n  lsp                    the language server for editors (JSON-RPC on stdin and stdout)\n  doc NAME               package NAME's declarations and their comments, as JSON\noptions:\n  --release              optimize, wrap on overflow instead of trapping\n  --leak-check           debug: exit 102 if runtime allocations were never freed\n  --test                 build the program's test blocks (test \"name\" { ... }) instead of its main\n  --test-pkg NAME        with --test, package NAME's test blocks too\n  --profiler             sample where the program spends its time (bolt hot reads it): line info,\n                         frame pointers, and a sampler that writes $VOLT_PROFILE_OUT at exit\n  --backtrace            a panic lists the calls that led to it (each function and where it was\n                         called from); a few stores per call\n  --std DIR | --no-std   where the std package is (default: $VOLT_STD, then next to voltc)\n  --pkg NAME=PATH        a package: PATH's .volt files, wrapped in namespace NAME\n  --cfg [PKG:]KEY[=VAL]  set KEY (to VAL) for @cfg in the program's files, or in package PKG's\n  --lib NAME             check: package NAME alone, as a library (no program files, no main)\n  --link NAME=LIB.a      take package NAME's non-generic code from a library built by voltc lib\n  --cc ARG               pass ARG to the C compiler when linking (a .c file, -lNAME, ...)\n  --message-format F     how errors are printed: human (default), short (one line each) or json\n  --color WHEN           colour errors: auto (default: on a terminal, unless NO_COLOR is set), always, never\n  --error-limit N        show at most N errors (default 20; 0: all of them)\n  --backend c|llvm       generate C, or native code through LLVM (the default on x86-64 and\n                         aarch64 but for Windows; a program LLVM can't lower falls back to C)\n  --target T             bare metal through LLVM, linked by ld.lld with no C at all: riscv32-none,\n                         riscv64-none, thumbv6m-none, thumbv7m-none, thumbv7em-none or\n                         aarch64-none; or\n                         WebAssembly, linked by wasm-ld: wasm32-none (a page's) or wasm32-wasi\n  --link-script FILE     the linker script for --target (memory layout, the start code's symbols)");
+// voltc's version: its package's (voltc/bolt.toml), and the repository's (Cargo.toml)
+val VERSION: str = "0.1.0";
+
+val COMMANDS: str[] = { "parse", "check", "expand", "emit-c", "emit-llvm", "build", "run", "lib", "bindings", "std-dir", "lsp", "doc" };
+
+// what voltc --help prints
+val USAGE: str = """
+    usage: voltc <command> FILES... [options]
+    commands:
+      parse FILE --sexp      print the parse tree
+      check FILES            type check
+      expand FILE[:LINE] ... what the comptime code (on that line) became: values, branches, comptime
+                             for copies, generic instances, built types, declared fns and @derive output
+      emit-c FILES [-o DIR]  print the generated C, or write it as files to DIR
+      emit-llvm FILES        print the generated LLVM IR
+      build FILES [-o OUT]   compile to an executable
+      run FILES [-- ARGS]    build and run
+      lib NAME [-o OUT.a]    precompile package NAME's non-generic code into a static library; with
+                             --shared (OUT.so) or --static, a self-contained library other languages link
+      bindings NAME --lang L bindings of package NAME's export fns for L: c, cpp, rust, zig, python, pyi
+                             (its stubs), csharp, java, go, lua (a C module), dart, swift, kotlin, ruby (a C
+                             extension), node (a Node-API addon's C), js (its loader), ts (its types), or
+                             json (the model, for generators of your own)
+      std-dir                print where the std package is
+      lsp                    the language server for editors (JSON-RPC on stdin and stdout)
+      doc NAME               package NAME's declarations and their comments, as JSON
+    options:
+      -o PATH                where the result goes (a file, or emit-c's directory)
+      --release              optimize, wrap on overflow instead of trapping
+      --leak-check           debug: exit 102 if runtime allocations were never freed
+      --test                 build the program's test blocks (test "name" { ... }) instead of its main
+      --test-pkg NAME        with --test, package NAME's test blocks too
+      --profiler             sample where the program spends its time (bolt hot reads it): line info,
+                             frame pointers, and a sampler that writes $VOLT_PROFILE_OUT at exit
+      --backtrace            a panic lists the calls that led to it (each function and where it was
+                             called from); a few stores per call
+      --std DIR | --no-std   where the std package is (default: $VOLT_STD, then next to voltc)
+      --pkg NAME=PATH        a package: PATH's .volt files, wrapped in namespace NAME
+      --cfg [PKG:]KEY[=VAL]  set KEY (to VAL) for @cfg in the program's files, or in package PKG's
+      --lib NAME             check: package NAME alone, as a library (no program files, no main)
+      --link NAME=LIB.a      take package NAME's non-generic code from a library built by voltc lib
+      --cc ARG               pass ARG to the C compiler when linking (a .c file, -lNAME, ...)
+      --message-format F     how errors are printed: human (default), short (one line each) or json
+      --color WHEN           colour errors: auto (default: on a terminal, unless NO_COLOR is set), always, never
+      --error-limit N        show at most N errors (default 20; 0: all of them)
+      --backend c|llvm       generate C, or native code through LLVM (the default on x86-64 and
+                             aarch64; a program LLVM can't lower falls back to C)
+      --target T             through LLVM with no C at all: bare metal, linked by ld.lld (riscv32-none,
+                             riscv64-none, thumbv6m-none, thumbv7m-none, thumbv7em-none, aarch64-none),
+                             or WebAssembly, linked by wasm-ld (wasm32-none for a page, wasm32-wasi)
+      --link-script FILE     the linker script for --target (memory layout, the start code's symbols)
+      --help, --version      print this, or voltc's version
+    """;
+
+// a command line that can't be carried out: why, and where the right one is
+fn misuse(msg: std::string) -> never {
+    std::eprintln("voltc: {} (voltc --help lists the commands and options)", msg);
     std::process::exit(2);
+}
+
+// the options that take no value, and the ones that take one (--name VALUE or --name=VALUE)
+val FLAGS: str[] = { "--release", "--leak-check", "--test", "--profiler", "--backtrace", "--shared", "--static", "--sexp", "--no-std" };
+val VALUED: str[] = { "-o", "--std", "--cc", "--pkg", "--link", "--backend", "--message-format", "--color", "--error-limit", "--cfg", "--lib", "--lang", "--target", "--link-script", "--test-pkg" };
+
+fn listed(name: str, list: str[..]) -> bool {
+    for (x) in list {
+        if (x == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// "a, b, c"
+fn list_text(list: str[..]) -> std::string {
+    var s: std::string = {};
+    for (x, i) in list {
+        if (i > 0) {
+            s.append(", ");
+        }
+        s.append(x);
+    }
+    return s;
+}
+
+// " (did you mean 'x'?)" for a name close to one of a's or b's, or nothing
+fn close_one(name: str, a: str[..], b: str[..]? = null) -> std::string {
+    var all: std::vec<str> = {};
+    for (x) in a {
+        put(&all, x);
+    }
+    if (b) {
+        for (x) in b {
+            put(&all, x);
+        }
+    }
+    val c = closest(name, &all) ?? return S("");
+    return fmt(" (did you mean '{}'?)", S(c));
+}
+
+// --message-format json: errors without a place in the source are JSON too
+var json_errors: bool = false;
+
+// an error or a warning about no source line
+fn say(msg: std::string, warning: bool) -> void {
+    if (json_errors) {
+        val none: std::vec<source_file> = {};
+        var mark: line_mark = {};
+        val d: diag = { span: NO_SPAN, msg: move msg, warning: warning };
+        std::eprintln("{}", render_json(&none, &mark, &d));
+    } else {
+        std::eprintln("voltc: {}", msg);
+    }
 }
 
 // print an error, remove this run's build directories and stop
 fn die(msg: std::string) -> never {
-    std::eprintln("voltc: {}", msg);
+    say(move msg, false);
     remove_build_dirs();
     std::process::exit(1);
+}
+
+// why a file couldn't be read or written
+fn why(e: std::fs::fs_error) -> str {
+    match (e) {
+        .NOT_FOUND => { return "no such file or directory"; },
+        .IO => { return "reading or writing it failed"; },
+        .PERMISSION => { return "permission denied"; },
+        .EXISTS => { return "something is there already"; },
+        .NOT_EMPTY => { return "the directory isn't empty"; },
+        .NOT_A_DIR => { return "it isn't a directory"; },
+        .IS_A_DIR => { return "it's a directory"; },
+        .BAD_PATH => { return "the path is too long, or has a NUL byte in it"; },
+    }
+}
+
+// write a file, or stop saying why it can't be
+fn write_or_die(path: str, text: str) -> void {
+    std::fs::write_file(path, text) catch |e| {
+        die(fmt2("can't write {}: {}", S(path), S(why(e))));
+    };
 }
 
 // the build directories this run made (fresh_dir): a failed build removes them and their files
@@ -74,13 +205,67 @@ fn remove_build_dirs() -> void {
     }
 }
 
-// the command, then files and options in any order; a malformed line prints the usage and exits
+// v as a whole number (one too big to matter is the biggest there is), or none
+fn whole(v: str) -> usize? {
+    if (v.len == 0) {
+        return null;
+    }
+    var n: usize = 0;
+    for (ch) in v {
+        if (ch < '0' || ch > '9') {
+            return null;
+        }
+        if (n < 1000000000) {
+            n = n * 10 + (ch - '0') as usize;
+        }
+    }
+    return n;
+}
+
+fn print_help() -> never {
+    std::println("{}", USAGE);
+    std::process::exit(0);
+}
+
+// the command, then files and options in any order. --help, --version and a line that can't be right
+// end here
 fn parse_cli() -> cli {
-    var c: cli = { cmd: std::process::arg(1) ?? usage() };
+    var c: cli = { cmd: std::process::arg(1) ?? "" };
+    if (std::process::arg_count() < 2) {
+        std::eprintln("{}", USAGE);
+        std::process::exit(2);
+    }
+    if (c.cmd == "--help" || c.cmd == "-h" || c.cmd == "help") {
+        print_help();
+    }
+    if (c.cmd == "--version" || c.cmd == "-V" || c.cmd == "version") {
+        std::println("voltc {}", VERSION);
+        std::process::exit(0);
+    }
+    if (!listed(c.cmd, COMMANDS)) {
+        if (ends_with(c.cmd, ".volt")) {
+            misuse(fmt2("the command comes first: voltc run {}, voltc build {}", S(c.cmd), S(c.cmd)));
+        }
+        if (starts_with(c.cmd, "-")) {
+            misuse(fmt("the command comes before the options, and '{}' is one", S(c.cmd)));
+        }
+        misuse(fmt2("unknown command '{}'{}", S(c.cmd), close_one(c.cmd, COMMANDS)));
+    }
     var i: usize = 2;
     while (i < std::process::arg_count()) {
-        val a = std::process::arg(i) ?? "";
+        val whole_arg = std::process::arg(i) ?? "";
         i += 1;
+        // --name=VALUE is --name VALUE
+        var a = whole_arg;
+        var given: str? = null;
+        val eq = whole_arg.find("=");
+        if (starts_with(whole_arg, "--") && eq != null) {
+            val at = eq ?? 0;
+            if (listed(whole_arg[0..at], VALUED)) {
+                a = whole_arg[0..at];
+                given = whole_arg[at + 1..];
+            }
+        }
         if (a == "--shared") {
             c.shared = true;
         } else if (a == "--static") {
@@ -96,42 +281,35 @@ fn parse_cli() -> cli {
             c.leak_check = true;
         } else if (a == "--test") {
             c.test = true;
-        } else if (a == "--test-pkg") {
-            c.test = true;
-            put(&c.test_pkgs, std::process::arg(i) ?? usage());
-            i += 1;
         } else if (a == "--sexp") {
             c.sexp = true;
         } else if (a == "--no-std") {
             c.no_std = true;
-        } else if (a == "-o" || a == "--std" || a == "--cc" || a == "--pkg" || a == "--link" || a == "--backend" || a == "--message-format" || a == "--color" || a == "--error-limit" || a == "--cfg" || a == "--lib" || a == "--lang" || a == "--target" || a == "--link-script") {
-            val v = std::process::arg(i) ?? usage();
-            i += 1;
-            if (a == "--message-format") {
+        } else if (listed(a, VALUED)) {
+            var v = given ?? "";
+            if (given == null) {
+                v = std::process::arg(i) ?? misuse(fmt("{} needs a value after it", S(a)));
+                i += 1;
+            }
+            if (a == "--test-pkg") {
+                c.test = true;
+                put(&c.test_pkgs, v);
+            } else if (a == "--message-format") {
                 if (v == "human") {
                     c.format = FORMAT_HUMAN;
                 } else if (v == "short") {
                     c.format = FORMAT_SHORT;
                 } else if (v == "json") {
                     c.format = FORMAT_JSON;
+                    json_errors = true;
                 } else {
-                    die(S("--message-format takes human, short or json"));
+                    die(fmt("--message-format takes human, short or json, not '{}'", S(v)));
                 }
             } else if (a == "--error-limit") {
-                if (v.len == 0) {
-                    die(S("--error-limit takes a number (0: no limit)"));
-                }
-                var n: usize = 0;
-                for (ch) in v {
-                    if (ch < '0' || ch > '9') {
-                        die(S("--error-limit takes a number (0: no limit)"));
-                    }
-                    n = n * 10 + (ch - '0') as usize;
-                }
-                c.error_limit = n;
+                c.error_limit = whole(v) ?? die(fmt("--error-limit takes a number (0: no limit), not '{}'", S(v)));
             } else if (a == "--color") {
                 if (v != "auto" && v != "always" && v != "never") {
-                    die(S("--color takes auto, always or never"));
+                    die(fmt("--color takes auto, always or never, not '{}'", S(v)));
                 }
                 c.color = v;
             } else if (a == "--backend") {
@@ -152,6 +330,9 @@ fn parse_cli() -> cli {
             } else if (a == "--link-script") {
                 c.link_script = v;
             } else if (a == "-o") {
+                if (v == "") {
+                    die(S("-o takes a path, and this one is empty"));
+                }
                 c.out = v;
             } else if (a == "--std") {
                 c.std_dir = v;
@@ -170,8 +351,14 @@ fn parse_cli() -> cli {
             } else if (a == "--lib") {
                 c.lib = v;
             } else if (a == "--lang") {
+                if (!listed(v, BINDING_LANGS)) {
+                    die(fmt3("--lang takes {} or json, not '{}'{}", list_text(BINDING_LANGS[..BINDING_LANGS.len - 1]), S(v), close_one(v, BINDING_LANGS)));
+                }
                 c.lang = v;
             } else if (a == "--cfg") {
+                if (v == "" || v[0] == '=') {
+                    die(fmt("--cfg wants KEY or KEY=VALUE, got '{}'", S(v)));
+                }
                 // PKG: scopes it, when the part before ':' is a name (a value may hold ':' too)
                 var colon: usize? = null;
                 for (k) in 0..v.len {
@@ -211,8 +398,17 @@ fn parse_cli() -> cli {
                 put(&c.prog_args, std::process::arg(i) ?? "");
                 i += 1;
             }
+        } else if (a == "--help" || a == "-h") {
+            print_help();
         } else if (a.len > 0 && a[0] == '-') {
-            die(fmt("unknown option '{}'", S(a)));
+            var name = a;
+            if (eq) {
+                name = a[0..eq];
+            }
+            if (listed(name, FLAGS)) {
+                die(fmt("{} takes no value", S(name)));
+            }
+            die(fmt2("unknown option '{}'{}", S(a), close_one(name, FLAGS, VALUED)));
         } else {
             // voltc expand FILE:LINE: a trailing :digits is the line
             var at = a.len;
@@ -220,26 +416,37 @@ fn parse_cli() -> cli {
                 at -= 1;
             }
             if (c.cmd == "expand" && at > 1 && at < a.len && a[at - 1] == ':') {
-                for (k) in at..a.len {
-                    c.expand_line = c.expand_line * 10 + @cast<usize>(a[k] - '0');
-                }
+                c.expand_line = whole(a[at..]) ?? 0;
                 put(&c.files, a[0..at - 1]);
             } else {
                 put(&c.files, a);
             }
         }
     }
-    if (c.files.len == 0 && c.cmd != "std-dir" && c.cmd != "lsp" && !(c.cmd == "check" && c.lib != null) && c.test_pkgs.len == 0) {
-        usage();
+    val by_name = c.cmd == "lib" || c.cmd == "bindings" || c.cmd == "doc";
+    if (c.files.len == 0 && c.cmd != "std-dir" && c.cmd != "lsp" && !(c.cmd == "check" && c.lib != null) && (by_name || c.test_pkgs.len == 0)) {
+        misuse(fmt2("{} needs {}", S(c.cmd), S(if (by_name) "a package's name: std, or one given with --pkg" else "a .volt file")));
+    }
+    if (by_name || c.cmd == "parse") {
+        if (c.files.len > 1) {
+            misuse(fmt3("{} takes one {}, and '{}' is another", S(c.cmd), S(if (by_name) "package's name" else "file"), S(*c.files.at(1))));
+        }
+    } else {
+        for (f&) in c.files.items() {
+            for (ext) in FOREIGN_FILES {
+                if (ends_with(*f, ext)) {
+                    die(fmt2("{} isn't Volt: --cc {} passes it to the C compiler and linker", S(*f), S(*f)));
+                }
+            }
+        }
     }
     if (c.target != null && !c.llvm) {
         die(S("--target builds through LLVM: leave out --backend c"));
     }
-    // LLVM is the default backend where it's complete: x86-64 and aarch64 (Linux, macOS, FreeBSD).
-    // Windows x64's calling convention is in, but voltc doesn't run there yet (C stays its default
-    // until it can be tested there). A program LLVM can't lower is built through C instead
+    // LLVM is the default backend where it's complete: x86-64 and aarch64. A program it can't lower
+    // is built through C instead
     if (!c.backend_set) {
-        comptime if ((@cfg("arch", "x86_64") || @cfg("arch", "aarch64")) && !@cfg("os", "windows")) {
+        comptime if (@cfg("arch", "x86_64") || @cfg("arch", "aarch64")) {
             c.llvm = true;
         }
     }
@@ -248,6 +455,9 @@ fn parse_cli() -> cli {
     }
     return c;
 }
+
+// files a C compiler or linker takes, not voltc
+val FOREIGN_FILES: str[] = { ".c", ".cpp", ".cc", ".h", ".hpp", ".o", ".a", ".so", ".dylib", ".dll", ".lib", ".obj" };
 
 // the names in a directory, or none when it isn't one
 fn list_dir(path: str) -> std::vec<std::string>? {
@@ -279,26 +489,42 @@ fn str_less(a: str, b: str) -> bool {
     return a.len < b.len;
 }
 
+// a directory and the names in it
+struct listing {
+    dir: std::string;
+    names: std::vec<std::string>;
+}
+
+// reads a directory into `dirs`; false when it isn't one. One that can't be read is said and left
+// out: the rest may do without it, and the language server goes on
+fn add_listing(dirs: std::vec<listing>&, path: str) -> bool {
+    val names = std::fs::list_dir(path) catch |e| {
+        if (e != std::fs::fs_error::PERMISSION) {
+            return false;
+        }
+        say(fmt("can't read the directory {}: what's in it is left out", S(path)), true);
+        return true;
+    };
+    put(dirs, { dir: S(path), names: move names });
+    return true;
+}
+
 // every .volt file under path (sorted, so builds are reproducible), or path itself
 fn volt_files(path: str) -> std::vec<std::string> {
     var out: std::vec<std::string> = {};
-    var dirs: std::vec<std::string> = {};
-    val top = list_dir(path);
-    if (top == null) {
-        put(&out, S(path));
+    var dirs: std::vec<listing> = {};
+    if (list_dir(path) == null) {
+        put(&out, S(path)); // a file, or what the compiler then says it can't read
         return out;
     }
-    put(&dirs, S(path));
+    add_listing(&dirs, path);
     while (dirs.len > 0) {
         val d = dirs.pop() ?? break;
-        val names = list_dir(d.as_str()) ?? die(fmt("can't read package directory {}", copy d));
-        for (n&) in names.items() {
-            var full = copy d;
+        for (n&) in d.names.items() {
+            var full = copy d.dir;
             full.push('/');
             full.append(n.as_str());
-            if (list_dir(full.as_str()) != null) {
-                put(&dirs, move full);
-            } else if (ends_with(n.as_str(), ".volt")) {
+            if (!add_listing(&dirs, full.as_str()) && ends_with(n.as_str(), ".volt")) {
                 put(&out, move full);
             }
         }
@@ -370,9 +596,15 @@ struct sources {
 
 // read path as a unit of package pkg (none: the program's own)
 fn add_file(s: sources&, path: str, pkg: str?) -> void {
-    val text = std::fs::read_file(path) catch |e| {
-        die(fmt("can't read {}", S(path)));
+    var text = std::fs::read_file(path) catch |e| {
+        if (std::fs::is_dir(path)) {
+            die(fmt2("{} is a directory: name its files, {}/*.volt", S(path), S(path)));
+        }
+        die(fmt2("can't read {}: {}", S(path), S(why(e))));
     };
+    if (starts_with(text.as_str(), BOM)) {
+        text = S(text.as_str()[BOM.len..]);
+    }
     put(&s.names, S(path));
     put(&s.texts, move text);
     put(&s.units, { file: @cast<u32>(s.names.len - 1), pkg: pkg });
@@ -383,7 +615,7 @@ fn report_diags(c: cli&, files: std::vec<source_file>&, diags: std::vec<diag>&) 
     var color = c.color == "always";
     if (c.color == "auto") {
         val term = std::process::env("TERM");
-        color = stderr_is_terminal() && std::process::env("NO_COLOR") == null && (term == null || (term ?? "") != "dumb");
+        color = stderr_is_terminal() && (std::process::env("NO_COLOR") ?? "") == "" && (term == null || (term ?? "") != "dumb");
     }
     std::eprint("{}", report(files, diags, c.format, color, c.error_limit));
 }
@@ -634,7 +866,7 @@ fn compile_with(c: cli&, s: sources&, shim: shim_src*) -> std::box<checker> {
             die(copy e);
         }
     }
-    if (chk.c_includes.len > 0 || chk.c_units.len > 0) {
+    if (chk.c_parts.len > 0) {
         c.c_unit_std = chk.c_own_std(); // Volt's C includes the C imports' headers: their standard
     }
     return chk;
@@ -659,8 +891,7 @@ fn print_error(d: diag&) -> i32 {
 // compares with the bootstrap's
 fn parse_sexp(file: str) -> i32 {
     val text = std::fs::read_file(file) catch |e| {
-        std::eprintln("voltc: can't read {}", file);
-        return 1;
+        die(fmt2("can't read {}: {}", S(file), S(why(e))));
     };
     val src = text.as_str();
     var toks = lex(src, 0) catch |e| {
@@ -694,10 +925,16 @@ fn main() -> i32 {
         _setmode(1, 0x8000);
         _setmode(2, 0x8000);
     }
+    // 64 MB, as gcc takes: enough for MAX_NESTING levels even in a build without optimization
+    val stack: u64 = 64 << 20;
+    own_stack = stack_limit(stack);
+    if (own_stack > stack) {
+        stack_limit(own_stack);
+    }
     var c = parse_cli();
     if (c.cmd == "parse") {
         if (!c.sexp) {
-            usage();
+            misuse(S("parse needs --sexp, the form it prints"));
         }
         return parse_sexp(*c.files.at(0));
     }
@@ -736,14 +973,14 @@ fn main() -> i32 {
         val dir = c.out;
         if (dir) {
             // -o DIR: the files, ready to build with cc DIR/program.c
-            std::fs::create_dir(dir) catch |e| {}; // an existing directory is fine
+            std::fs::create_dir_all(dir) catch |e| {
+                die(fmt2("can't make the directory {}: {}", S(dir), S(why(e))));
+            };
             for (f&) in files.items() {
                 var p = S(dir);
                 p.push('/');
                 p.append(f.name.as_str());
-                std::fs::write_file(p.as_str(), f.text.as_str()) catch |e| {
-                    die(fmt("can't write {}", copy p));
-                };
+                write_or_die(p.as_str(), f.text.as_str());
             }
             return 0;
         }
@@ -768,7 +1005,6 @@ fn main() -> i32 {
     }
     if (c.cmd == "build") {
         var s: sources = {};
-        val chk = compile_cli(&c, &s);
         var out = S(c.out ?? "");
         if (c.out == null) {
             // named after the first file, or (only test packages) the first of them
@@ -778,14 +1014,19 @@ fn main() -> i32 {
                 out = S(*c.test_pkgs.at(0));
             }
         }
+        check_out(&c, out.as_str());
+        val chk = compile_cli(&c, &s);
         var lc = copy c;
         val cdir = fresh_dir();
         val cpp_os = cpp_objects(&*chk, &c, cdir.as_str());
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -811,9 +1052,7 @@ fn main() -> i32 {
         };
         val out = c.out;
         if (out) {
-            std::fs::write_file(out, text.as_str()) catch |e| {
-                die(fmt("can't write {}", S(out)));
-            };
+            write_or_die(out, text.as_str());
         } else {
             std::print("{}", text);
         }
@@ -848,8 +1087,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -924,9 +1166,7 @@ fn main() -> i32 {
                 text.append(f.as_str());
                 text.push('\n');
             }
-            std::fs::write_file(flags_file.as_str(), text.as_str()) catch |e| {
-                die(fmt("can't write {}", copy flags_file));
-            };
+            write_or_die(flags_file.as_str(), text.as_str());
         } else {
             unlink_path(flags_file.as_str());
         }
@@ -957,8 +1197,11 @@ fn main() -> i32 {
         for (o&) in cpp_os.items() {
             put(&lc.cc_args, o.as_str());
         }
-        if (chk.cpp_shims.len > 0 && links_cxx_lib()) {
-            put(&lc.cc_args, "-lstdc++");
+        if (chk.cpp_shims.len > 0) {
+            val lib = cxx_lib();
+            if (lib) {
+                put(&lc.cc_args, chk.intern(copy lib));
+            }
         }
         for (f&) in chk.link_flags.items() {
             put(&lc.cc_args, f.as_str());
@@ -982,12 +1225,41 @@ fn main() -> i32 {
         rmdir_path(dir.as_str());
         return code;
     }
-    usage();
+    return 2; // (parse_cli takes no other command)
 }
+
+// can the build write out? Said before the work: it isn't a source file or a directory, and the
+// directory it goes in is there
+fn check_out(c: cli&, out: str) -> void {
+    for (f&) in c.files.items() {
+        val a = real_file(*f) ?? continue;
+        val b = real_file(out) ?? continue;
+        if (a.as_str() == b.as_str()) {
+            die(fmt("the output, {}, would replace a source file: name another with -o", S(out)));
+        }
+    }
+    if (std::fs::is_dir(out)) {
+        die(fmt("the output, {}, is a directory: name a file with -o", S(out)));
+    }
+    var end = out.len;
+    while (end > 0 && !is_path_sep(out[end - 1])) {
+        end -= 1;
+    }
+    // (a root is always there: /x, C:\x)
+    if (end > 1 && out[end - 2] != ':' && !std::fs::is_dir(out[0..end - 1])) {
+        die(fmt2("can't write {}: there's no directory {}", S(out), S(out[0..end - 1])));
+    }
+}
+
+// the stack limit voltc was started with, which is the program's too (0: voltc didn't change it)
+var own_stack: u64 = 0;
 
 // voltc run: run the program it built; its exit code (128 + signal when a signal ended it, as a
 // shell gives it), saying on stderr which signal or Windows crash ended it, as a panic would
 fn run_program(argv: str[..]) -> i32 {
+    if (own_stack != 0) {
+        stack_limit(own_stack);
+    }
     val st = std::process::run_status(argv) catch |e| {
         return 1;
     };
@@ -1082,9 +1354,7 @@ fn write_voltmap(chk: checker&, out: str) -> void {
     }
     var p = S(out);
     p.append(".voltmap");
-    std::fs::write_file(p.as_str(), text.as_str()) catch |e| {
-        die(fmt("can't write {}", copy p));
-    };
+    write_or_die(p.as_str(), text.as_str());
 }
 
 // a path without its extension (the last .xyz after the last /)
@@ -1093,7 +1363,7 @@ fn without_ext(p: str) -> str {
     for (i) in 0..p.len {
         if (p[i] == '.') {
             dot = i;
-        } else if (p[i] == '/') {
+        } else if (is_path_sep(p[i])) {
             dot = null;
         }
     }
@@ -1115,8 +1385,9 @@ fn fresh_dir() -> std::string {
     return dir;
 }
 
-// OUT.deps: the files other than the Volt sources that out was made from (what use rust and the
-// like read), one a line, for a build tool deciding whether to remake out; none: no file
+// OUT.deps: the files other than the Volt sources that out was made from (the C and C++ headers it
+// imports, but the system's, and what use rust and the like read), one a line, for a build tool
+// deciding whether to remake out; none: no file
 fn write_deps(out: str, deps: std::vec<std::string>&) -> void {
     var f = S(out);
     f.append(".deps");
@@ -1129,9 +1400,7 @@ fn write_deps(out: str, deps: std::vec<std::string>&) -> void {
         text.append(d.as_str());
         text.push('\n');
     }
-    std::fs::write_file(f.as_str(), text.as_str()) catch |e| {
-        die(fmt("can't write {}", copy f));
-    };
+    write_or_die(f.as_str(), text.as_str());
 }
 
 fn unlink_path(p: str) -> void {
@@ -1144,6 +1413,13 @@ fn rmdir_path(p: str) -> void {
     rmdir(s.c_str());
 }
 
+// is there no file at path, or one voltc wrote (it starts as src does, with the prelude's comment)?
+fn ours(path: str, src: str) -> bool {
+    val old = std::fs::read_file(path) catch |e| { return true; };
+    val n = src.find("\n") ?? src.len;
+    return starts_with(old.as_str(), src[0..n]);
+}
+
 // compile C (written next to out as a .c file): to an executable (linked with the --link libraries),
 // or with `object` to a .o
 fn cc(src: str, out: str, c: cli&, object: bool) -> void {
@@ -1152,29 +1428,55 @@ fn cc(src: str, out: str, c: cli&, object: bool) -> void {
         c_path = S(out);
     }
     c_path.append(".c");
-    std::fs::write_file(c_path.as_str(), src) catch |e| {
-        die(fmt("can't write {}", copy c_path));
-    };
+    if (!ours(c_path.as_str(), src)) {
+        // someone's own C file (main.c beside main.volt): it stays, and this C goes in the build directory
+        c_path = fresh_dir();
+        c_path.append("/prog.c");
+        write_or_die(c_path.as_str(), src);
+        var private_: std::vec<str> = {};
+        put(&private_, c_path.as_str());
+        cc_run(&private_, out, c, object);
+        remove_build_dirs();
+        return;
+    }
+    write_or_die(c_path.as_str(), src);
     var inputs: std::vec<str> = {};
     put(&inputs, c_path.as_str());
     cc_run(&inputs, out, c, object);
 }
 
-// the imports' own objects: a C++ unit per standard, and a C unit per standard Volt's C can't
-// include
-// whether the program links the C++ library for its C++ imports: not when $CXX says -nostdlib++ or
-// -nostdlib (no C++ library, or a bare-metal C++), where the wrapper units bring new and delete
-fn links_cxx_lib() -> bool {
+// the C++ library a program with C++ imports links, $CXX's (a clang $CC takes -lstdc++ for the
+// system's own, libc++ on macOS): none when $CXX says -nostdlib++ or -nostdlib (no C++ library, or
+// a bare-metal C++), where the wrapper units bring new and delete
+fn cxx_lib() -> std::string? {
     var argv: std::vec<str> = {};
     cxx_command(&argv);
+    var libcxx = false;
     for (a&) in argv.items() {
         if (*a == "-nostdlib++" || *a == "-nostdlib") {
-            return false;
+            return null;
+        }
+        libcxx = libcxx || *a == "-stdlib=libc++";
+    }
+    if (!libcxx) {
+        return S("-lstdc++");
+    }
+    // (Linux: the file $CXX links, a script that brings libc++abi too; $CC might find a bare .so)
+    comptime if (@cfg("os", "linux")) {
+        put(&argv, "-print-file-name=libc++.so");
+        val r = std::process::capture(argv.items(), "") catch |e| {
+            return S("-lc++");
+        };
+        val path = r.out.as_str().trim();
+        if (r.code == 0 && path.contains("/")) {
+            return S(path);
         }
     }
-    return true;
+    return S("-lc++");
 }
 
+// the imports' own objects: a C++ unit per standard, and a C unit per standard Volt's C can't
+// include
 fn cpp_objects(chk: checker&, c: cli&, dir: str) -> std::vec<std::string> {
     var objs: std::vec<std::string> = {};
     var live: std::map<u32, bool> = {};
@@ -1193,15 +1495,13 @@ fn cpp_objects(chk: checker&, c: cli&, dir: str) -> std::vec<std::string> {
         src.append(fmt("/volt_c_{}.c", unum(@cast<u64>(u))).as_str());
         var obj = S(dir);
         obj.append(fmt("/volt_c_{}.o", unum(@cast<u64>(u))).as_str());
-        var text = copy *chk.c_unit_text.at(u);
+        var text = chk.c_kept_unit(@cast<u32>(u));
         if (chk.c_unit_weak.at(u).len() > 0) {
             text.append("\n/* functions nothing defines: a stub that says so */\n__attribute__((constructor)) static void volt_c_check(void) {\n");
             text.append(chk.c_unit_weak.at(u).as_str());
             text.append("}\n");
         }
-        std::fs::write_file(src.as_str(), text.as_str()) catch |e| {
-            die(fmt("can't write {}", copy src));
-        };
+        write_or_die(src.as_str(), text.as_str());
         var argv: std::vec<str> = {};
         val cc = c_command(&argv);
         val std_flag = fmt("-std={}", S(*chk.c_units.at(u)));
@@ -1219,7 +1519,7 @@ fn cpp_objects(chk: checker&, c: cli&, dir: str) -> std::vec<std::string> {
             put(&argv, "-O2");
         }
         val r = std::process::capture(argv.items(), "") catch |e| {
-            die(fmt("can't run the C compiler '{}'", S(cc)));
+            die(no_c_compiler(cc));
         };
         unlink_path(src.as_str());
         if (r.code != 0) {
@@ -1241,9 +1541,7 @@ fn cpp_object(chk: checker&, c: cli&, dir: str, u: u32, live: std::map<u32, bool
     src.append(fmt("/volt_cpp_{}.cpp", unum(@cast<u64>(u))).as_str());
     var obj = S(dir);
     obj.append(fmt("/volt_cpp_{}.o", unum(@cast<u64>(u))).as_str());
-    std::fs::write_file(src.as_str(), text.as_str()) catch |e| {
-        die(fmt("can't write {}", copy src));
-    };
+    write_or_die(src.as_str(), text.as_str());
     var argv: std::vec<str> = {};
     val cxx = cxx_command(&argv);
     val std_flag = fmt("-std={}", S(*chk.cpp_units.at(@cast<usize>(u))));
@@ -1588,15 +1886,12 @@ fn llvm_exe(chk: checker&, out: str, c: cli&) -> bool {
     var inputs: std::vec<str> = {};
     put(&inputs, obj.as_str());
     var rt_o = S("");
-    if (chk.c_includes.len == 0 && hdr.len == 0 && link_args_only(&c.cc_args) && cache_base().as_str() != "/tmp/volt-cache") {
+    if (!chk.c_in_own() && hdr.len == 0 && link_args_only(&c.cc_args) && user_cache() != null) {
         // the same runtime as every other program's: compiled once, then from the user's cache
-        // (not a shared /tmp one, where another user could leave an object to be linked in)
         rt_o = runtime_object(rt_text.as_str(), c, dir.as_str());
         put(&inputs, rt_o.as_str());
     } else {
-        std::fs::write_file(rt_c.as_str(), rt_text.as_str()) catch |x| {
-            die(fmt("can't write {}", copy rt_c));
-        };
+        write_or_die(rt_c.as_str(), rt_text.as_str());
         put(&inputs, rt_c.as_str());
     }
     cc_run(&inputs, out, c, false);
@@ -1612,17 +1907,27 @@ fn llvm_exe(chk: checker&, out: str, c: cli&) -> bool {
 // is there a program called name in a $PATH directory?
 fn on_path(name: str) -> bool {
     val path = std::process::env("PATH") ?? return false;
-    for (dir) in path.split(":").items() {
+    val between = if (std::process::os() == "windows") ";" else ":";
+    val file = exe_name(name);
+    for (dir) in path.split(between).items() {
         if (dir.len > 0) {
             var p = S(dir);
             p.append("/");
-            p.append(name);
+            p.append(file.as_str());
             if (std::fs::exists(p.as_str())) {
                 return true;
             }
         }
     }
     return false;
+}
+
+// $CC (or cc) couldn't be run
+fn no_c_compiler(compiler: str) -> std::string {
+    if (std::process::env("CC") != null) {
+        return fmt("can't run the C compiler '{}', which $CC names: is it installed, and on PATH?", S(compiler));
+    }
+    return fmt("can't run the C compiler '{}': install one (gcc or clang), or name it in $CC", S(compiler));
 }
 
 // run the C compiler on these inputs (C files, objects): an executable, or with `object` a .o
@@ -1644,6 +1949,12 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
     put(&argv, "-w");
     put(&argv, "-Wno-error=incompatible-pointer-types");
     put(&argv, "-Wno-error=int-conversion");
+    // what C lets the compiler assume or do that Volt (and the LLVM backend) doesn't: that a signed
+    // operation never overflows (u16 *% u16 is one, in C's int), that pointers to different types never
+    // meet, and a * b + c rounded once where the CPU has such an instruction
+    put(&argv, "-fwrapv");
+    put(&argv, "-fno-strict-aliasing");
+    put(&argv, "-ffp-contract=off");
     put(&argv, "-o");
     put(&argv, out);
     for (x&) in inputs.items() {
@@ -1731,7 +2042,6 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
     }
     if (c.release) {
         put(&argv, "-O2");
-        put(&argv, "-fwrapv");
         put(&argv, "-fno-math-errno"); // Volt never reads errno: sqrt and friends can be instructions
     } else {
         put(&argv, "-O0");
@@ -1746,7 +2056,7 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
         }
     }
     val r = std::process::capture(argv.items(), "") catch |e| {
-        die(fmt("can't run {}", S(compiler)));
+        die(no_c_compiler(compiler));
     };
     // a volt_pkg_ guard symbol that doesn't resolve means a --link library doesn't match its package
     if (r.code != 0) {
@@ -1767,8 +2077,23 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
         if (msg.contains("cannot find -l") || msg.contains("unable to find library") || (msg.contains("ld: library ") && msg.contains("not found"))) {
             die(fmt("linking {} failed: a library above wasn't found (install it, or pass --cc -L/DIR where it is)", S(out)));
         }
+        if (msg.contains("cannot find ") || msg.contains("cannot open ") && msg.contains("No such file") && !msg.contains("output file")) {
+            die(fmt("linking {} failed: a file above, given with --cc or --link, isn't there", S(out)));
+        }
+        if (msg.contains("cannot open output file") || msg.contains("can't open output file") || msg.contains("can't write output file")) {
+            die(fmt("can't write {}: the linker says why above", S(out)));
+        }
         if (msg.contains("ld returned") || msg.contains("linker command failed")) {
             die(fmt("linking {} failed (the linker's errors are above): a C library or extern function may be missing; if not, this is a voltc bug", S(out)));
+        }
+        // (the second: the LLVM backend's object, for this machine, and a linker for another)
+        if (msg.contains("\"this C is for ") || msg.contains(" is incompatible with ")) {
+            die(S("the C compiler builds for another CPU or pointer width than voltc does (its error is above): a 32-bit program takes --backend c, a 32-bit C compiler (--cc -m32, or $CC), --cfg arch=x86 (or arm) and --cfg pointer_bits=32"));
+        }
+        // (one in the body of a header's inline function, which the import reads past)
+        val (place, what) = first_error(msg).split_once(": ") ?? ("", "");
+        if (place.contains(".h:")) {
+            die(fmt("the C compiler can't compile a header the program imports: {} (above)", S(place)));
         }
         die(fmt("the C compiler failed on {} (this is a voltc bug)", S(*inputs.at(0))));
     }

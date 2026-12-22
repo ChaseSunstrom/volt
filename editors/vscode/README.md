@@ -1,6 +1,6 @@
 # Volt for Visual Studio Code
 
-Language support for [Volt](https://github.com/ChaseSunstrom/volt-bootstrap):
+Language support for [Volt](https://github.com/ChaseSunstrom/volt):
 
 - **Highlighting** for `.volt` files (the TextMate grammar in `syntaxes/`, which the website uses too),
   refined by the server's **semantic tokens**: types, generic parameters, traits, namespaces,
@@ -35,7 +35,8 @@ desktop menu (which doesn't read `~/.bashrc`): `volt.serverPath` when it's a pat
 folder or `~/volt` (`voltc/target/release/voltc`, then `debug`). bolt, for tasks, is found the same
 way. The status bar shows **Volt** while the server runs, with the voltc it found in its tooltip;
 click it to restart the server. If no voltc is found, a notice says so, with **Set path** and
-**Install guide**.
+**Install guide**. In a folder VS Code doesn't trust (Restricted Mode) there's only highlighting and
+snippets: nothing is run until you trust it.
 
 The server finds std the way the compiler does (`$VOLT_STD`, or a `std/` next to voltc);
 `volt.stdPath` overrides that.
@@ -55,7 +56,8 @@ In a bolt package, a file under `src/` is checked together with the other files 
 
 Changing a setting restarts the server. **Volt: Restart Language Server** restarts it (after
 rebuilding voltc, say). **Volt: Run This Program** runs the open file, as the **Run** lens above
-`main` does. **Volt: Expand Comptime** shows what the comptime code on the cursor's line (or in the
+`main` does: the executable or example of its bolt package that it's part of, else on its own.
+**Volt: Expand Comptime** shows what the comptime code on the cursor's line (or in the
 file) became, beside it: values, `comptime if` branches, generic instances, built types, the fns
 comptime fns declared and `@derive` output.
 

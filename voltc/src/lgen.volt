@@ -902,6 +902,24 @@ attach fn coerce_slot(this: lg&, p: abi_part&) -> llvm::LLVMOpaqueValue* {
     return a;
 }
 
+// memory for a PIECES value, with room for its pieces: the last can be wider than what it carries
+// (three f16s cross as a vector of four)
+attach fn pieces_slot(this: lg&, p: abi_part&) -> llvm::LLVMOpaqueValue* {
+    val l = this.lt(p.ty);
+    if (this.pieces_fit(p)) {
+        return this.alloca(l);
+    }
+    val a = this.alloca(llvm::LLVMArrayType2(this.i8t(), @cast<u64>(p.pieces.len) * 8));
+    llvm::LLVMSetAlignment(a, this.align_of(l));
+    return a;
+}
+
+// do p's pieces end where its type does, or before?
+attach fn pieces_fit(this: lg&, p: abi_part&) -> bool {
+    val last = p.pieces.len - 1;
+    return @cast<u64>(last) * 8 + this.size_of(*p.pieces.at(last)) <= this.size_of(this.lt(p.ty));
+}
+
 // the INTEGER registers a PIECES value needs (an i128 two), and its SSE pieces
 fn int_pieces(p: abi_part&) -> (u32, u32) {
     var ints: u32 = 0;
@@ -1217,6 +1235,13 @@ attach fn header_ptr(this: lg&, sym: str) -> llvm::LLVMOpaqueValue* {
     return l;
 }
 
+// is export fn f the program's or one of its packages', not std's (the names LLVM calls: memcpy...) nor
+// the C main the compiler makes?
+attach fn for_host(this: lg&, f: ir_fn&) -> bool {
+    val o = f.origin ?? return false;
+    return f.name != "main" && (this.c.pkg_of_file(o.file) ?? "") != "std";
+}
+
 // fn i as an LLVM function, declared on first use with its ABI and attributes; a static fn with a
 // body gets internal linkage
 attach fn decl_fn(this: lg&, i: u32) -> llvm::LLVMOpaqueValue* {
@@ -1231,7 +1256,7 @@ attach fn decl_fn(this: lg&, i: u32) -> llvm::LLVMOpaqueValue* {
     val fresh = fv == null;
     if (!fresh && (f.body != null || llvm::LLVMIsDeclaration(fv) == 0) && llvm::LLVMGlobalGetValueType(fv) != a.ty) {
         // two Volt fns bound to one C name with different signatures, one of them defined: the body
-        // would read its params as the other's types, or calls would pass them so (T-0423's memcpy)
+        // would read its params as the other's types, or calls would pass them so (a second memcpy, say)
         @panic("voltc: a function's definition and another declaration of its C name disagree on its signature");
     }
     if (fresh) {
@@ -1265,6 +1290,10 @@ attach fn decl_fn(this: lg&, i: u32) -> llvm::LLVMOpaqueValue* {
                 // has no .pdata for a Volt function and libunwind stops there: "pc not in table")
                 llvm::LLVMAddAttributeAtIndex(fv, 4294967295, llvm::LLVMCreateEnumAttribute(this.ctx, llvm::LLVMGetEnumAttributeKindForName("uwtable", 7), 2));
             }
+        }
+        if (this.cc == callconv::WASM && f.body != null && f.link == linkage::EXPORTED && this.for_host(f)) {
+            // exported from the module, and kept (clang's export_name): wasm-ld exports only _start
+            llvm::LLVMAddAttributeAtIndex(fv, 4294967295, llvm::LLVMCreateStringAttribute(this.ctx, "wasm-export-name", 16, name, @cast<u32>(this.symbol(f).len)));
         }
         if (this.c.opts.target != null) {
             // bare metal has no C library: loops stay loops, not calls to strlen or memcpy (which
@@ -1561,7 +1590,16 @@ attach fn cval(this: lg&, n: u32, t: u32) -> llvm::LLVMOpaqueValue* {
         .CONV(x) => {
             // an int converted at compile time, or a conversion that changes no LLVM type
             match (this.c.ir.at(x).kind) {
-                .INT(v) => { return this.int_const(v, t); },
+                .INT(v) => {
+                    if (this.c.t.is_float(t)) {
+                        val (f, q) = int_float(v, this.c.ir.ty_of(x) == int_id(int_ty::U128), t);
+                        if (t == F128) {
+                            return this.quad_const(q, t);
+                        }
+                        return llvm::LLVMConstReal(this.lt(t), f);
+                    }
+                    return this.int_const(v, t);
+                },
                 default => {},
             }
             if (this.lt(nt) == this.lt(this.c.ir.ty_of(x))) {
@@ -1943,16 +1981,34 @@ attach fn convert(this: lg&, v: llvm::LLVMOpaqueValue*, from: u32, to: u32) -> l
         return llvm::LLVMBuildZExt(this.b, v, tl, "");
     }
     if (fk == llvm::LLVMIntegerTypeKind && this.is_fp(tk)) {
+        if (tk == llvm::LLVMHalfTypeKind && llvm::LLVMGetIntTypeWidth(fl) > 16) {
+            // 65520 is the first that rounds to infinity, and stands for all past it: a 128-bit int's
+            // conversion is a call only libgcc has, and LLVM 23 takes a power of two for one an f16
+            // holds exactly however large it is (2^17 read back as 131072)
+            val signed = this.int_signed(from);
+            val most = llvm::LLVMConstInt(fl, 65520, 0);
+            var near = llvm::LLVMBuildSelect(this.b, llvm::LLVMBuildICmp(this.b, if (signed) llvm::LLVMIntSGT else llvm::LLVMIntUGT, v, most, ""), most, v, "");
+            if (signed) {
+                val least = llvm::LLVMConstNeg(most);
+                near = llvm::LLVMBuildSelect(this.b, llvm::LLVMBuildICmp(this.b, llvm::LLVMIntSLT, v, least, ""), least, near, "");
+            }
+            return llvm::LLVMBuildSIToFP(this.b, this.convert(near, from, I32), tl, "");
+        }
         if (this.int_signed(from)) {
             return llvm::LLVMBuildSIToFP(this.b, v, tl, "");
+        }
+        if (tk == llvm::LLVMFP128TypeKind && llvm::LLVMGetIntTypeWidth(fl) == 128 && (this.c.opts.target ?? "") == "riscv32-none") {
+            // LLVM 23 has no call for a u128 to an f128 on 32-bit RISC-V, and its own code takes the top
+            // bit for a sign: high * 2^64 + low, both exact, so only the sum rounds
+            val high = llvm::LLVMBuildTrunc(this.b, llvm::LLVMBuildLShr(this.b, v, llvm::LLVMConstInt(fl, 64, 0), ""), this.i64t(), "");
+            val low = llvm::LLVMBuildTrunc(this.b, v, this.i64t(), "");
+            val up = llvm::LLVMBuildFMul(this.b, llvm::LLVMBuildUIToFP(this.b, high, tl, ""), llvm::LLVMConstReal(tl, 18446744073709551616.0), "");
+            return llvm::LLVMBuildFAdd(this.b, up, llvm::LLVMBuildUIToFP(this.b, low, tl, ""), "");
         }
         return llvm::LLVMBuildUIToFP(this.b, v, tl, "");
     }
     if (this.is_fp(fk) && tk == llvm::LLVMIntegerTypeKind) {
-        if (this.int_signed(to)) {
-            return llvm::LLVMBuildFPToSI(this.b, v, tl, "");
-        }
-        return llvm::LLVMBuildFPToUI(this.b, v, tl, "");
+        return this.float_to_int(v, to);
     }
     if (this.is_fp(fk) && this.is_fp(tk)) {
         if (this.size_of(tl) > this.size_of(fl)) {
@@ -1967,6 +2023,46 @@ attach fn convert(this: lg&, v: llvm::LLVMOpaqueValue*, from: u32, to: u32) -> l
         return llvm::LLVMBuildIntToPtr(this.b, v, tl, "");
     }
     return this.reinterpret(v, from, to);
+}
+
+// float v as int `to`: toward zero, a value past its range giving its nearest end and a NaN 0 (a plain
+// fptosi's result there is poison); an odd width saturates at the width, then takes its storage's
+attach fn float_to_int(this: lg&, x: llvm::LLVMOpaqueValue*, to: u32) -> llvm::LLVMOpaqueValue* {
+    var v = x;
+    if (llvm::LLVMGetTypeKind(llvm::LLVMTypeOf(v)) == llvm::LLVMHalfTypeKind) {
+        // by way of an f32, which holds every f16: LLVM 23 turns a negative f16 into a huge u128 on
+        // 32-bit RISC-V, where it takes a shortcut that forgets the end of the range
+        v = llvm::LLVMBuildFPExt(this.b, v, llvm::LLVMFloatTypeInContext(this.ctx), "");
+    }
+    var name = "llvm.fptoui.sat";
+    if (this.int_signed(to)) {
+        name = "llvm.fptosi.sat";
+    }
+    var at_ty = this.lt(to);
+    var k = this.c.t.int_of(to);
+    match (*this.c.t.get(to)) {
+        .ENUM(e) => { k = this.c.ei(e).tag; },
+        default => {},
+    }
+    if (k) {
+        at_ty = llvm::LLVMIntTypeInContext(this.ctx, k.bits());
+    }
+    val id = llvm::LLVMLookupIntrinsicID(this.z(name), name.len);
+    var tys: std::vec<llvm::LLVMOpaqueType*> = {};
+    put(&tys, at_ty);
+    put(&tys, llvm::LLVMTypeOf(v));
+    val fv = llvm::LLVMGetIntrinsicDeclaration(this.m, id, tys.ptr, 2);
+    val fty = llvm::LLVMIntrinsicGetType(this.ctx, id, tys.ptr, 2);
+    var args: std::vec<llvm::LLVMOpaqueValue*> = {};
+    put(&args, v);
+    val r = llvm::LLVMBuildCall2(this.b, fty, fv, args.ptr, 1, "");
+    if (at_ty == this.lt(to)) {
+        return r;
+    }
+    if (this.int_signed(to)) {
+        return llvm::LLVMBuildSExt(this.b, r, this.lt(to), "");
+    }
+    return llvm::LLVMBuildZExt(this.b, r, this.lt(to), "");
 }
 
 // the same bytes read as another type
@@ -2427,18 +2523,7 @@ attach fn binary(this: lg&, op: binop_ir, a: u32, b: u32, t: u32) -> llvm::LLVMO
             .SUB => { r = llvm::LLVMBuildFSub(this.b, av, bv, ""); },
             .MUL => { r = llvm::LLVMBuildFMul(this.b, av, bv, ""); },
             .DIV => { r = llvm::LLVMBuildFDiv(this.b, av, bv, ""); },
-            default => {
-                if (ak == llvm::LLVMFP128TypeKind) {
-                    // f128 % through f64, as the C backend's: LLVM calls fmodl for it, which is
-                    // binary128 only where long double is (macOS's fmodl takes an f64 or x87 one)
-                    // ponytail: double precision; a binary128 fmod in std::softfloat is T-0474
-                    val d = llvm::LLVMDoubleTypeInContext(this.ctx);
-                    val q = llvm::LLVMBuildFRem(this.b, llvm::LLVMBuildFPTrunc(this.b, av, d, ""), llvm::LLVMBuildFPTrunc(this.b, bv, d, ""), "");
-                    r = llvm::LLVMBuildFPExt(this.b, q, llvm::LLVMTypeOf(av), "");
-                } else {
-                    r = llvm::LLVMBuildFRem(this.b, av, bv, "");
-                }
-            },
+            default => { r = llvm::LLVMBuildFRem(this.b, av, bv, ""); }, // (an f128's % is a call: ir.binary)
         }
         return this.coerce(r, at, t);
     }
@@ -2461,14 +2546,18 @@ attach fn binary(this: lg&, op: binop_ir, a: u32, b: u32, t: u32) -> llvm::LLVMO
         .MUL => { r = llvm::LLVMBuildMul(this.b, av, bv, ""); },
         .DIV => {
             if (sg) {
-                r = llvm::LLVMBuildSDiv(this.b, av, bv, "");
+                val m1 = this.minus_one(bv);
+                r = llvm::LLVMBuildSDiv(this.b, av, this.one_for(m1, bv), "");
+                if (m1 != null) {
+                    r = llvm::LLVMBuildSelect(this.b, m1, llvm::LLVMBuildNeg(this.b, av, ""), r, "");
+                }
             } else {
                 r = llvm::LLVMBuildUDiv(this.b, av, bv, "");
             }
         },
         .REM => {
             if (sg) {
-                r = llvm::LLVMBuildSRem(this.b, av, bv, "");
+                r = llvm::LLVMBuildSRem(this.b, av, this.one_for(this.minus_one(bv), bv), "");
             } else {
                 r = llvm::LLVMBuildURem(this.b, av, bv, "");
             }
@@ -2487,6 +2576,25 @@ attach fn binary(this: lg&, op: binop_ir, a: u32, b: u32, t: u32) -> llvm::LLVMO
         default => { return null; },
     }
     return this.coerce(r, at, t);
+}
+
+// is signed divisor v -1 (null when it can't be)? The smallest value divided by it overflows, which
+// LLVM leaves undefined and Volt wraps: a release build divides by 1 there instead, and negates the
+// quotient (a debug build has checked for it)
+attach fn minus_one(this: lg&, v: llvm::LLVMOpaqueValue*) -> llvm::LLVMOpaqueValue* {
+    val m1 = llvm::LLVMConstAllOnes(llvm::LLVMTypeOf(v));
+    if (!this.c.opts.release || (llvm::LLVMIsAConstantInt(v) != null && v != m1)) {
+        return null;
+    }
+    return llvm::LLVMBuildICmp(this.b, llvm::LLVMIntEQ, v, m1, "");
+}
+
+// divisor v, or 1 where m1 says it's -1
+attach fn one_for(this: lg&, m1: llvm::LLVMOpaqueValue*, v: llvm::LLVMOpaqueValue*) -> llvm::LLVMOpaqueValue* {
+    if (m1 != null) {
+        return llvm::LLVMBuildSelect(this.b, m1, llvm::LLVMConstInt(llvm::LLVMTypeOf(v), 1, 0), v, "");
+    }
+    return v;
 }
 
 // the LLVM predicate for a comparison op
@@ -2754,7 +2862,7 @@ attach fn call(this: lg&, f: u32, args: std::vec<u32>&, t: u32) -> llvm::LLVMOpa
         return this.load(t, ret_slot ?? @panic("sret"));
     }
     if (a.ret.how == pass::PIECES) {
-        val slot = this.alloca(this.lt(t));
+        val slot = this.pieces_slot(&a.ret);
         this.store_pieces(&a.ret, c, slot);
         return this.load(t, slot);
     }
@@ -2784,11 +2892,12 @@ attach fn pass_arg(this: lg&, p: abi_part&, v: llvm::LLVMOpaqueValue*, vals: std
         put(vals, llvm::LLVMBuildLoad2(this.b, p.cty, slot, ""));
         return;
     }
-    val mem = this.spill(v, p.ty);
     if (p.how == pass::MEMORY) {
-        put(vals, mem);
+        put(vals, this.spill(v, p.ty));
         return;
     }
+    val mem = this.pieces_slot(p);
+    this.store(v, mem);
     for (k) in 0..p.pieces.len {
         val pt = *p.pieces.at(k);
         val l = llvm::LLVMBuildLoad2(this.b, pt, this.byte_gep(mem, @cast<u64>(k) * 8), "");
@@ -2954,7 +3063,8 @@ attach fn ret(this: lg&, v: u32?) -> void {
         this.store(x, slot);
         llvm::LLVMBuildRet(this.b, llvm::LLVMBuildLoad2(this.b, a.ret.cty, slot, ""));
     } else {
-        val mem = this.spill(x, f.ret);
+        val mem = this.pieces_slot(&a.ret);
+        this.store(x, mem);
         if (a.ret.pieces.len == 1) {
             val l = llvm::LLVMBuildLoad2(this.b, *a.ret.pieces.at(0), mem, "");
             llvm::LLVMSetAlignment(l, 1);
@@ -3031,6 +3141,9 @@ attach fn fn_body(this: lg&, i: u32) -> void {
             *this.locals.at(li) = slot;
             pi += 1;
         } else if (p.how == pass::PIECES) {
+            if (!this.pieces_fit(p)) {
+                *this.locals.at(li) = this.pieces_slot(p);
+            }
             val mem = *this.locals.at(li);
             for (j) in 0..p.pieces.len {
                 val s = llvm::LLVMBuildStore(this.b, llvm::LLVMGetParam(this.f, pi), this.byte_gep(mem, @cast<u64>(j) * 8));
@@ -3211,14 +3324,19 @@ attach fn make_di_type(this: lg&, t: u32) -> llvm::LLVMOpaqueMetadata* {
             var sub = llvm::LLVMDIBuilderGetOrCreateSubrange(d, 0, @cast<i64>(n));
             return llvm::LLVMDIBuilderCreateVectorType(d, bits, this.align_of(lty) * 8, this.di_type(x), &sub, 1);
         },
+        .ENUM(e) => {
+            if (!this.c.ei(e).has_payload) {
+                return this.di_enum(e, name.as_str());
+            }
+        },
         default => {},
     }
-    // an aggregate: its members where the layout puts them; unions and tagged unions as a blob
+    // an aggregate: its members where the layout puts them. A tagged union is its tag and every
+    // variant's payload, which share an offset: the tag says which of them is there
     val df = this.di_file_of(0);
     var members: std::vec<llvm::LLVMOpaqueMetadata*> = {};
     val n = this.member_count(t);
-    val plain = !this.is_union(t) && !this.c_union(t) && this.overlay(t).0 == 0 && llvm::LLVMGetTypeKind(lty) == llvm::LLVMStructTypeKind;
-    if (plain) {
+    if (llvm::LLVMGetTypeKind(lty) == llvm::LLVMStructTypeKind) {
         this.di_busy.put(t, 1);
         for (i) in 0..n {
             val mt = this.member_ty(t, @cast<u32>(i));
@@ -3226,9 +3344,19 @@ attach fn make_di_type(this: lg&, t: u32) -> llvm::LLVMOpaqueMetadata* {
                 continue;
             }
             var mn = this.di_member_name(t, @cast<u32>(i));
-            val off = llvm::LLVMOffsetOfElement(this.td, lty, this.elem(t, @cast<u32>(i))) * 8;
+            val off = this.offset_of(t, @cast<u32>(i)) * 8;
             val mlt = this.lt(mt);
-            put(&members, llvm::LLVMDIBuilderCreateMemberType(d, df, this.z(mn.as_str()), mn.len(), df, 0, this.size_of(mlt) * 8, this.align_of(mlt) * 8, off, llvm::LLVMDIFlagZero, this.di_type(mt)));
+            var md = this.di_type(mt);
+            match (*this.c.t.get(t)) {
+                .ENUM(e) => {
+                    if (i == 0) {
+                        val tag = fmt("{}::tag", copy name);
+                        md = this.di_enum(e, tag.as_str());
+                    }
+                },
+                default => {},
+            }
+            put(&members, llvm::LLVMDIBuilderCreateMemberType(d, df, this.z(mn.as_str()), mn.len(), df, 0, this.size_of(mlt) * 8, this.align_of(mlt) * 8, off, llvm::LLVMDIFlagZero, md));
         }
         this.di_busy.remove(t);
     }
@@ -3237,6 +3365,23 @@ attach fn make_di_type(this: lg&, t: u32) -> llvm::LLVMOpaqueMetadata* {
         els = members.ptr;
     }
     return llvm::LLVMDIBuilderCreateStructType(d, df, this.z(name.as_str()), name.len(), df, 0, bits, this.align_of(lty) * 8, llvm::LLVMDIFlagZero, null, els, @cast<u32>(members.len), 0, null, "", 0);
+}
+
+// enum e's names for its tag's values
+attach fn di_enum(this: lg&, e: u32, name: str) -> llvm::LLVMOpaqueMetadata* {
+    val d = this.di ?? @panic("di");
+    val df = this.di_file_of(0);
+    val info = this.c.ei(e);
+    val tag = info.tag;
+    val unsigned = !tag.signed();
+    var names: std::vec<llvm::LLVMOpaqueMetadata*> = {};
+    for (i) in 0..info.names.len {
+        val v = *info.names.at(i);
+        put(&names, llvm::LLVMDIBuilderCreateEnumerator(d, this.z(v), v.len, @cast<i64>(*info.values.at(i)), @cast<i32>(unsigned)));
+    }
+    val bits = tag.storage().bits();
+    val under = this.di_type(int_id(tag));
+    return llvm::LLVMDIBuilderCreateEnumerationType(d, df, this.z(name), name.len, df, 0, bits, bits, names.ptr, @cast<u32>(names.len), under);
 }
 
 // a pointer to x; to an aggregate still being described, a pointer to its name
@@ -3271,6 +3416,33 @@ attach fn di_member_name(this: lg&, t: u32, i: u32) -> std::string {
                 return S("ptr");
             }
             return S("len");
+        },
+        .ENUM(e) => {
+            if (i == 0) {
+                return S("tag");
+            }
+            return S(*this.c.ei(e).names.at(@cast<usize>(i - 1)));
+        },
+        .TRAIT_UNION(u) => {
+            if (i == 0) {
+                return S("tag");
+            }
+            return this.c.ty_name(*this.c.ui(u).members.at(@cast<usize>(i - 1)));
+        },
+        .ERR_UNION(e, x) => {
+            if (i == 0) {
+                return S("error");
+            }
+            return S("value");
+        },
+        .OPT(x) => {
+            if (this.c.niche_field(x) != null) {
+                return this.di_member_name(x, i); // the owning struct itself
+            }
+            if (i == 0) {
+                return S("value");
+            }
+            return S("is_some");
         },
         default => {},
     }
@@ -3740,12 +3912,36 @@ attach fn llvm_jit_module(this: checker&, g: lg&, init: str) -> std::string {
     return S("");
 }
 
+// what a module for the JIT doesn't define, marked as imported where the JIT's code can't reach any
+// address: LLVM compiles it for the small code model on Windows arm64, where such a name is read with
+// adrp, which spans 4 GB, and a DLL is further than that from the JIT's memory. An import is reached
+// through a pointer beside the code
+attach fn import_outside(this: lg&) -> void {
+    if (this.cc != callconv::WINARM64) {
+        return;
+    }
+    var x = llvm::LLVMGetFirstGlobal(this.m);
+    while (x != null) {
+        if (llvm::LLVMIsDeclaration(x) != 0 && llvm::LLVMIsThreadLocal(x) == 0) {
+            llvm::LLVMSetDLLStorageClass(x, llvm::LLVMDLLImportStorageClass);
+        }
+        x = llvm::LLVMGetNextGlobal(x);
+    }
+    var f = llvm::LLVMGetFirstFunction(this.m);
+    while (f != null) {
+        if (llvm::LLVMIsDeclaration(f) != 0 && llvm::LLVMGetIntrinsicID(f) == 0) {
+            llvm::LLVMSetDLLStorageClass(f, llvm::LLVMDLLImportStorageClass);
+        }
+        f = llvm::LLVMGetNextFunction(f);
+    }
+}
+
 // the runtime as a C unit for an LLVM-built program (or, with `runtime` off, a library): the
 // prelude's helpers as weak definitions, so any mix of LLVM and C-backend units links. A program's
 // own runtime is strong on Windows: GNU ld for PE leaves the program object's references to another
 // object's weak definitions undefined (lld resolves them)
 fn llvm_runtime_c(chk: checker&, hdr: std::vec<str>&, runtime: bool) -> std::string {
-    var out = S("");
+    var out = S(chk.c_first);
     if (runtime) {
         out.append("#ifdef _WIN32\n#define VOLT_RT_LINKAGE\n#else\n#define VOLT_RT_LINKAGE __attribute__((weak))\n#endif\n");
     } else {
@@ -3763,20 +3959,10 @@ fn llvm_runtime_c(chk: checker&, hdr: std::vec<str>&, runtime: bool) -> std::str
     if (runtime) {
         out.append(RUNTIME_H);
     }
-    for (inc&) in chk.c_includes.items() {
-        out.append(*inc);
-        out.push('\n');
-    }
     // the header functions' pointers too, but a DLL's: Windows exports no weak definition (lld's
     // --export-all-symbols passes them over), and an embedded VM's JIT finds a load's by name
     out.append("#ifdef _WIN32\n#define VOLT_PTR_LINKAGE\n#else\n#define VOLT_PTR_LINKAGE VOLT_RT_LINKAGE\n#endif\n");
-    for (h) in hdr.items() {
-        out.append("VOLT_PTR_LINKAGE void *");
-        out.append(chk.c_ptr(h).as_str());
-        out.append(" = (void *)");
-        out.append(h);
-        out.append(";\n");
-    }
+    out.append(chk.c_unit_c(null, hdr).as_str());
     return out;
 }
 

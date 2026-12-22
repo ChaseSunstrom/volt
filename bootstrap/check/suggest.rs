@@ -29,11 +29,14 @@ pub fn distance(a: &str, b: &str) -> usize {
 
 /// the candidate closest to `name`, if it's close enough to be a likely typo (a third of the name's
 /// length, at least 1); ties go to the alphabetically first, so hash order never decides
-pub fn closest(name: &str, cands: &[String]) -> Option<String> {
+pub fn closest<'a>(name: &str, cands: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let limit = name.chars().count().max(3) / 3;
-    let mut best: Option<(usize, &String)> = None;
+    let mut best: Option<(usize, &str)> = None;
     for c in cands {
-        if c == name || c.starts_with('@') {
+        // (names are ASCII, so one whose length differs by more than the limit is further away than
+        // it: checked first, as the checker also asks what a name is by failing to find it as
+        // something else, thousands of times in a large program)
+        if c.len().abs_diff(name.len()) > limit || c == name || c.starts_with('@') {
             continue;
         }
         let d = distance(name, c);
@@ -41,27 +44,27 @@ pub fn closest(name: &str, cands: &[String]) -> Option<String> {
             best = Some((d, c));
         }
     }
-    best.map(|(_, c)| c.clone())
+    best.map(|(_, c)| c.to_string())
 }
 
 impl Checker {
     /// every name declared in namespace n: its items and child namespaces
-    fn ns_names(&self, n: NsId, out: &mut Vec<String>) {
-        out.extend(self.nss[n].names.keys().cloned());
-        out.extend(self.nss[n].children.keys().cloned());
+    fn ns_names<'a>(&'a self, n: NsId, out: &mut Vec<&'a str>) {
+        out.extend(self.nss[n].names.keys().map(|k| k.as_str()));
+        out.extend(self.nss[n].children.keys().map(|k| k.as_str()));
     }
 
     /// what the unresolved part of path p could have meant, seen from namespace ns: for a lone name,
     /// the locals and generic params in scope and every name in the enclosing namespaces; for a::b,
     /// the members of a (and of what `use a::...` imports)
-    pub fn path_candidates(&self, ns: NsId, p: &Path, locals: bool) -> Vec<String> {
+    pub fn path_candidates<'a>(&'a self, ns: NsId, p: &'a Path, locals: bool) -> Vec<&'a str> {
         let mut out = Vec::new();
         if p.segs.len() == 1 || self.lookup(ns, &p.segs[0].name).is_none() {
             if locals && p.segs.len() == 1 {
                 for s in &self.cx.scopes {
-                    out.extend(s.vars.keys().cloned());
+                    out.extend(s.vars.keys().map(|k| k.as_str()));
                 }
-                out.extend(self.cx.env.generics.iter().map(|(n, _)| n.clone()));
+                out.extend(self.cx.env.generics.iter().map(|(n, _)| n.as_str()));
             }
             let mut cur = Some(ns);
             while let Some(n) = cur {
@@ -87,7 +90,7 @@ impl Checker {
                         }
                         match target {
                             Some(Found::Ns(m)) => self.ns_names(m, &mut out),
-                            Some(_) => out.push(u.last().to_string()),
+                            Some(_) => out.push(u.last()),
                             None => {}
                         }
                     }
@@ -95,8 +98,6 @@ impl Checker {
                 }
             }
         }
-        out.sort();
-        out.dedup();
         out
     }
 
@@ -105,13 +106,11 @@ impl Checker {
         let missing = self.missing_part(ns, p);
         let mut cands = self.path_candidates(ns, p, locals);
         if what == "type" && (p.segs.len() == 1) {
-            cands.extend(["void", "never", "bool", "type", "str", "cstr", "f16", "f32", "f64", "f128", "error"].map(String::from));
-            cands.extend(crate::types::INTS.iter().map(|k| k.name().to_string()));
-            cands.sort();
-            cands.dedup();
+            cands.extend(["void", "never", "bool", "type", "str", "cstr", "f16", "f32", "f64", "f128", "error"]);
+            cands.extend(crate::types::INTS.iter().map(|k| k.name()));
         }
         let d = Diag::new(span, format!("unknown {what} '{missing}'"));
-        match closest(&missing, &cands) {
+        match closest(&missing, cands) {
             Some(c) => d.help(format!("did you mean '{c}'?")),
             None => d,
         }
@@ -120,9 +119,7 @@ impl Checker {
     /// `T has no field 'x'`, with a did-you-mean from the fields that exist
     pub fn no_field(&self, span: Span, ty: TyId, name: &str, fields: &[String]) -> Diag {
         let d = Diag::new(span, format!("{} has no field '{name}'", self.ty_name(ty)));
-        let mut cands = fields.to_vec();
-        cands.sort();
-        match closest(name, &cands) {
+        match closest(name, fields.iter().map(|f| f.as_str())) {
             Some(c) => d.help(format!("did you mean '{c}'?")),
             None => d,
         }

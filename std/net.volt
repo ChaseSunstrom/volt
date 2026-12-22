@@ -1,7 +1,7 @@
 // std::net: the network: names (resolve), TCP (listen, connect, streams) and UDP, with timeouts.
 // One file for every system: the socket calls, constants, struct layouts and error numbers that
-// differ are picked with @cfg("os") (Linux, macOS, FreeBSD and Windows, 64-bit), so a program builds
-// unchanged on each.
+// differ are picked with @cfg("os") (Linux, 32-bit too, and 64-bit macOS, FreeBSD and Windows), so a
+// program builds unchanged on each.
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
 namespace net {
@@ -21,6 +21,7 @@ namespace net {
         ip: u8[16];
         v6: bool;
         port: u16;
+        scope: u32 = 0; // which network an IPv6 link-local address (fe80::...) is on, or 0
     }
 
     // ---------- the system's calls ----------
@@ -32,6 +33,7 @@ namespace net {
         extern "C" fn bind(fd: i32, addr: void*, len: u32) -> i32;
         extern "C" fn listen(fd: i32, backlog: i32) -> i32;
         extern "C" fn accept(fd: i32, addr: void*, len: u32*) -> i32;
+        extern "C" fn accept4(fd: i32, addr: void*, len: u32*, flags: i32) -> i32; // Linux, FreeBSD
         extern "C" fn send(fd: i32, buf: void*, n: usize, flags: i32) -> isize;
         extern "C" fn recv(fd: i32, buf: void*, n: usize, flags: i32) -> isize;
         extern "C" fn sendto(fd: i32, buf: void*, n: usize, flags: i32, addr: void*, len: u32) -> isize;
@@ -51,7 +53,8 @@ namespace net {
     namespace win {
         extern "C" fn WSAStartup(version: u16, data: void*) -> i32;
         extern "C" fn WSAGetLastError() -> i32;
-        extern "C" fn socket(family: i32, kind: i32, protocol: i32) -> u64;
+        extern "C" fn WSASocketW(family: i32, kind: i32, protocol: i32, info: void*, group: u32, flags: u32) -> u64;
+        extern "C" fn SetHandleInformation(h: u64, mask: u32, flags: u32) -> i32; // (kernel32)
         extern "C" fn connect(s: u64, addr: void*, len: i32) -> i32;
         extern "C" fn bind(s: u64, addr: void*, len: i32) -> i32;
         extern "C" fn listen(s: u64, backlog: i32) -> i32;
@@ -67,7 +70,7 @@ namespace net {
         extern "C" fn getsockname(s: u64, addr: void*, len: i32*) -> i32;
         extern "C" fn getpeername(s: u64, addr: void*, len: i32*) -> i32;
         extern "C" fn ioctlsocket(s: u64, cmd: i32, arg: u32*) -> i32;
-        extern "C" fn WSAPoll(fds: void*, n: u32, timeout: i32) -> i32;
+        extern "C" fn select(n: i32, read: void*, write: void*, except: void*, timeout: i32*) -> i32;
         extern "C" fn getaddrinfo(host: cstr, port: cstr?, hints: void*, out: void**) -> i32;
         extern "C" fn freeaddrinfo(ai: void*) -> void;
     }
@@ -85,15 +88,16 @@ namespace net {
         return platform::by_os(1, 0xffff, 0xffff, 0xffff);
     }
 
-    // Winsock wants WSAStartup before anything else (it counts calls, so more than one is fine)
-    var winsock_started: bool = false;
+    // Winsock wants WSAStartup before anything else (it counts calls, so two threads each making one are
+    // fine)
+    var winsock_started: i32 = 0;
 
     fn start() -> void {
         comptime if (@cfg("os", "windows")) {
-            if (!winsock_started) {
+            if (std::thread::load32(&winsock_started) == 0) {
                 var data: u8[512];
                 win::WSAStartup(0x0202, @cast<void*>(&data));
-                winsock_started = true;
+                std::thread::store32(&winsock_started, 1);
             }
         }
     }
@@ -115,14 +119,14 @@ namespace net {
         if (code == platform::by_os(110, 60, 60, 10060) || code == platform::by_os(11, 35, 35, 10035)) {
             return net_error::TIMED_OUT; // a timed-out read or write says EAGAIN
         }
-        if (code == platform::by_os(98, 48, 48, 10048) || code == platform::by_os(99, 49, 49, 10049)) {
+        if (code == platform::by_os(98, 48, 48, 10048)) {
             return net_error::IN_USE;
         }
         if (code == platform::by_os(104, 54, 54, 10054) || code == platform::by_os(32, 32, 32, 10058) || code == platform::by_os(103, 53, 53, 10053)) {
             return net_error::RESET;
         }
-        if (code == platform::by_os(101, 51, 51, 10051) || code == platform::by_os(113, 65, 65, 10065)) {
-            return net_error::UNREACHABLE;
+        if (code == platform::by_os(101, 51, 51, 10051) || code == platform::by_os(113, 65, 65, 10065) || code == platform::by_os(112, 64, 64, 10064)) {
+            return net_error::UNREACHABLE; // no route to the network, to the host, or the host is down
         }
         return net_error::IO;
     }
@@ -142,22 +146,34 @@ namespace net {
 
     // ---------- sockets, the same on every system ----------
 
-    // a new socket (SOCK_STREAM 1 or SOCK_DGRAM 2), or -1
+    // a new socket (SOCK_STREAM 1 or SOCK_DGRAM 2), or -1. No program started from here inherits it: one
+    // that did would keep the connection open after this program closed it
     fn sys_socket(family: i32, kind: i32) -> i64 {
         start();
         comptime if (@cfg("os", "windows")) {
-            return @cast<i64>(win::socket(family, kind, 0)); // INVALID_SOCKET is all ones: -1
-        } else {
+            // WSA_FLAG_OVERLAPPED (as socket has it), WSA_FLAG_NO_HANDLE_INHERIT. INVALID_SOCKET is all ones: -1
+            return @cast<i64>(win::WSASocketW(family, kind, 0, @cast<void*>(0), 0, 0x81));
+        } else if (@cfg("os", "macos")) {
+            std::thread::lock_word(&std::process::spawn_lock);
             val fd = posix::socket(family, kind, 0);
-            comptime if (@cfg("os", "macos")) {
-                // writing to a closed connection mustn't kill the program: SO_NOSIGPIPE
-                var on: i32 = 1;
-                if (fd >= 0) {
-                    posix::setsockopt(fd, 0xffff, 0x1022, @cast<void*>(&on), 4);
-                }
+            if (fd >= 0) {
+                posix::fcntl(fd, 2, 1); // F_SETFD, FD_CLOEXEC
+            }
+            std::thread::unlock_word(&std::process::spawn_lock);
+            if (fd >= 0) {
+                no_sigpipe(fd);
             }
             return @cast<i64>(fd);
+        } else {
+            return @cast<i64>(posix::socket(family, kind | platform::by_os(0x80000, 0, 0x10000000, 0), 0)); // SOCK_CLOEXEC
         }
+    }
+
+    // macOS: writing to a closed connection mustn't kill the program (the others say so in each send)
+    @attributes([@cfg("os", "macos")])
+    fn no_sigpipe(fd: i32) -> void {
+        var on: i32 = 1;
+        posix::setsockopt(fd, 0xffff, 0x1022, @cast<void*>(&on), 4); // SO_NOSIGPIPE
     }
 
     fn sys_close(fd: i64) -> void {
@@ -192,32 +208,57 @@ namespace net {
         }
     }
 
+    // the next connection, or -1. One that was gone again before it was accepted isn't the listener's
+    // failure: it waits for the next
     fn sys_accept(fd: i64, sa: u8[..]) -> i64 {
         comptime if (@cfg("os", "windows")) {
-            var len = @cast<i32>(sa.len);
-            return @cast<i64>(win::accept(@cast<u64>(fd), @cast<void*>(sa.ptr), &len));
+            loop {
+                var len = @cast<i32>(sa.len);
+                val s = win::accept(@cast<u64>(fd), @cast<void*>(sa.ptr), &len);
+                if (@cast<i64>(s) != -1) {
+                    win::SetHandleInformation(s, 1, 0); // HANDLE_FLAG_INHERIT
+                    return @cast<i64>(s);
+                }
+                if (last_error() != 10054) {
+                    return -1;
+                }
+            }
         } else {
             loop {
                 var len = @cast<u32>(sa.len);
-                val r = posix::accept(@cast<i32>(fd), @cast<void*>(sa.ptr), &len);
-                if (r >= 0 || !interrupted()) {
+                var r = -1;
+                comptime if (@cfg("os", "macos")) {
+                    // (no accept4: a program started right now, by another thread, may inherit it)
+                    r = posix::accept(@cast<i32>(fd), @cast<void*>(sa.ptr), &len);
+                    if (r >= 0) {
+                        posix::fcntl(r, 2, 1); // F_SETFD, FD_CLOEXEC
+                        no_sigpipe(r);
+                    }
+                } else {
+                    r = posix::accept4(@cast<i32>(fd), @cast<void*>(sa.ptr), &len, platform::by_os(0x80000, 0, 0x10000000, 0)); // SOCK_CLOEXEC
+                }
+                if (r >= 0 || (!interrupted() && last_error() != platform::by_os(103, 53, 53, 0))) { // ECONNABORTED
                     return @cast<i64>(r);
                 }
             }
         }
     }
 
+    // how much of n bytes one call takes: Windows counts them in an i32, and macOS and FreeBSD refuse more
+    fn call_len(n: usize) -> usize {
+        if (n > 0x40000000) {
+            return 0x40000000;
+        }
+        return n;
+    }
+
     // bytes sent, or -1; never a SIGPIPE (Linux MSG_NOSIGNAL, FreeBSD's too; macOS has SO_NOSIGPIPE)
     fn sys_send(fd: i64, data: u8[..]) -> i64 {
         comptime if (@cfg("os", "windows")) {
-            var n = data.len;
-            if (n > 0x7fffffff) {
-                n = 0x7fffffff;
-            }
-            return @cast<i64>(win::send(@cast<u64>(fd), @cast<void*>(data.ptr), @cast<i32>(n), 0));
+            return @cast<i64>(win::send(@cast<u64>(fd), @cast<void*>(data.ptr), @cast<i32>(call_len(data.len)), 0));
         } else {
             loop {
-                val r = posix::send(@cast<i32>(fd), @cast<void*>(data.ptr), data.len, platform::by_os(0x4000, 0, 0x20000, 0));
+                val r = posix::send(@cast<i32>(fd), @cast<void*>(data.ptr), call_len(data.len), platform::by_os(0x4000, 0, 0x20000, 0));
                 if (r >= 0 || !interrupted()) {
                     return @cast<i64>(r);
                 }
@@ -227,14 +268,10 @@ namespace net {
 
     fn sys_recv(fd: i64, buf: u8[..]) -> i64 {
         comptime if (@cfg("os", "windows")) {
-            var n = buf.len;
-            if (n > 0x7fffffff) {
-                n = 0x7fffffff;
-            }
-            return @cast<i64>(win::recv(@cast<u64>(fd), @cast<void*>(buf.ptr), @cast<i32>(n), 0));
+            return @cast<i64>(win::recv(@cast<u64>(fd), @cast<void*>(buf.ptr), @cast<i32>(call_len(buf.len)), 0));
         } else {
             loop {
-                val r = posix::recv(@cast<i32>(fd), @cast<void*>(buf.ptr), buf.len, 0);
+                val r = posix::recv(@cast<i32>(fd), @cast<void*>(buf.ptr), call_len(buf.len), 0);
                 if (r >= 0 || !interrupted()) {
                     return @cast<i64>(r);
                 }
@@ -244,7 +281,7 @@ namespace net {
 
     fn sys_sendto(fd: i64, data: u8[..], sa: u8[..], len: u32) -> i64 {
         comptime if (@cfg("os", "windows")) {
-            return @cast<i64>(win::sendto(@cast<u64>(fd), @cast<void*>(data.ptr), @cast<i32>(data.len), 0, @cast<void*>(sa.ptr), @cast<i32>(len)));
+            return @cast<i64>(win::sendto(@cast<u64>(fd), @cast<void*>(data.ptr), @cast<i32>(call_len(data.len)), 0, @cast<void*>(sa.ptr), @cast<i32>(len)));
         } else {
             loop {
                 val r = posix::sendto(@cast<i32>(fd), @cast<void*>(data.ptr), data.len, platform::by_os(0x4000, 0, 0x20000, 0), @cast<void*>(sa.ptr), len);
@@ -257,8 +294,22 @@ namespace net {
 
     fn sys_recvfrom(fd: i64, buf: u8[..], sa: u8[..]) -> i64 {
         comptime if (@cfg("os", "windows")) {
-            var len = @cast<i32>(sa.len);
-            return @cast<i64>(win::recvfrom(@cast<u64>(fd), @cast<void*>(buf.ptr), @cast<i32>(buf.len), 0, @cast<void*>(sa.ptr), &len));
+            loop {
+                var len = @cast<i32>(sa.len);
+                val r = win::recvfrom(@cast<u64>(fd), @cast<void*>(buf.ptr), @cast<i32>(call_len(buf.len)), 0, @cast<void*>(sa.ptr), &len);
+                if (r >= 0) {
+                    return @cast<i64>(r);
+                }
+                val e = last_error();
+                if (e == 10040) {
+                    return @cast<i64>(buf.len); // WSAEMSGSIZE: cut to buf, which the others don't call an error
+                }
+                // WSAECONNRESET, WSAENETRESET: an earlier send_to reached nobody, which says nothing
+                // about this read (the others don't say it here at all)
+                if (e != 10054 && e != 10052) {
+                    return -1;
+                }
+            }
         } else {
             loop {
                 var len = @cast<u32>(sa.len);
@@ -338,27 +389,40 @@ namespace net {
         }
     }
 
-    // wait up to ms for the socket to be writable (or readable): >0 ready, 0 timed out, <0 failed
-    fn sys_poll(fd: i64, write: bool, ms: i32) -> i32 {
+    // wait up to ms (-1: as long as it takes) for the socket to be writable, or for its connection to have
+    // failed: >0 ready, 0 timed out, <0 failed
+    fn sys_poll_write(fd: i64, ms: i32) -> i32 {
         comptime if (@cfg("os", "windows")) {
-            var p: u64[2]; // WSAPOLLFD: the socket, then events and revents
-            p[0] = @cast<u64>(fd);
-            var events: u64 = 0x100; // POLLRDNORM
-            if (write) {
-                events = 0x10; // POLLWRNORM
+            // select, not WSAPoll: before Windows 10 2004 that never told of a connection that failed.
+            // fd_set: how many sockets (an i32, and 4 bytes of padding), then the sockets
+            var write: u64[65];
+            var except: u64[65]; // where a failed connection shows
+            write[0] = 1;
+            write[1] = @cast<u64>(fd);
+            except[0] = 1;
+            except[1] = @cast<u64>(fd);
+            var tv: i32[2] = { ms / 1000, ms % 1000 * 1000 }; // (Windows' long is 32 bits)
+            var limit = &tv[0] as i32*;
+            if (ms < 0) {
+                limit = @cast<i32*>(0);
             }
-            p[1] = events;
-            return win::WSAPoll(@cast<void*>(&p), 1, ms);
+            return win::select(0, @cast<void*>(0), @cast<void*>(&write), @cast<void*>(&except), limit);
         } else {
-            var p: std::process::pollfd = { fd: @cast<i32>(fd), events: 1, revents: 0 }; // POLLIN
-            if (write) {
-                p.events = 4; // POLLOUT
-            }
-            // ponytail: after a signal the wait starts over with the whole timeout
+            var p: std::process::pollfd = { fd: @cast<i32>(fd), events: 4, revents: 0 }; // POLLOUT
+            val start = std::time::now();
+            var left = ms;
             loop {
-                val r = std::process::poll(&p, 1, ms);
+                val r = std::process::poll(&p, 1, left);
                 if (r >= 0 || !interrupted()) {
                     return r;
+                }
+                // a signal came: wait what's left
+                if (ms >= 0) {
+                    val gone = start.elapsed().as_millis();
+                    if (gone >= @cast<i64>(ms)) {
+                        return 0;
+                    }
+                    left = ms - @cast<i32>(gone);
                 }
             }
         }
@@ -390,6 +454,9 @@ namespace net {
             for (i) in 0..16 {
                 sa[8 + i] = a.ip[i];
             }
+            for (i) in 0..4 {
+                sa[24 + i] = @cast<u8>(a.scope >> @cast<u32>(8 * i)); // sin6_scope_id, in the CPU's order
+            }
         } else {
             for (i) in 0..4 {
                 sa[4 + i] = a.ip[i];
@@ -410,6 +477,9 @@ namespace net {
             for (i) in 0..16 {
                 a.ip[i] = sa[8 + i];
             }
+            for (i) in 0..4 {
+                a.scope |= @cast<u32>(sa[24 + i]) << @cast<u32>(8 * i);
+            }
         } else {
             for (i) in 0..4 {
                 a.ip[i] = sa[4 + i];
@@ -422,9 +492,6 @@ namespace net {
     // resolver (getaddrinfo: the hosts file, DNS, ...)
     <A: std::mem::allocator = std::mem::default_allocator>
     public fn resolve(host: str, port: u16, allocator: A = {}) -> net_error!std::vec<address, A> {
-        comptime if (@cfg("hosted") && !@cfg("pointer_bits", "64")) {
-            @compile_error("std::net: only 64-bit targets for now (addrinfo's layout)");
-        }
         start();
         var hb: u8[256];
         val name = std::fs::c_text(host, hb[..]) catch return net_error::NOT_FOUND;
@@ -442,9 +509,10 @@ namespace net {
             return net_error::NOT_FOUND;
         }
         var out: std::vec<address, A> = { allocator: move allocator };
-        // walk the list: ai_family at 4, ai_addr at 24 (Linux) or 32 (the others, after
-        // ai_canonname), ai_next at 40
-        val at_addr = @cast<usize>(platform::by_os(24, 32, 32, 32));
+        // walk the list: after five 4-byte fields (and padding to a pointer), ai_addr and
+        // ai_canonname (the other way round but on Linux), then ai_next
+        val first = (20 + @sizeof(usize) - 1) / @sizeof(usize) * @sizeof(usize);
+        val at_addr = first + @cast<usize>(platform::by_os(0, 1, 1, 1)) * @sizeof(usize);
         var p = @cast<usize>(list);
         while (p != 0) {
             val sa = *@cast<u8**>(p + at_addr);
@@ -453,7 +521,7 @@ namespace net {
                 a.port = port;
                 out.push(a) catch @panic("out of memory");
             }
-            p = *@cast<usize*>(p + 40);
+            p = *@cast<usize*>(p + first + 2 * @sizeof(usize));
         }
         comptime if (@cfg("os", "windows")) {
             win::freeaddrinfo(list);
@@ -489,45 +557,36 @@ namespace net {
         }
         var sa: u8[28];
         val len = put_addr(&a, sa[..]);
-        if (timeout == null) {
-            if (sys_connect(fd, sa[..], len) != 0) {
-                if (!interrupted()) {
-                    val e = failure();
-                    sys_close(fd);
-                    return e;
-                }
-                // a signal came: the connection goes on without us; wait for it, then ask how it went
-                if (sys_poll(fd, true, -1) < 0 || sys_socket_error(fd) != 0) {
-                    val e = error_from(sys_socket_error(fd));
-                    sys_close(fd);
-                    return e;
-                }
-            }
-            return { fd: fd };
-        }
         // with a timeout: start connecting without waiting, then wait for it to finish
-        sys_nonblocking(fd, true);
+        if (timeout != null) {
+            sys_nonblocking(fd, true);
+        }
         if (sys_connect(fd, sa[..], len) != 0) {
+            // EINPROGRESS (WSAEWOULDBLOCK), or a signal came (EINTR): either way the connection goes on
+            // without us. Wait for it, then ask how it went
             val code = last_error();
-            if (code != platform::by_os(115, 36, 36, 10035)) { // EINPROGRESS (WSAEWOULDBLOCK)
+            if (code != platform::by_os(115, 36, 36, 10035) && !interrupted()) {
                 sys_close(fd);
                 return error_from(code);
             }
-            val ready = sys_poll(fd, true, ms_of(timeout));
-            if (ready <= 0) {
+            val ready = sys_poll_write(fd, ms_of(timeout));
+            var err = 0;
+            if (ready > 0) {
+                err = sys_socket_error(fd);
+            } else if (ready < 0) {
+                err = last_error();
+            }
+            if (ready <= 0 || err != 0) {
                 sys_close(fd);
                 if (ready == 0) {
                     return net_error::TIMED_OUT;
                 }
-                return net_error::IO;
-            }
-            val err = sys_socket_error(fd);
-            if (err != 0) {
-                sys_close(fd);
                 return error_from(err);
             }
         }
-        sys_nonblocking(fd, false);
+        if (timeout != null) {
+            sys_nonblocking(fd, false);
+        }
         return { fd: fd };
     }
 
@@ -546,32 +605,49 @@ namespace net {
         return last;
     }
 
+    // a socket bound to host's port: the first of its addresses this system has (a name can have an IPv6
+    // one where there's no IPv6). kind as sys_socket's; one for TCP listens, with backlog
+    fn bound(host: str, port: u16, kind: i32, backlog: i32) -> net_error!i64 {
+        val found = try resolve(host, port);
+        var last = net_error::NOT_FOUND;
+        for (a&) in found.items() {
+            var family = 2;
+            if (a.v6) {
+                family = af_inet6();
+            }
+            val fd = sys_socket(family, kind);
+            if (fd < 0) {
+                last = failure();
+                continue;
+            }
+            var on: i32 = 1;
+            var off: i32 = 0;
+            if (kind == 1 && !@cfg("os", "windows")) {
+                // a server restarted right away can have its port back (SO_REUSEADDR). Windows gives it
+                // back anyway, and there this would let another program take a port that's in use
+                sys_setsockopt(fd, sol_socket(), platform::by_os(2, 4, 4, 4), @cast<void*>(&on), 4);
+            }
+            if (a.v6) {
+                // "::" takes IPv4 too, as it does by default on Linux and macOS only (IPV6_V6ONLY)
+                sys_setsockopt(fd, 41, platform::by_os(26, 27, 27, 27), @cast<void*>(&off), 4);
+            }
+            var sa: u8[28];
+            val len = put_addr(a, sa[..]);
+            if (sys_bind(fd, sa[..], len) == 0 && (kind != 1 || sys_listen(fd, backlog) == 0)) {
+                return fd;
+            }
+            last = failure();
+            sys_close(fd);
+            if (last == net_error::IN_USE) {
+                break;
+            }
+        }
+        return last;
+    }
+
     // listen for connections on host's port (port 0: any free one; local() tells which)
     public fn listen(host: str, port: u16, backlog: i32 = 128) -> net_error!tcp_listener {
-        val found = try resolve(host, port);
-        if (found.len == 0) {
-            return net_error::NOT_FOUND;
-        }
-        val a = found[0];
-        var family = 2;
-        if (a.v6) {
-            family = af_inet6();
-        }
-        val fd = sys_socket(family, 1);
-        if (fd < 0) {
-            return failure();
-        }
-        // a server restarted right away can have its port back (SO_REUSEADDR)
-        var on: i32 = 1;
-        sys_setsockopt(fd, sol_socket(), platform::by_os(2, 4, 4, 4), @cast<void*>(&on), 4);
-        var sa: u8[28];
-        val len = put_addr(&a, sa[..]);
-        if (sys_bind(fd, sa[..], len) != 0 || sys_listen(fd, backlog) != 0) {
-            val e = failure();
-            sys_close(fd);
-            return e;
-        }
-        return { fd: fd };
+        return { fd: try bound(host, port, 1, backlog) };
     }
 
     // ---------- UDP ----------
@@ -583,41 +659,25 @@ namespace net {
 
     // a UDP socket on host's port (port 0: any free one)
     public fn bind_udp(host: str, port: u16) -> net_error!udp_socket {
-        val found = try resolve(host, port);
-        if (found.len == 0) {
-            return net_error::NOT_FOUND;
-        }
-        val a = found[0];
-        var family = 2;
-        if (a.v6) {
-            family = af_inet6();
-        }
-        val fd = sys_socket(family, 2);
-        if (fd < 0) {
-            return failure();
-        }
-        var sa: u8[28];
-        val len = put_addr(&a, sa[..]);
-        if (sys_bind(fd, sa[..], len) != 0) {
-            val e = failure();
-            sys_close(fd);
-            return e;
-        }
-        return { fd: fd };
+        return { fd: try bound(host, port, 2, 0) };
     }
 
-    // a duration in whole milliseconds for the system (null: none)
+    // a timeout in whole milliseconds for the system, rounded up so that a short one isn't none at all:
+    // -1 for null (no timeout), 0 for one that has passed already
     fn ms_of(d: std::time::duration?) -> i32 {
         val t = d ?? return -1;
-        var ms = t.ns / 1000000;
+        if (t.ns <= 0) {
+            return 0;
+        }
+        val ms = (t.ns - 1) / 1000000 + 1;
         if (ms > 0x7fffffff) {
-            ms = 0x7fffffff;
+            return 0x7fffffff;
         }
         return @cast<i32>(ms);
     }
 
     // (inside the namespace: a top-level `text` would hide the std::text namespace)
-    // "1.2.3.4:80", or "[2001:db8:0:0:0:0:0:1]:443" for IPv6
+    // "1.2.3.4:80", or "[2001:db8:0:0:0:0:0:1]:443" for IPv6 ("%2" before the "]" for scope 2)
     <A: std::mem::allocator = std::mem::default_allocator>
     public attach fn text(this: address&, allocator: A = {}) -> std::string<A> {
         var out = std::string::new_in(move allocator);
@@ -629,6 +689,10 @@ namespace net {
                 }
                 val group = (@cast<u32>(this.ip[2 * g]) << 8) | @cast<u32>(this.ip[2 * g + 1]);
                 std::fmt::write(&out, "{:x}", group);
+            }
+            if (this.scope != 0) {
+                out.push('%');
+                out.append_uint(@cast<u64>(this.scope));
             }
             out.push(']');
         } else {
@@ -646,24 +710,30 @@ namespace net {
 
     // set SO_RCVTIMEO or SO_SNDTIMEO (null: wait as long as it takes)
     fn set_timeout_opt(fd: i64, name_posix_linux: i32, name_other: i32, d: std::time::duration?) -> void {
-        var ns: i64 = 0;
-        if (d != null) {
-            ns = (d ?? std::time::nanos(0)).ns;
-            if (ns <= 0) {
-                ns = 1000; // zero would mean no timeout at all
-            }
-        }
+        // zero is the system's "no timeout": one that's shorter than it can count is the shortest it can
         comptime if (@cfg("os", "windows")) {
-            var ms = @cast<u32>(ns / 1000000);
-            if (ns > 0 && ms == 0) {
+            var ms = ms_of(d);
+            if (ms < 0) {
+                ms = 0;
+            } else if (ms == 0) {
                 ms = 1;
             }
             sys_setsockopt(fd, 0xffff, name_other, @cast<void*>(&ms), 4);
         } else {
-            var tv: i64[2]; // struct timeval: seconds, microseconds
-            tv[0] = ns / 1000000000;
-            tv[1] = ns % 1000000000 / 1000;
-            sys_setsockopt(fd, sol_socket(), platform::by_os(name_posix_linux, name_other, name_other, name_other), @cast<void*>(&tv), 16);
+            var tv: i64[2] = { 0, 0 }; // struct timeval: seconds, microseconds
+            if (d != null) {
+                var us = (d ?? std::time::nanos(0)).ns / 1000;
+                if (us < 1) {
+                    us = 1;
+                }
+                tv[0] = us / 1000000;
+                tv[1] = us % 1000000;
+            }
+            var name = platform::by_os(name_posix_linux, name_other, name_other, name_other);
+            comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+                name += 46; // SO_RCVTIMEO_NEW and SO_SNDTIMEO_NEW, whose timeval has 64-bit fields there too
+            }
+            sys_setsockopt(fd, sol_socket(), name, @cast<void*>(&tv), 16);
         }
     }
 }
@@ -676,10 +746,6 @@ public attach fn accept(this: std::net::tcp_listener&) -> std::net::net_error!st
     val fd = std::net::sys_accept(this.fd, sa[..]);
     if (fd < 0) {
         return std::net::failure();
-    }
-    comptime if (@cfg("os", "macos")) {
-        var on: i32 = 1;
-        std::net::posix::setsockopt(@cast<i32>(fd), 0xffff, 0x1022, @cast<void*>(&on), 4); // SO_NOSIGPIPE
     }
     return { fd: fd };
 }

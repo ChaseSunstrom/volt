@@ -1,5 +1,5 @@
-// a reference to what owns memory given to a by-value template's T stays a reference (T-0595 reads
-// through only a reference to a value owning nothing), so a Volt string's is refused as before
+// a reference to what owns memory given to a by-value template's T stays a reference (only a
+// reference to a value owning nothing is read through), so a Volt string's is refused as before
 use std::string;
 use { "cpp_fn_arg_closure.hpp" } as cpp;
 fn main() -> void {

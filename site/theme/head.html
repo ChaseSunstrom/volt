@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{head_title}}</title>
+<meta name="description" content="{{description}}">
+{{if url}}<link rel="canonical" href="{{url}}">
+<meta property="og:site_name" content="Volt">
+<meta property="og:type" content="{{og_type}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<meta property="og:url" content="{{url}}">
+<meta property="og:image" content="{{site_url}}og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Volt: a systems language that shows its work">
+<meta name="twitter:card" content="summary_large_image">
+{{else}}<meta name="robots" content="noindex">
+{{end}}<meta name="theme-color" content="#f7f5ff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0920" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="{{base}}/favicon.ico" sizes="32x32">
+<link rel="icon" href="{{base}}/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="{{base}}/apple-touch-icon.png">
+<link rel="preload" href="{{base}}/fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="{{base}}/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{base}}/site.css">
+<script>try { const t = localStorage.getItem("volt-theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
+<script type="module" src="{{base}}/site.js"></script>
+<script type="speculationrules">{"prefetch": [{"where": {"href_matches": "{{base}}/*"}, "eagerness": "moderate"}]}</script>
+{{if jsonld}}<script type="application/ld+json">{{{jsonld}}}</script>
+{{end}}

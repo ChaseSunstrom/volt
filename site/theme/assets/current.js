@@ -1,55 +1,56 @@
 // The landing page is one circuit. On load the hero's mark draws itself and its spark lights (CSS,
 // under :root[data-intro]). From that spark a trace runs down the page's right edge and into the
-// terminal at the end, and scrolling carries a spark along it: whatever it passes comes on (.on)
+// terminal at the end, and scrolling carries a spark along it: whatever it passes comes on
 // (headings fill with light, the runtime's breakers switch off, benchmark bars charge, the interop
-// network lights up, the first command types itself). Things wait in their starting state only
-// while :root has data-motion, which this sets, so with no script, or with reduced motion,
-// everything shows as it ends.
+// network lights up, the first command types itself).
+//
+// Things are drawn as they end, and only wait (.wait) for the spark once the reader scrolls, and
+// only those still below the window then: a page that's printed, captured or read some other way,
+// without a scroll, is whole. With reduced motion nothing here runs.
 const root = document.documentElement;
-const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const landing = document.querySelector(".landing");
 
-for (const out of document.querySelectorAll(".stage-out .out")) {
-  out.querySelectorAll(".line").forEach((line, i) => line.style.setProperty("--i", String(i)));
+for (const out of landing.querySelectorAll(".stage-out .out")) {
+  out.querySelectorAll(".line").forEach((line, i) => line.style.setProperty("--i", i));
 }
-
 // once the load sequence has run, switching backends replays only the lines
-setTimeout(() => delete root.dataset.intro, 6000);
+setTimeout(() => delete root.dataset.intro, 3500);
 
-const NS = "http://www.w3.org/2000/svg";
-function add(tag, cls, parent) {
-  const e = document.createElementNS(NS, tag);
-  e.setAttribute("class", cls);
-  parent.append(e);
-  return e;
-}
 const smooth = (t) => {
   t = Math.min(1, Math.max(0, t));
   return t * t * (3 - 2 * t);
 };
+function add(tag, cls, parent, attributes = {}) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  e.setAttribute("class", cls);
+  for (const [k, v] of Object.entries(attributes)) e.setAttribute(k, v);
+  parent.append(e);
+  return e;
+}
 
-if (!still && "ResizeObserver" in window) {
+if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
   root.dataset.motion = "";
 
-  const svg = add("svg", "current", landing);
-  svg.setAttribute("aria-hidden", "true");
+  const svg = add("svg", "current", landing, { "aria-hidden": "true" });
   const track = add("path", "track", svg);
   const taps = add("g", "taps", svg);
   const lit = add("path", "lit", svg);
   const tail = add("path", "tail", svg);
-  const spark = add("circle", "spark", svg);
-  spark.setAttribute("r", "4.5");
+  const spark = add("circle", "spark", svg, { r: 4.5 });
+  const lamps = [...landing.querySelectorAll(".charge, .breakers li, .chart-row, .network, .shell")];
+  const passed = new Set(); // what the spark has turned on
 
-  let pts       = [];
-  let total = 0;
+  let pts = []; // the trace's corners, in the landing page's coordinates
+  let total = 0; // and its length
   let pageTop = 0; // the landing page's top, in the document
-  let start = 0; // the hero spark's height in the document
-  let end = 0; // where the trace ends: the terminal's first line
-  let stops                                              = [];
-  let cur = 0;
+  let start = 0; // the trace's height at its start, and at its end
+  let end = 0;
+  let stops = []; // what's still to pass: an element, the height it's at and its tap
+  let cur = 0; // how far along the spark is, and where it's going
   let goal = 0;
   let frame = 0;
   let last = 0;
+  let scrolled = false;
 
   // the length along the trace at which it first reaches height y; a level run counts once y is
   // past it, so the spark crosses it in one go
@@ -69,12 +70,12 @@ if (!still && "ResizeObserver" in window) {
     return len;
   }
 
-  function pointAt(len)     {
+  function pointAt(len) {
     for (let i = 1; i < pts.length; i++) {
       const [x0, y0] = pts[i - 1];
       const [x1, y1] = pts[i];
       const seg = Math.hypot(x1 - x0, y1 - y0);
-      if (len <= seg) return [x0 + ((x1 - x0) * len) / seg, y0 + ((y1 - y0) * len) / seg];
+      if (len <= seg) return [x0 + ((x1 - x0) * len) / (seg || 1), y0 + ((y1 - y0) * len) / (seg || 1)];
       len -= seg;
     }
     return pts[pts.length - 1];
@@ -83,55 +84,47 @@ if (!still && "ResizeObserver" in window) {
   function layout() {
     const box = landing.getBoundingClientRect();
     pageTop = box.top + scrollY;
-    const w = landing.clientWidth;
-    const h = landing.scrollHeight;
-    svg.setAttribute("width", String(w));
-    svg.setAttribute("height", String(h));
-    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    const at = (el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left - box.left, right: r.right - box.left, top: r.top - box.top, width: r.width, height: r.height };
+    };
 
-    // the trace leaves the mark's spark, runs out to the right margin, down it, and into the terminal
-    const hero = landing.querySelector(".hero");
-    const right = w - parseFloat(getComputedStyle(hero).paddingRight);
-    const rail = right + Math.min(32, (w - right) / 2);
-    const mark = landing.querySelector(".hero-mark");
-    const m = mark.getBoundingClientRect();
-    const dot = mark.querySelector("circle.spark");
-    const k = m.width / 100; // the mark's viewBox is 0 22 100 56
-    const sx = m.left - box.left + (+dot.getAttribute("cx")  + +dot.getAttribute("r")) * k;
-    const sy = m.top - box.top + (+dot.getAttribute("cy")  - 22) * k;
-    const shell = landing.querySelector(".shell").getBoundingClientRect();
-    const ex = shell.right - box.left;
-    const ey = shell.top - box.top + 30;
-    const c = Math.min(14, (rail - sx) / 2);
-    pts = [[sx, sy], [rail - c, sy], [rail, sy + c], [rail, ey - c], [rail - c, ey], [ex, ey]];
-    start = sy;
+    // the trace leaves the mark's spark, runs out to the right margin, down it, and into the
+    // terminal; on a screen too narrow for the mark, it comes down from the header
+    const right = box.width - parseFloat(getComputedStyle(landing.querySelector(".hero")).paddingRight);
+    const rail = right + Math.min(32, (box.width - right) / 2);
+    const shell = at(landing.querySelector(".shell"));
+    const ey = shell.top + 30;
+    const mark = at(landing.querySelector(".hero-mark"));
+    if (mark.width > 0) {
+      const k = mark.width / 100; // its viewBox is 0 22 100 56, the spark's right edge at (96.5, 32)
+      const sx = mark.left + 96.5 * k;
+      const sy = mark.top + 10 * k;
+      const c = Math.min(14, (rail - sx) / 2);
+      pts = [[sx, sy], [rail - c, sy], [rail, sy + c], [rail, ey - 14], [rail - 14, ey], [shell.right, ey]];
+    } else {
+      pts = [[rail, 0], [rail, ey - 6], [rail - 6, ey], [shell.right, ey]];
+    }
+    start = pts[0][1];
     end = ey;
+    total = pts.slice(1).reduce((n, p, i) => n + Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]), 0);
+    // what the spark turns on as it passes
+    stops = lamps.map((el) => {
+      const r = at(el);
+      return { el, y: Math.min(r.top + Math.min(r.height / 2, 48), ey), right: r.right };
+    });
+
     const d = "M" + pts.map((p) => p.map((n) => n.toFixed(1)).join(" ")).join(" L");
     for (const p of [track, lit, tail]) p.setAttribute("d", d);
-    total = pts.slice(1).reduce((n, p, i) => n + Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]), 0);
-
-    // what the spark turns on as it passes; each breaker gets a tap off the trace
+    // each breaker's tap off the trace
     taps.replaceChildren();
-    stops = [];
-    for (const el of landing.querySelectorAll(".charge, .breakers li, .chart-row, .network, .shell")) {
-      const r = el.getBoundingClientRect();
-      const y = Math.min(r.top - box.top + Math.min(r.height / 2, 48), ey);
-      let tap;
-      if (el.matches(".breakers li")) {
-        tap = add("g", el.classList.contains("on") ? "tap lit" : "tap", taps);
-        const line = add("line", "", tap);
-        line.setAttribute("x1", String(rail));
-        line.setAttribute("x2", String(r.right - box.left));
-        line.setAttribute("y1", String(y));
-        line.setAttribute("y2", String(y));
-        const j = add("circle", "", tap);
-        j.setAttribute("cx", String(rail));
-        j.setAttribute("cy", String(y));
-        j.setAttribute("r", "3.5");
-      }
-      if (!el.classList.contains("on")) stops.push({ el, y, tap });
+    for (const s of stops) {
+      if (!s.el.matches(".breakers li")) continue;
+      s.tap = add("g", passed.has(s.el) ? "tap lit" : "tap", taps);
+      add("line", "", s.tap, { x1: rail, x2: s.right, y1: s.y, y2: s.y });
+      add("circle", "", s.tap, { cx: rail, cy: s.y, r: 3.5 });
     }
-    stops.sort((a, b) => a.y - b.y);
+    stops = stops.filter((s) => !passed.has(s.el)).sort((a, b) => a.y - b.y);
     aim();
     cur = Math.min(cur, total);
     draw();
@@ -147,7 +140,7 @@ if (!still && "ResizeObserver" in window) {
     const most = root.scrollHeight - vh;
     const atEnd = end + pageTop + 4 - most;
     // over the last window's worth of scrolling, or all of it on a page that's barely taller than the window
-    if (atEnd > v) v += (atEnd - v) * smooth(1 - (most - s) / Math.max(1, Math.min(vh, most)));
+    if (s > 0 && atEnd > v) v += (atEnd - v) * smooth(1 - (most - s) / Math.max(1, Math.min(vh, most)));
     goal = lengthAt(s - pageTop + v);
   }
 
@@ -161,7 +154,9 @@ if (!still && "ResizeObserver" in window) {
     spark.style.opacity = cur > 3 ? "1" : "0";
     while (stops.length && stops[0].y <= y + 1) {
       const s = stops.shift();
-      s.el.classList.add("on");
+      passed.add(s.el);
+      // (what was in the window before the first scroll is on already)
+      if (s.el.classList.replace("wait", "on")) s.el.addEventListener("animationend", (e) => e.target === s.el && s.el.matches(".charge") && s.el.classList.remove("on"));
       s.tap?.classList.add("lit");
     }
   }
@@ -181,11 +176,22 @@ if (!still && "ResizeObserver" in window) {
     if (!frame) frame = requestAnimationFrame(tick);
   }
 
-  // laid out now, so a scroll the browser restores before the first resize callback has a trace to ride
+  addEventListener("scroll", () => {
+    if (!scrolled) {
+      scrolled = true;
+      for (const s of stops) {
+        if (s.el.getBoundingClientRect().top > innerHeight) s.el.classList.add("wait");
+      }
+    }
+    kick();
+  }, { passive: true });
+  addEventListener("beforeprint", () => {
+    for (const el of lamps) el.classList.remove("wait", "on");
+  });
+
   layout();
   new ResizeObserver(() => {
     layout();
-    kick();
+    if (scrolled) kick();
   }).observe(landing);
-  addEventListener("scroll", kick, { passive: true });
 }

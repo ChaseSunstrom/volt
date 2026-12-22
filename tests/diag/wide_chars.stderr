@@ -1,0 +1,28 @@
+error: argument 2 is a str, but 'f' wants a i32
+  ┌─ tests/diag/wide_chars.volt:6:14
+  │
+2 │ fn f(a: str, b: i32) -> void {
+  │              ------ parameter declared here
+  ·
+6 │     f("日本語", "x");
+  │                 ^^^
+
+error: argument 2 is a str, but 'f' wants a i32
+   ┌─ tests/diag/wide_chars.volt:10:16
+   │
+ 2 │ fn f(a: str, b: i32) -> void {
+   │              ------ parameter declared here
+   ·
+10 │     f("café", "x");
+   │               ^^^
+
+error: argument 2 is a str, but 'f' wants a i32
+   ┌─ tests/diag/wide_chars.volt:14:12
+   │
+ 2 │ fn f(a: str, b: i32) -> void {
+   │              ------ parameter declared here
+   ·
+14 │     f("🚀", "x");
+   │             ^^^
+
+error: aborting due to 3 errors

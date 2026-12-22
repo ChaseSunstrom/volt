@@ -4,7 +4,12 @@ use std::mem;
 // ---------- statements ----------
 
 attach fn block(this: parser&) -> compile_error!block {
-    val start = try this.expect("{");
+    if (!this.is("{")) {
+        return this.unexpected_help("'{'", "a body goes in braces, even one of a single statement: { ... }");
+    }
+    val start = this.bump();
+    val outer = try this.enter();
+    defer this.leave(outer);
     var stmts: std::vec<stmt> = {};
     loop {
         if (this.is("}")) {
@@ -28,8 +33,8 @@ attach fn block(this: parser&) -> compile_error!block {
     return { stmts: move stmts, span: start.to(this.prev_span()) };
 }
 
-// a block runs into the next item: a line at or left of the item's column that starts with a word
-// only items start with
+// a block runs into the next item: a line at or left of the item's column that starts with a word (or
+// a generic parameter list) only items start with
 attach fn runs_into_item(this: parser&) -> bool {
     val c = this.line_col(this.pos) ?? return false;
     if (c > this.item_col) {
@@ -41,7 +46,9 @@ attach fn runs_into_item(this: parser&) -> bool {
             return true;
         }
     }
-    return false;
+    // (these three start statements too)
+    val is_fn = (this.is_kw("async") || this.is_kw("comptime")) && this.is_kw_at(1, "fn");
+    return is_fn || this.is("<") || this.is_type_or_test() || (this.is_kw("error") && this.is_ident_at(1));
 }
 
 // a block opened at `open` reaches the next item or the end of the file. The brace most likely
@@ -90,14 +97,13 @@ attach fn let_stmt(this: parser&, is_comptime: bool) -> compile_error!let_stmt {
         while (!this.eat(")")) {
             val id = try this.ident();
             put(&elems, { kind: pat_kind::BIND(id.name), span: id.span });
-            if (!this.eat(",") && !this.is(")")) {
-                return this.unexpected("',' or ')'");
-            }
+            try this.next_elem(s, ")");
         }
         p = { kind: pat_kind::TUPLE(move elems), span: s.to(this.prev_span()) };
     } else {
         val id = try this.ident();
         p = { kind: pat_kind::BIND(id.name), span: id.span };
+        try this.foreign_let(id.name, id.span, mutable);
     }
     var t: ty? = null;
     if (this.eat(":")) {
@@ -147,15 +153,7 @@ fn is_block_like(e: expr&) -> bool {
 attach fn stmt(this: parser&) -> compile_error!stmt {
     val start = this.span();
     var kind: stmt_kind = stmt_kind::SUSPEND;
-    // `let x`, from other languages: Volt's declarations are val and var
-    if ((this.is_kw("let") || this.is_kw("const")) && this.is_ident_at(1)) {
-        // (let mut x, const int x: the name is the word after mut or the type)
-        var name = ident_of(this.tok_at(1)) ?? "x";
-        if (this.is_ident_at(2)) {
-            name = ident_of(this.tok_at(2)) ?? name;
-        }
-        return fail(start, fmt("Volt declares with val (or var, to change it later): val {} = ...", S(name)));
-    }
+    try this.foreign_stmt();
     if (this.is_kw("var") || this.is_kw("val") || (this.is_kw("static") && !this.is_kw_at(1, "this"))) {
         kind = stmt_kind::LET(try this.let_stmt(false));
     } else if (this.is_kw("comptime") && (this.is_kw_at(1, "var") || this.is_kw_at(1, "val"))) {
@@ -199,8 +197,8 @@ attach fn stmt(this: parser&) -> compile_error!stmt {
         kind = stmt_kind::EXPR(move e);
     } else {
         val e = try this.expr();
-        if (!this.eat(";") && !is_block_like(&e)) {
-            return this.unexpected("';'");
+        if (this.is(";") || !is_block_like(&e)) {
+            try this.expect(";");
         }
         kind = stmt_kind::EXPR(move e);
     }
@@ -244,6 +242,8 @@ attach fn expr(this: parser&) -> compile_error!expr {
     }
     if (is_assign) {
         this.bump();
+        val outer = try this.enter();
+        defer this.leave(outer);
         val rhs = try this.expr();
         val sp = lhs.span.to(rhs.span);
         return { kind: expr_kind::ASSIGN(op, bx(move lhs), bx(move rhs)), span: sp };
@@ -328,6 +328,8 @@ attach fn starts_operand_at(this: parser&, n: usize, brace: bool) -> bool {
 // precedence climbing over operators binding at least `min`. Binary ops are left-assoc; `??` and
 // `catch` are right-assoc, and a range's end is optional (`a..`)
 attach fn bin(this: parser&, min: u8) -> compile_error!expr {
+    val outer = try this.enter();
+    defer this.leave(outer);
     var lhs = try this.unary();
     loop {
         val io = this.infix() ?? break;
@@ -381,6 +383,7 @@ attach fn bin(this: parser&, min: u8) -> compile_error!expr {
                 lhs = { kind: expr_kind::CAST(bx(move lhs), move t), span: start.to(this.prev_span()) };
             },
         }
+        try this.chain();
     }
     return lhs;
 }
@@ -399,7 +402,10 @@ attach fn unary(this: parser&) -> compile_error!expr {
     val start = this.span();
     val op = unop_of(punct_of(this.tok()) ?? "");
     if (op) {
+        try this.foreign_power();
         this.bump();
+        val outer = try this.enter();
+        defer this.leave(outer);
         val e = try this.unary();
         val sp = start.to(e.span);
         return { kind: expr_kind::UNARY(op, bx(move e)), span: sp };
@@ -410,6 +416,8 @@ attach fn unary(this: parser&) -> compile_error!expr {
         if (w == "copy" && (this.is(")") || this.is(","))) {
             return fails(start, "copy needs a value: copy x (a struct copies field by field; there's no copy derive)");
         }
+        val outer = try this.enter();
+        defer this.leave(outer);
         val e = try this.unary();
         val sp = start.to(e.span);
         val b = bx(move e);
@@ -440,9 +448,9 @@ attach fn postfix(this: parser&) -> compile_error!expr {
             e = { kind: expr_kind::CALL(bx(move e), move args), span: start.to(this.prev_span()) };
         } else if (this.is("[") && !(this.is_kw_at(1, "var") || this.is_kw_at(1, "val"))) {
             // `[var`/`[val` opens a for loop's accumulator, not an index
-            this.bump();
+            val open = this.bump();
             val idx = try this.expr();
-            try this.expect("]");
+            try this.close_group(open, "]");
             e = { kind: expr_kind::INDEX(bx(move e), bx(move idx)), span: start.to(this.prev_span()) };
         } else if (this.is(".") && this.field_name_at(1) != null) {
             this.bump();
@@ -474,6 +482,7 @@ attach fn postfix(this: parser&) -> compile_error!expr {
         } else {
             return e;
         }
+        try this.chain();
     }
 }
 
@@ -502,13 +511,11 @@ attach fn field_name_at(this: parser&, n: usize) -> str? {
 }
 
 attach fn call_args(this: parser&) -> compile_error!std::vec<expr> {
-    try this.expect("(");
+    val open = try this.expect("(");
     var args: std::vec<expr> = {};
     while (!this.eat(")")) {
         put(&args, try this.expr());
-        if (!this.eat(",") && !this.is(")")) {
-            return this.unexpected("',' or ')'");
-        }
+        try this.next_elem(open, ")");
     }
     return args;
 }
@@ -529,12 +536,11 @@ attach fn builtin(this: parser&) -> compile_error!expr {
     }
     var args: std::vec<garg>? = null;
     if (this.eat("(")) {
+        val open = this.prev_span();
         var list: std::vec<garg> = {};
         while (!this.eat(")")) {
-            put(&list, try this.generic_arg(")"));
-            if (!this.eat(",") && !this.is(")")) {
-                return this.unexpected("',' or ')'");
-            }
+            put(&list, try this.generic_arg(")", !takes_types(name)));
+            try this.next_elem(open, ")");
         }
         args = move list;
     }
@@ -600,7 +606,7 @@ attach fn primary(this: parser&) -> compile_error!expr {
             }
             put(&elems, try this.expr());
         }
-        try this.expect(")");
+        try this.close_group(start, ")");
         return { kind: expr_kind::TUPLE(move elems), span: start.to(this.prev_span()) };
     }
     if (this.is("{")) {
@@ -616,6 +622,7 @@ attach fn primary(this: parser&) -> compile_error!expr {
                 this.bump();
             }
             var value = try this.expr();
+            try this.foreign_entry(&value);
             // { x; n }: n copies of x
             if (entries.len == 0 && name == null && this.eat(";")) {
                 var n = try this.expr();
@@ -623,9 +630,7 @@ attach fn primary(this: parser&) -> compile_error!expr {
                 return { kind: expr_kind::REPEAT(bx(move value), bx(move n)), span: start.to(this.prev_span()) };
             }
             put(&entries, { name: name, value: move value });
-            if (!this.eat(",") && !this.is("}")) {
-                return this.unexpected("',' or '}'");
-            }
+            try this.next_elem(start, "}");
         }
         return { kind: expr_kind::LITERAL(move entries), span: start.to(this.prev_span()) };
     }
@@ -732,7 +737,12 @@ attach fn type_body(this: parser&) -> compile_error!expr {
     if (is_enum && this.eat(":")) {
         backing = try this.parse_type();
     }
-    try this.expect("{");
+    if (!this.is("{")) {
+        return this.unexpected("'{'");
+    }
+    val outer = try this.enter();
+    defer this.leave(outer);
+    this.bump();
     var members: std::vec<body_member> = {};
     try this.members(&members, is_enum);
     return { kind: expr_kind::TYPE_BODY(bx<type_body>({ is_enum: is_enum, backing: move backing, members: move members })), span: start.to(this.prev_span()) };
@@ -742,20 +752,21 @@ attach fn type_body(this: parser&) -> compile_error!expr {
 // `comptime for (x) in e { members }` and `comptime if (c) { members } [else ...]`. A name that isn't
 // a bare identifier (`f.name`, `names[i]`, `(n)`) is worked out at compile time.
 attach fn members(this: parser&, out: std::vec<body_member>&, is_enum: bool) -> compile_error!void {
+    val open = this.prev_span();
+    val outer = try this.enter();
+    defer this.leave(outer);
     while (!this.eat("}")) {
         val start = this.span();
         if (this.is_kw("comptime") && this.is_kw_at(1, "for")) {
             this.bump();
             this.bump();
-            try this.expect("(");
+            val open = try this.expect("(");
             var bindings: std::vec<binding> = {};
             while (!this.eat(")")) {
                 val id = try this.ident();
                 val by_ref = this.eat("&");
                 put(&bindings, { name: id.name, by_ref: by_ref, span: id.span });
-                if (!this.eat(",") && !this.is(")")) {
-                    return this.unexpected("',' or ')'");
-                }
+                try this.next_elem(open, ")");
             }
             var by_ref = false;
             for (b&) in bindings.items() {
@@ -813,9 +824,7 @@ attach fn members(this: parser&, out: std::vec<body_member>&, is_enum: bool) -> 
                 value = try this.expr();
             }
             put(out, body_member::VARIANT({ name: name, payload: move payload, value: move value, span: start.to(this.prev_span()) }, move named));
-            if (!this.eat(",") && !this.is("}")) {
-                return this.unexpected("',' or '}'");
-            }
+            try this.next_elem(open, "}");
         } else {
             try this.expect(":");
             val t = try this.parse_type();
@@ -823,8 +832,8 @@ attach fn members(this: parser&, out: std::vec<body_member>&, is_enum: bool) -> 
             if (this.eat("=")) {
                 fallback = try this.expr();
             }
-            if (!this.eat(";") && !this.eat(",") && !this.is("}")) {
-                return this.unexpected("';' after field");
+            if (!this.eat(",") && !this.is("}")) {
+                try this.expect(";");
             }
             put(out, body_member::FIELD({ name: name, ty: move t, fallback: move fallback, vis: v, span: start.to(this.prev_span()), attrs: move attrs }, move named));
         }
@@ -834,6 +843,8 @@ attach fn members(this: parser&, out: std::vec<body_member>&, is_enum: bool) -> 
 // `if (c) { members } [else { members } | else [comptime] if ...]` in a type body, after `comptime`
 attach fn member_if(this: parser&, is_enum: bool) -> compile_error!body_member {
     val start = this.span();
+    val outer = try this.enter();
+    defer this.leave(outer);
     try this.expect_kw("if");
     try this.expect("(");
     val cond = try this.expr();
@@ -854,17 +865,41 @@ attach fn member_if(this: parser&, is_enum: bool) -> compile_error!body_member {
     return body_member::IF({ cond: move cond, then: move then, els: move els, span: start.to(this.prev_span()) });
 }
 
+// the '(' after if, while, match or for (kw, just read)
+attach fn head(this: parser&, kw: str) -> compile_error!span {
+    if (this.is("(")) {
+        return this.bump();
+    }
+    return this.foreign_head(kw);
+}
+
+// the condition of an if or while, past its ')' (open is its '(')
+attach fn condition(this: parser&, open: span) -> compile_error!expr {
+    val cond = try this.expr();
+    match (cond.kind) {
+        .ASSIGN(op, a, b) => {
+            if (op == null) {
+                return with_help(fails(cond.span, "this assigns, and a condition is a bool"), S("compare with =="));
+            }
+        },
+        default => {},
+    }
+    try this.close_group(open, ")");
+    return cond;
+}
+
 // if / match / for / while / loop, with an optional label and comptime flag
 attach fn loop_expr(this: parser&, lab: str?, is_comptime: bool) -> compile_error!expr {
     val start = this.span();
+    val outer = try this.enter();
+    defer this.leave(outer);
     var kind: expr_kind = expr_kind::NULL;
     if (this.eat_kw("if")) {
-        try this.expect("(");
+        val open = try this.head("if");
         if (!is_comptime && (this.is_kw("val") || this.is_kw("var"))) {
             return this.if_bind(start);
         }
-        val cond = try this.expr();
-        try this.expect(")");
+        val cond = try this.condition(open);
         if (!is_comptime && !this.is("{")) {
             // the value form, `:@ifv { if (c) { break :@ifv a; } else { break :@ifv b; } }`
             val (then, els, cap) = try this.value_arms(false);
@@ -890,16 +925,18 @@ attach fn loop_expr(this: parser&, lab: str?, is_comptime: bool) -> compile_erro
         }
         kind = expr_kind::IF({ cond: bx(move cond), then: move then, els: move els, is_comptime: is_comptime });
     } else if (this.eat_kw("match")) {
-        try this.expect("(");
+        val open = try this.head("match");
         val scrut = try this.expr();
-        try this.expect(")");
-        try this.expect("{");
+        try this.close_group(open, ")");
+        val arms_at = try this.expect("{");
         var arms: std::vec<arm> = {};
         while (!this.eat("}")) {
             val astart = this.span();
             var alts: std::vec<pat> = {};
+            this.arm_at = astart.lo;
             put(&alts, try this.pat());
             while (this.eat("|")) {
+                this.arm_at = this.span().lo;
                 put(&alts, try this.pat());
             }
             try same_names(&alts);
@@ -921,32 +958,29 @@ attach fn loop_expr(this: parser&, lab: str?, is_comptime: bool) -> compile_erro
             for (a&) in alts.items() {
                 put(&arms, { pat: copy *a, guard: copy guard, body: copy body, span: asp });
             }
-            if (!this.eat(",") && !this.eat(";") && !this.is("}")) {
-                return this.unexpected("',' or '}' after match arm");
+            if (!this.eat(";")) {
+                try this.next_elem(arms_at, "}");
             }
         }
         kind = expr_kind::MATCH({ scrut: bx(move scrut), arms: move arms, is_comptime: is_comptime });
     } else if (this.eat_kw("while")) {
-        try this.expect("(");
+        val open = try this.head("while");
         if (this.is_kw("val") || this.is_kw("var")) {
             return this.while_bind(start, lab);
         }
-        val cond = try this.expr();
-        try this.expect(")");
+        val cond = try this.condition(open);
         kind = expr_kind::WHILE(lab, bx(move cond), try this.block());
     } else if (this.eat_kw("loop")) {
         kind = expr_kind::LOOP(lab, try this.block());
     } else if (this.eat_kw("for")) {
-        val names_at = this.span();
-        try this.expect("(");
+        val names_at = try this.head("for");
+        try this.foreign_for();
         var bindings: std::vec<binding> = {};
         while (!this.eat(")")) {
             val id = try this.ident();
             val by_ref = this.eat("&");
             put(&bindings, { name: id.name, by_ref: by_ref, span: id.span });
-            if (!this.eat(",") && !this.is(")")) {
-                return this.unexpected("',' or ')'");
-            }
+            try this.next_elem(names_at, ")");
         }
         // (a runtime, comptime or comptime fn's for alike)
         if (bindings.len == 0 || bindings.len > 2) {
@@ -999,9 +1033,10 @@ attach fn loop_expr(this: parser&, lab: str?, is_comptime: bool) -> compile_erro
 // `|c| <T: type>(x: T) { }` is generic
 attach fn closure(this: parser&) -> compile_error!expr {
     val start = this.span();
+    val before = this.before(1);
     var caps: std::vec<capture> = {};
     if (!this.eat("||")) {
-        try this.expect("|");
+        val open = try this.expect("|");
         while (!this.eat("|")) {
             val cs = this.span();
             val mode_move = this.eat_kw("move");
@@ -1013,14 +1048,16 @@ attach fn closure(this: parser&) -> compile_error!expr {
                 mode = cap_mode::REF;
             }
             put(&caps, { name: name, mode: mode, span: cs.to(this.prev_span()) });
-            if (!this.eat(",") && !this.is("|")) {
-                return this.unexpected("',' or '|'");
-            }
+            try this.next_elem(open, "|");
         }
     }
     var gps: std::vec<generic_param> = {};
     if (this.is("<")) {
         gps = try this.generic_params();
+    }
+    if (!this.is("(")) {
+        val unwraps = this.is("{") && before == ")"; // if (x) |v| {
+        return this.unexpected_help("'('", if (unwraps) "if (x) { ... } has x's value as x inside, and if (val v = x) { ... } as v" else CLOSURE_HELP);
     }
     var ps: std::vec<param> = {};
     try this.params(&ps);
@@ -1118,15 +1155,68 @@ fn has_name(xs: std::vec<str>&, n: str) -> bool {
 attach fn sub_pat(this: parser&) -> compile_error!pat {
     val p = try this.pat();
     if (this.is("|")) {
-        return fails(this.span(), "alternatives (a | b) go at the top of a match arm, not inside a pattern");
+        val e = fails(this.span(), "alternatives (a | b) go at the top of a match arm, not inside a pattern");
+        val whole = this.spelled_out(p.span) ?? return e;
+        return with_help(e, fmt("write the whole pattern for each: {}", whole));
     }
     return p;
+}
+
+// 1 for an opening ( or [, -1 for a closing one, else 0
+fn nests(t: tok&) -> i32 {
+    val p = punct_of(t) ?? return 0;
+    if (p == "(" || p == "[") {
+        return 1;
+    }
+    return if (p == ")" || p == "]") -1 else 0;
+}
+
+// the arm's pattern once for each alternative inside it, the first of them at `first` and the current
+// token the | after it: .A(1 | 2) is .A(1) | .A(2). None when that's no short line, or doesn't parse
+attach fn spelled_out(this: parser&, first: span) -> std::string? {
+    var alts: std::vec<span> = {};
+    put(&alts, first);
+    while (this.eat("|")) {
+        val p = this.pat() catch return null;
+        put(&alts, p.span);
+    }
+    val end = this.prev_span().hi;
+    // the groups open around the alternatives, then the rest of the pattern up to where they close
+    var open: i32 = 0;
+    var i = this.pos;
+    while (i > 0 && this.toks.at(i - 1).span.lo >= this.arm_at) {
+        i -= 1;
+        open += nests(&this.toks.at(i).tok);
+    }
+    while (open > 0) {
+        if (this.at_eof() || this.is("=>") || this.is("|")) {
+            return null;
+        }
+        open += nests(this.tok());
+        this.bump();
+    }
+    val (head, tail) = (this.src[this.arm_at..first.lo], this.src[end..this.prev_span().hi]);
+    var out: std::string = {};
+    for (a&, k) in alts.items() {
+        if (k > 0) {
+            out.append(" | ");
+        }
+        out.append(head);
+        out.append(this.source_of(*a));
+        out.append(tail);
+    }
+    if (out.len() > 100 || contains(out.as_str(), "\n")) {
+        return null;
+    }
+    return out;
 }
 
 // a match pattern. A bare name binds (`n`, or `n&` by reference); a constructor needs `.X`, a
 // qualified path or parentheses
 attach fn pat(this: parser&) -> compile_error!pat {
     val start = this.span();
+    val outer = try this.enter();
+    defer this.leave(outer);
     if (this.eat_kw("default") || this.is_kw("_")) {
         if (this.is_kw("_")) {
             this.bump();
@@ -1143,9 +1233,7 @@ attach fn pat(this: parser&) -> compile_error!pat {
         var elems: std::vec<pat> = {};
         while (!this.eat(")")) {
             put(&elems, try this.sub_pat());
-            if (!this.eat(",") && !this.is(")")) {
-                return this.unexpected("',' or ')'");
-            }
+            try this.next_elem(start, ")");
         }
         return { kind: pat_kind::TUPLE(move elems), span: start.to(this.prev_span()) };
     }
@@ -1169,9 +1257,7 @@ attach fn pat(this: parser&) -> compile_error!pat {
             } else {
                 put(&elems, try this.sub_pat());
             }
-            if (!this.eat(",") && !this.is("]")) {
-                return this.unexpected("',' or ']'");
-            }
+            try this.next_elem(start, "]");
         }
         return { kind: pat_kind::SLICE(move elems, rest), span: start.to(this.prev_span()) };
     }
@@ -1203,16 +1289,14 @@ attach fn pat_args(this: parser&) -> compile_error!(std::vec<pat>?) {
     if (!this.eat("(")) {
         return null;
     }
+    val open = this.prev_span();
     var args: std::vec<pat> = {};
     while (!this.eat(")")) {
         put(&args, try this.sub_pat());
-        if (!this.eat(",") && !this.is(")")) {
-            return this.unexpected("',' or ')'");
-        }
+        try this.next_elem(open, ")");
     }
     return args;
 }
-
 
 // `{ ..base, a: x, b }` (after the `{ ..`): base with the named fields replaced. It's the block the
 // language already has, `:u { var t = base; t.a = x; t.b = b; break :u t; }` (a val when nothing is
@@ -1271,7 +1355,7 @@ fn update_tmp(sp: span) -> expr {
 attach fn value_arms(this: parser&, capture: bool) -> compile_error!(block, expr, catch_cap?) {
     val a = try this.expr();
     if (!this.eat_kw("else")) {
-        return this.unexpected("'else' (an if without { } is a value: if (c) a else b)");
+        return with_help(this.unexpected("'else' (an if without { } is a value: if (c) a else b)"), S("an if that does something has its body in braces: if (c) { ... }"));
     }
     var cap: catch_cap? = null;
     if (capture && this.eat("|")) {
@@ -1340,6 +1424,9 @@ fn held(sp: span) -> std::box<expr> {
 // `catch |err|` for `else |err|`, `?? break :@if` with no else. The checker reads ?? on a hidden @if
 // local that holds an error union as its catch (see orelse).
 attach fn if_bind(this: parser&, start: span) -> compile_error!expr {
+    // (the tree has the if inside a block, so a level more than the text)
+    val outer = try this.enter();
+    defer this.leave(outer);
     var stmts: std::vec<stmt> = {};
     val (mutable, name, nspan, hsp) = try this.cond_bind(&stmts);
     if (!this.is("{")) {

@@ -10,5 +10,8 @@ fn main() -> void {
     c.bump();
     std::println("{} {} {} {}", gm::geo::twice(21), gm::geo::label(7), gm::geo::triple(4), c.value());
     val v: i32[3] = { 1, 2, 3 };
+    // an export block's, at the top and in a namespace
+    val s: gm::size = { w: 3, h: 4 };
+    std::println("{} {} {} {}", gm::half(8), s.w * s.h, gm::same(5), gm::part::one());
     std::println("{} {} {}", us::us::total(v[0..3]), us::us::greet("volt"), gm2::geo::twice(4));
 }

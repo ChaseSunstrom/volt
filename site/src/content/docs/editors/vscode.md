@@ -14,7 +14,7 @@ The extension in `editors/vscode` gives VS Code:
 - inlay hints (the types of locals and closure parameters that don't write one, parameter names at
   calls, what a long block closes), code lenses
   (references, the fns and traits attached to a type, **Run** above `main`), highlights, rename,
-  folding and quick fixes (see [the language server](/volt-bootstrap/editors/lsp/));
+  folding and quick fixes (see [the language server](/volt/editors/lsp/));
 - **Volt: Expand Comptime** (command palette): what the comptime code on the cursor's line (or in
   the file) became, beside it: values, `comptime if` branches, generic instances, built types,
   the fns comptime fns declared and `@derive` output;
@@ -37,7 +37,8 @@ desktop menu (which doesn't read `~/.bashrc`): `volt.serverPath` when it's a pat
 folder or `~/volt` (`voltc/target/release/voltc`, then `debug`). bolt, for tasks, is found the same
 way. The status bar shows **Volt** while the server runs, with the voltc it found in its tooltip;
 click it to restart the server. If no voltc is found, a notice says so, with **Set path** and
-**Install guide**.
+**Install guide**. In a folder VS Code doesn't trust (Restricted Mode) there's only highlighting and
+snippets: nothing is run until you trust it.
 
 The server finds std the way voltc does (`$VOLT_STD`, or a `std/` next to voltc); `volt.stdPath`
 overrides that.
@@ -57,8 +58,9 @@ VS Code's own `editor.inlayHints.enabled` turns every inlay hint on or off. Chan
 settings restarts the server.
 
 **Volt: Restart Language Server** restarts the server, after rebuilding voltc for example.
-**Volt: Run This Program** runs the open file (`bolt run` in a bolt package, else `voltc run`), as
-the **Run** lens above `main` does.
+**Volt: Run This Program** runs the open file, as the **Run** lens above `main` does: the executable
+or example of its bolt package that it's part of (`bolt run --bin NAME`), else on its own
+(`voltc run`).
 
 ## Tasks
 

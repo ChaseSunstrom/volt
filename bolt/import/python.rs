@@ -35,23 +35,36 @@ pub fn import(r: &Req) -> Result<(), String> {
     let dir = p.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut files = Vec::new();
     py_files(&p, &mut files);
-    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
-    let st = stamp(&files, &format!("python {} {} {python}", r.alias, p.display()));
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    let ask = |tool: &str, args: &[&str]| -> Result<Vec<String>, String> {
+        let o = Command::new(tool).args(args).output().map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect())
+    };
+    // the python itself says which it is and how to build against it: one name is another python
+    // after an environment is activated, and a python3-config on PATH can be of another version
+    let about = ask(&python, &["-I", "-c", ABOUT]).map_err(|e| format!("use python: can't run {python}: {e} (install Python, or set $PYTHON to the python to use)"))?;
+    let config = std::env::var("PYTHON_CONFIG").ok();
+    let st = stamp(&files, &format!("python {} {} {about:?} {config:?}", r.alias, p.display()));
     if fresh(r, &st) {
         return Ok(());
     }
     std::fs::create_dir_all(&r.out).map_err(|e| format!("can't make {}: {e}", r.out.display()))?;
     let out = super::canonicalize(&r.out).unwrap_or_else(|_| r.out.clone());
 
-    // Python.h and libpython, as python3-config says ($PYTHON_CONFIG for another)
-    let config = std::env::var("PYTHON_CONFIG").unwrap_or_else(|_| format!("{python}-config"));
-    let ask = |args: &[&str]| -> Option<String> {
-        let o = Command::new(&config).args(args).output().ok()?;
-        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    // Python.h and libpython, as the python says, or $PYTHON_CONFIG
+    let words = |ls: Vec<String>| ls.iter().flat_map(|l| l.split_whitespace()).map(String::from).collect::<Vec<_>>();
+    let exe = about.first().cloned().unwrap_or_default();
+    let (includes, ld) = match &config {
+        Some(c) => {
+            let includes = ask(c, &["--includes"]).map_err(|e| format!("use python: can't run {c} --includes ($PYTHON_CONFIG): {e}"))?;
+            (words(includes), words(ask(c, &["--ldflags", "--embed"]).or_else(|_| ask(c, &["--ldflags"])).unwrap_or_default()))
+        }
+        None => about.into_iter().skip(2).partition(|f| f.starts_with("-I")),
     };
-    let includes = ask(&["--includes"]).ok_or(format!("use python: can't run {config} --includes: install Python's development files, or set $PYTHON_CONFIG"))?;
-    let header = includes.split_whitespace().filter_map(|w| w.strip_prefix("-I")).map(|d| Path::new(d).join("Python.h")).find(|h| h.is_file()).ok_or(format!("use python: no Python.h in {includes}"))?;
-    let ld = ask(&["--ldflags", "--embed"]).or_else(|| ask(&["--ldflags"])).unwrap_or_default();
+    let header = includes.iter().filter_map(|w| w.strip_prefix("-I")).map(|d| Path::new(d).join("Python.h")).find(|h| h.is_file()).ok_or(format!("use python: no Python.h in {}: install Python's development files (python3-dev on Debian and Ubuntu, python3-devel on Fedora), or set $PYTHON_CONFIG", includes.join(" ").replace("-I", "")))?;
 
     // what the module exports
     crate::build::write_if_changed(&out.join("describe.py"), DESCRIBE)?;
@@ -60,8 +73,8 @@ pub fn import(r: &Req) -> Result<(), String> {
         return Err(format!("use python: can't read module {module}:\n{}", String::from_utf8_lossy(&o.stderr)));
     }
     let (items, left) = read(&String::from_utf8_lossy(&o.stdout));
-    let volt = generate(&r.alias, &items, left, &dir, &module, &header);
-    save(r, &Made { volt, flags: ld.split_whitespace().map(str::to_string).collect(), deps: files }, &st)
+    let volt = generate(&r.alias, &items, left, &dir, &module, &header, &exe);
+    save(r, &Made { volt, flags: ld, deps: files }, &st)
 }
 
 /// a module's .py files: the file, or a package's (and its subpackages')
@@ -82,6 +95,33 @@ fn py_files(p: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// a Python program printing, of the python running it, its path (a virtual environment's own), its
+/// version, and what its python3-config would, a flag a line (a variable a python was built without
+/// is None)
+const ABOUT: &str = r#"
+import os, sys, sysconfig
+v = lambda n: sysconfig.get_config_var(n) or ""
+sys.stdout.reconfigure(encoding="utf-8")
+print(sys.executable or "")
+print(sys.version.replace("\n", " "))
+print("-I" + sysconfig.get_path("include"))
+if os.name == "nt":
+    print("-L" + os.path.join(sys.base_prefix, "libs"))
+    print("-lpython" + v("py_version_nodot") + v("abi_thread"))
+else:
+    # (first where the python is: one that was moved, as a downloaded one is, names in LIBDIR where
+    # it was built)
+    lib = "libpython" + (v("LDVERSION") or "%d.%d" % sys.version_info[:2])
+    has = lambda d, *ends: any(os.path.exists(os.path.join(d, lib + e)) for e in ends)
+    dirs = [d for d in dict.fromkeys([os.path.join(sys.base_prefix, "lib"), v("LIBDIR"), v("LIBPL")]) if d and has(d, ".so", ".dylib", ".a")]
+    print("\n".join("-L" + d for d in dirs))
+    # (the system finds a shared library by itself in its own directories only)
+    if dirs and has(dirs[0], ".so", ".dylib") and not dirs[0].startswith(("/usr/lib", "/lib")):
+        print("-Wl,-rpath," + dirs[0])
+    print("-l" + lib[3:])
+    print("\n".join((v("LIBS") + " " + v("SYSLIBS")).split()))
+"#;
+
 /// a Python program printing what a module exports, a declaration a line (tab-separated); its
 /// arguments: the module's directory and name.
 ///   func NAME fn|ctor|inst|static, then param NAME TYPE pos|kw|args|kwargs DEFAULT (args: *xs: T,
@@ -92,10 +132,15 @@ fn py_files(p: &Path, out: &mut Vec<PathBuf>) {
 /// or int, V one of the first four), tup:A,B (each one of the first four or cls:NAME), fn:A,B:R (a
 /// Callable of the first four, R void too) or other; none when a parameter has no annotation.
 /// DEFAULT: a Volt literal, - (none) or ? (one Volt can't write)
-const DESCRIBE: &str = r#"import collections.abc, enum, importlib, inspect, sys, types, typing
+const DESCRIBE: &str = r#"import collections.abc, contextlib, enum, importlib, inspect, io, math, sys, types, typing
+
+# (read as UTF-8, whatever the locale's or Windows's own is)
+sys.stdout.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, sys.argv[1])
-M = importlib.import_module(sys.argv[2])
+# (what the module prints isn't a declaration)
+with contextlib.redirect_stdout(sys.stderr):
+    M = importlib.import_module(sys.argv[2])
 public = getattr(M, "__all__", None)
 
 
@@ -109,6 +154,14 @@ empty = inspect.Parameter.empty
 
 
 def T(t):
+    try:
+        return T_of(t)
+    except Exception:
+        # (Annotated[int, []] has no hash, say)
+        return "other"
+
+
+def T_of(t):
     if t is empty:
         return "none"
     if t is None or t is type(None):
@@ -152,21 +205,50 @@ def lit_of(v):
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, int):
-        return str(v)
+        return str(int(v)) if -(2**63) <= v < 2**63 else "?"
     if isinstance(v, float):
-        r = repr(v)
-        return r if "." in r and "e" not in r and "n" not in r else "-"
-    if isinstance(v, str) and all(32 <= ord(c) < 127 and c not in '"\\{}' for c in v):
-        return '"' + v + '"'
+        return float.__repr__(v).replace("e+", "e") if math.isfinite(v) else "?"
+    if isinstance(v, str) and not any(0xD800 <= ord(c) < 0xE000 for c in v):
+        esc = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+        return '"' + "".join(esc.get(c, c if c >= " " and c != "\x7f" else f"\\x{ord(c):02x}") for c in v) + '"'
     return "?"
+
+
+def said(e):
+    return " ".join(str(e).split()) or type(e).__name__
+
+
+# a class's annotations; when one can't be read (it names a type only a checker imports), the others
+def hints_of(c):
+    try:
+        return typing.get_type_hints(c)
+    except Exception:
+        pass
+    out = {}
+    for b in reversed(c.__mro__):
+        try:
+            import annotationlib
+            own = annotationlib.get_annotations(b, format=annotationlib.Format.FORWARDREF)
+        except ImportError:
+            own = b.__dict__.get("__annotations__", {})
+        for n, t in own.items():
+            try:
+                out.update(typing.get_type_hints(types.SimpleNamespace(__annotations__={n: t}), vars(sys.modules[b.__module__])))
+            except Exception:
+                out[n] = "?"
+    return out
 
 
 def func(name, kind, f, skip_first):
     try:
         sig = inspect.signature(f)
-        hints = typing.get_type_hints(f)
+        try:
+            hints = typing.get_type_hints(f)
+        except NameError:
+            # (a NamedTuple's __new__ isn't in its module's namespace)
+            hints = typing.get_type_hints(f, vars(M))
     except Exception as e:
-        print(f"other\t{name}\tits signature can't be read: {e}")
+        print(f"other\t{name}\tits signature can't be read: {said(e)}")
         return
     print(f"func\t{name}\t{kind}")
     for p in list(sig.parameters.values())[1 if skip_first else 0:]:
@@ -181,20 +263,30 @@ def func(name, kind, f, skip_first):
     print("end")
 
 
-for n, c in sorted(classes.items()):
+def describe(n, c):
     if issubclass(c, enum.Enum):
         members = list(c)
+        if not members:
+            print(f"other\t{n}\tan enum with no values")
+            return
         ints = all(isinstance(m.value, int) and not isinstance(m.value, bool) for m in members)
+        # (ints Volt's enum can hold: past an i64's they're a u64's)
+        if ints:
+            low, high = min(m.value for m in members), max(m.value for m in members)
+            ints = -(2**63) <= low and high < (2**63 if low < 0 else 2**64)
         print(f"class\t{n}\tenum")
         for i, m in enumerate(members):
-            print(f"value\t{m.name}\t{m.value if ints else i}")
+            print(f"value\t{m.name}\t{int(m.value) if ints else i}")
         print("end")
-        continue
+        return
     print(f"class\t{n}\tclass")
     for b in c.__mro__[1:]:
         if classes.get(b.__name__) is b:
             print(f"super\t{b.__name__}")
-    if c.__init__ is object.__init__:
+    if c.__init__ is object.__init__ and inspect.isfunction(c.__new__):
+        # (a NamedTuple)
+        func("new", "ctor", c.__new__, True)
+    elif c.__init__ is object.__init__:
         print("func\tnew\tctor\nresult\tvoid\nend")
     else:
         func("new", "ctor", c.__init__, True)
@@ -202,7 +294,7 @@ for n, c in sorted(classes.items()):
     for mn in sorted(dir(c)):
         if mn.startswith("_"):
             continue
-        a = inspect.getattr_static(c, mn)
+        a = inspect.getattr_static(c, mn, None)
         if isinstance(a, staticmethod):
             func(mn, "static", a.__func__, False)
         elif isinstance(a, classmethod):
@@ -218,22 +310,28 @@ for n, c in sorted(classes.items()):
         else:
             continue
         seen.add(mn)
-    try:
-        hints = typing.get_type_hints(c)
-    except Exception:
-        hints = {}
-    for an, at in sorted(hints.items()):
+    for an, at in sorted(hints_of(c).items()):
         if not an.startswith("_") and an not in seen and typing.get_origin(at) is not typing.ClassVar:
             print(f"attr\t{an}\t{T(at)}\trw")
     print("end")
+
+
+for n, c in sorted(classes.items()):
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            describe(n, c)
+        print(out.getvalue(), end="")
+    except Exception as e:
+        print(f"other\t{n}\tit can't be read: {said(e)}")
 
 for n, f in sorted(vars(M).items()):
     if not exported(n):
         continue
     if inspect.isfunction(f) and f.__module__ == M.__name__:
         func(n, "fn", f, False)
-    elif n.isupper() and type(f) in (int, float, bool, str) and lit(f) not in ("-", "?"):
-        print(f"const\t{n}\t{prims[type(f)]}\t{lit(f)}")
+    elif n.isupper() and type(f) in (int, float, bool, str):
+        print(f"const\t{n}\t{prims[type(f)]}\t{lit(f)}" if lit(f) != "?" else f"other\t{n}\ta value Volt can't write")
 "#;
 
 struct Param {
@@ -307,7 +405,7 @@ fn read(desc: &str) -> (Items, Vec<String>) {
             }
             ("end", _) => items.classes.extend(cur.take()),
             ("const", 4) => items.consts.push((f[1].to_string(), f[2].to_string(), f[3].to_string())),
-            ("other", n) if n >= 3 => left.push(format!("{} ({})", f[1], f[2..].join(" "))),
+            ("other", n) if n >= 3 => left.push(format!("{}{} ({})", cur.as_ref().map_or(String::new(), |c| format!("{}.", c.name)), f[1], f[2..].join(" "))),
             _ => {}
         }
     }
@@ -323,6 +421,7 @@ enum PT {
     /// a list of int, float, bool or str
     List(&'static str),
     Opt(&'static str),
+    /// a class of the module, by its Volt name
     Obj(String),
     Enum(String),
     /// dict[K, V] (K int or str, V int, float, bool or str): a std::map, copied
@@ -379,15 +478,15 @@ impl Gen<'_> {
         }
         if let Some(e) = s.strip_suffix('?') {
             if let Some(c) = e.strip_prefix("cls:") {
-                return self.objs.contains(c).then(|| PT::Obj(c.to_string()));
+                return self.objs.contains(c).then(|| PT::Obj(volt_name(c)));
             }
             return Some(PT::Opt(prim(e).filter(|p| *p != "bytes")?));
         }
         if let Some(c) = s.strip_prefix("cls:") {
             if self.enums.contains(c) {
-                return Some(PT::Enum(c.to_string()));
+                return Some(PT::Enum(volt_name(c)));
             }
-            return self.objs.contains(c).then(|| PT::Obj(c.to_string()));
+            return self.objs.contains(c).then(|| PT::Obj(volt_name(c)));
         }
         Some(PT::Prim(prim(s)?))
     }
@@ -450,10 +549,10 @@ impl Gen<'_> {
         match t {
             PT::Prim(p) => (vec![], format!("py_rt::of_{p}({v})"), vec![]),
             // the list stays ours until the call is over: its items come back
-            PT::List(p) => (vec![format!("val {v}_l = py_rt::tmp_of(py_rt::of_{p}s({v}));")], format!("py_rt::incref({v}_l.p)"), vec![format!("py_rt::back_{p}s({v}_l.p, {v});")]),
+            PT::List(p) => (vec![format!("val p_{v}_l = py_rt::tmp_of(py_rt::of_{p}s({v}));")], format!("py_rt::incref(p_{v}_l.p)"), vec![format!("py_rt::back_{p}s(p_{v}_l.p, {v});")]),
             PT::Opt(p) => (vec![], format!("py_rt::of_opt_{p}({v})"), vec![]),
             PT::Obj(_) => (vec![], format!("py_rt::of_obj({v}.o.p)"), vec![]),
-            PT::Enum(n) => (vec![], format!("py_rt::to_{n}({v})"), vec![]),
+            PT::Enum(n) => (vec![], format!("py_rt::to_enum_{n}({v})"), vec![]),
             PT::Void => (vec![], "py_rt::of_obj(null)".into(), vec![]),
             PT::Dict(..) => (vec![], format!("py_rt::of_dict({v})"), vec![]),
             // a tuple of its elements, each converted
@@ -479,7 +578,7 @@ impl Gen<'_> {
             PT::List(p) => vec![format!("return py_rt::to_{p}s(p_r.p);")],
             PT::Opt(p) => vec![format!("if (p_r.p == py_rt::none()) {{"), "    return null;".into(), "}".into(), format!("return py_rt::to_{p}(p_r.p);")],
             PT::Obj(n) => vec![format!("val p_v: {n} = {{ o: py_rt::keep(&p_r) }};"), "return p_v;".into()],
-            PT::Enum(n) => vec![format!("return py_rt::of_{n}(p_r.p);")],
+            PT::Enum(n) => vec![format!("return py_rt::of_enum_{n}(p_r.p);")],
             PT::Dict(k, v) => vec![format!("return py_rt::to_map<{}, {}>(p_r.p);", Self::one(k), Self::one(v))],
             // a tuple of the elements Python gave (as many as the annotation says)
             PT::Tuple(es) => {
@@ -509,11 +608,16 @@ impl Gen<'_> {
             Some(c) => format!("{c}.{}", f.name),
             None => f.name.clone(),
         };
-        let ret = if f.kind == "ctor" { PT::Obj(cls.unwrap_or_default().to_string()) } else { self.pt(&f.ret).ok_or(format!("{what} (its return type)"))? };
+        let ret = if f.kind == "ctor" { PT::Obj(volt_name(cls.unwrap_or_default())) } else { self.pt(&f.ret).ok_or(format!("{what} (its return type)"))? };
         let (mut params, mut pre, mut pos, mut kw, mut post) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut generics, mut rest, mut kws) = (Vec::new(), None, None);
+        let mut names = BTreeSet::new();
         for p in &f.params {
-            let vn = Self::param_name(&p.name);
+            let mut vn = Self::param_name(&p.name);
+            // (match and match_ are one in Volt)
+            while !names.insert(vn.clone()) {
+                vn.push('_');
+            }
             // *args: a trailing slice; **kwargs: a trailing map of keyword arguments
             // (unannotated: of a type parameter, each value converted by its type)
             if p.kind == "args" || p.kind == "kwargs" {
@@ -555,9 +659,10 @@ impl Gen<'_> {
             if let PT::Fn(ps, r) = &t {
                 self.fns.borrow_mut().insert((ps.clone(), r));
             }
+            // (a default of another type than the annotation's, `x: int = None`, isn't one in Volt)
             let default = match (&p.default, &t) {
-                (Some(d), PT::Prim(pr)) if *pr != "bytes" && (d != "null") => format!(" = {d}"),
-                (Some(d), PT::Opt(pr)) if *pr != "bytes" => format!(" = {d}"),
+                (Some(d), PT::Prim(pr)) if literal_of(d, pr) => format!(" = {d}"),
+                (Some(d), PT::Opt(pr)) if d == "null" || literal_of(d, pr) => format!(" = {d}"),
                 _ => String::new(),
             };
             params.push(format!("{vn}: {}{default}", Self::ty_in(&t)));
@@ -577,12 +682,12 @@ impl Gen<'_> {
         }
         let head = match (cls, is_static) {
             (Some(c), true) => {
-                let mut ps = vec![format!("static this: {c}")];
+                let mut ps = vec![format!("static this: {}", volt_name(c))];
                 ps.extend(params);
                 format!("attach fn {vn}({}) -> {}", ps.join(", "), Self::ty_out(&ret))
             }
             (Some(c), false) => {
-                let mut ps = vec![format!("this: {c}&")];
+                let mut ps = vec![format!("this: {}&", volt_name(c))];
                 ps.extend(params);
                 format!("attach fn {vn}({}) -> {}", ps.join(", "), Self::ty_out(&ret))
             }
@@ -634,7 +739,7 @@ impl Gen<'_> {
     fn attr(&self, c: &str, (name, ty, rw): &(String, String, bool), taken: &BTreeSet<String>) -> Result<String, String> {
         let what = format!("{c}.{name}");
         let t = self.pt(ty).filter(|t| *t != PT::Void).ok_or(format!("{what} (its type)"))?;
-        let vn = volt_name(name);
+        let (vn, vc) = (volt_name(name), volt_name(c));
         if taken.contains(&vn) {
             return Err(format!("{what} (a method has its name)"));
         }
@@ -642,15 +747,26 @@ impl Gen<'_> {
         let mut get = start.clone();
         get.push(format!("var p_r = py_rt::tmp_of(py_rt::attr(this.o.p, \"{name}\"));"));
         get.extend(Self::result(&t));
-        let mut out = func(&format!("attach fn {vn}(this: {c}&) -> {}", Self::ty_out(&t)), &get);
+        let mut out = func(&format!("attach fn {vn}(this: {vc}&) -> {}", Self::ty_out(&t)), &get);
         if *rw && !taken.contains(&format!("set_{vn}")) {
             let (pre, e, _) = Self::to_py(&t, "v");
             let mut set = start;
             set.extend(pre);
             set.push(format!("py_rt::set_attr(this.o.p, \"{name}\", {e});"));
-            let _ = write!(out, "\n{}", func(&format!("attach fn set_{vn}(this: {c}&, v: {}) -> void", Self::ty_in(&t)), &set));
+            let _ = write!(out, "\n{}", func(&format!("attach fn set_{vn}(this: {vc}&, v: {}) -> void", Self::ty_in(&t)), &set));
         }
         Ok(out)
+    }
+}
+
+/// whether Volt literal d is a value of a Python type (an int is a float too)
+fn literal_of(d: &str, ty: &str) -> bool {
+    match ty {
+        "int" => d.parse::<i64>().is_ok(),
+        "float" => d.parse::<f64>().is_ok(),
+        "bool" => d == "true" || d == "false",
+        "str" => d.starts_with('"'),
+        _ => false,
     }
 }
 
@@ -664,46 +780,63 @@ fn func(head: &str, lines: &[String]) -> String {
 }
 
 /// the Volt side: py_rt, then the module's classes, enums, functions and constants
-fn generate(alias: &str, items: &Items, mut left: Vec<String>, dir: &Path, module: &str, header: &Path) -> String {
+fn generate(alias: &str, items: &Items, mut left: Vec<String>, dir: &Path, module: &str, header: &Path, exe: &str) -> String {
+    // the module's names in Volt: two of Python's can be one there (match and match_)
+    let mut names: BTreeSet<String> = ["py_rt".to_string()].into();
+    let mut classes = Vec::new();
+    for c in &items.classes {
+        if names.insert(volt_name(&c.name)) {
+            classes.push(c);
+        } else {
+            left.push(format!("{} ({})", c.name, if c.name == "py_rt" { "the glue's own name" } else { "another class has its Volt name" }));
+        }
+    }
     let g = Gen {
         alias,
-        enums: items.classes.iter().filter(|c| c.is_enum).map(|c| c.name.clone()).collect(),
-        objs: items.classes.iter().filter(|c| !c.is_enum && c.name != "py_rt").map(|c| c.name.clone()).collect(),
+        enums: classes.iter().filter(|c| c.is_enum).map(|c| c.name.clone()).collect(),
+        objs: classes.iter().filter(|c| !c.is_enum).map(|c| c.name.clone()).collect(),
         fns: Default::default(),
     };
     let mut decls = String::new();
     let mut helpers = String::new();
-    for c in &items.classes {
+    for c in classes {
+        let vc = volt_name(&c.name);
         if c.is_enum {
             let mut body = String::new();
-            let mut to = format!("    fn to_{}(x: {alias}::{}) -> py::PyObject* {{\n        val c = tmp_of(attr(module(), \"{}\"));\n        match (x) {{\n", c.name, c.name, c.name);
-            let mut of = format!("    fn of_{}(o: py::PyObject*) -> {alias}::{} {{\n        val n = tmp_of(attr(o, \"name\"));\n        val s = to_str(n.p);\n", c.name, c.name);
+            let mut to = format!("    fn to_enum_{vc}(x: {alias}::{vc}) -> py::PyObject* {{\n        val c = tmp_of(attr(module(), \"{}\"));\n        match (x) {{\n", c.name);
+            let mut of = format!("    fn of_enum_{vc}(o: py::PyObject*) -> {alias}::{vc} {{\n        val n = tmp_of(attr(o, \"name\"));\n        val s = to_str(n.p);\n");
+            let mut variants = BTreeSet::new();
             for (v, n) in &c.values {
                 let vv = volt_name(v);
+                if !variants.insert(vv.clone()) {
+                    left.push(format!("{}.{v} (another value has its Volt name)", c.name));
+                    continue;
+                }
                 let _ = writeln!(body, "    {vv} = {n},");
                 let _ = writeln!(to, "            .{vv} => {{ return attr(c.p, \"{v}\"); }},");
-                let _ = writeln!(of, "        if (s.as_str() == \"{v}\") {{\n            return {alias}::{}::{vv};\n        }}", c.name);
+                let _ = writeln!(of, "        if (s.as_str() == \"{v}\") {{\n            return {alias}::{vc}::{vv};\n        }}");
             }
             to.push_str("        }\n    }\n");
             let _ = write!(of, "        @panic(std::fmt::format(\"Python gave back a {} that isn't one: {{}}\", s.as_str()).as_str());\n    }}\n", c.name);
             helpers.push_str(&to);
             helpers.push_str(&of);
-            let _ = write!(decls, "\n// the Python enum {module}.{}\nenum {}: i64 {{\n{body}}}\n", c.name, c.name);
-            continue;
-        }
-        if c.name == "py_rt" {
-            left.push("py_rt (the glue's own name)".into());
+            let wide = if c.values.iter().any(|(_, n)| i64::try_from(*n).is_err()) { "u64" } else { "i64" };
+            let _ = write!(decls, "\n// the Python enum {module}.{}\nenum {vc}: {wide} {{\n{body}}}\n", c.name);
             continue;
         }
         let n = &c.name;
-        let _ = write!(decls, "\n// the Python class {module}.{n}: a reference to an object (a copy refers to the same one)\nstruct {n} {{\n    o: py_rt::ref = {{}};\n}}\n\nattach fn is_null(this: {n}&) -> bool {{\n    return this.o.p == null;\n}}\n");
+        let _ = write!(decls, "\n// the Python class {module}.{n}: a reference to an object (a copy refers to the same one)\nstruct {vc} {{\n    o: py_rt::ref = {{}};\n}}\n\nattach fn is_null(this: {vc}&) -> bool {{\n    return this.o.p == null;\n}}\n");
+        let mut taken: BTreeSet<String> = c.funcs.iter().map(|f| volt_name(&f.name)).collect();
+        // (the glue's own methods)
+        let mut seen: BTreeSet<String> = ["is_null false".to_string()].into();
+        taken.insert("is_null".into());
         for s in &c.supers {
-            if g.objs.contains(s) {
-                let _ = write!(decls, "\n// as a {s}: the same object\nattach fn as_{s}(this: {n}&) -> {s} {{\n    return {{ o: copy this.o }};\n}}\n");
+            let vs = volt_name(s);
+            if g.objs.contains(s) && seen.insert(format!("as_{vs} false")) {
+                taken.insert(format!("as_{vs}"));
+                let _ = write!(decls, "\n// as a {s}: the same object\nattach fn as_{vs}(this: {vc}&) -> {vs} {{\n    return {{ o: copy this.o }};\n}}\n");
             }
         }
-        let mut seen = BTreeSet::new();
-        let taken: BTreeSet<String> = c.funcs.iter().map(|f| volt_name(&f.name)).collect();
         for f in &c.funcs {
             match g.func(Some(n), f, &mut seen) {
                 Ok(t) => {
@@ -721,7 +854,7 @@ fn generate(alias: &str, items: &Items, mut left: Vec<String>, dir: &Path, modul
             }
         }
     }
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<String> = names.iter().map(|n| format!("{n} true")).collect();
     for f in &items.funcs {
         match g.func(None, f, &mut seen) {
             Ok(t) => {
@@ -737,10 +870,14 @@ fn generate(alias: &str, items: &Items, mut left: Vec<String>, dir: &Path, modul
             "bool" => "bool",
             _ => "str",
         };
+        if !seen.insert(format!("{} true", volt_name(n))) {
+            left.push(format!("{n} (another declaration has its Volt name)"));
+            continue;
+        }
         let _ = write!(decls, "\nval {}: {vt} = {v};\n", volt_name(n));
     }
     let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut rt = RUNTIME.replace("{PYH}", &q(&header.display().to_string())).replace("{DIR}", &q(&dir.display().to_string())).replace("{MODULE}", &q(module));
+    let mut rt = RUNTIME.replace("{PYH}", &q(&header.display().to_string())).replace("{DIR}", &q(&dir.display().to_string())).replace("{MODULE}", &q(module)).replace("{EXE}", &q(exe));
     rt.push_str(&lists());
     rt.push_str(&extras(&g));
     let mut volt = format!("// use python {{ ... }} as {alias}: module {module}'s public API, called through Python's C API (written by bolt import)\n\nnamespace py_rt {{\n{rt}\n{helpers}}}\n");
@@ -757,6 +894,26 @@ fn generate(alias: &str, items: &Items, mut left: Vec<String>, dir: &Path, modul
 /// py_rt: the interpreter, the GIL, references, exceptions, calls, conversions
 const RUNTIME: &str = r#"    use { "{PYH}" } as py;
 
+    // starts Python as the python the module was read with, so a virtual environment's packages are
+    // there whether it's activated or not
+    fn start() -> void {
+        var config: py::PyConfig = {};
+        py::PyConfig_InitPythonConfig(&config);
+        config.install_signal_handlers = 0; // the program's stay
+        config.parse_argv = 0;
+        config.configure_c_stdio = 0;
+        config.buffered_stdio = 0; // nothing ends Python, so what it prints to a pipe or a file goes out as it's printed
+        var exe = std::string::from("{EXE}");
+        var status = py::PyConfig_SetBytesString(&config, &config.executable, exe.c_str());
+        if (py::PyStatus_Exception(status) == 0) {
+            status = py::Py_InitializeFromConfig(&config);
+        }
+        py::PyConfig_Clear(&config);
+        if (py::PyStatus_Exception(status) != 0) {
+            py::Py_ExitStatusException(status);
+        }
+    }
+
     // the GIL for a call; Python starts the first time (or the interpreter running is used), and
     // lets go of the GIL between calls so other threads can call too
     struct gil {
@@ -765,7 +922,7 @@ const RUNTIME: &str = r#"    use { "{PYH}" } as py;
 
     fn enter() -> gil {
         if (py::Py_IsInitialized() == 0) {
-            py::Py_InitializeEx(0); // 0: the program's signal handlers stay
+            start();
             py::PyEval_SaveThread();
         }
         return { s: py::PyGILState_Ensure() };
@@ -1057,11 +1214,11 @@ mod tests {
 /// the import's classes and enums too) and Volt fn values (a callable per signature)
 fn extras(g: &Gen) -> String {
     let mut s = String::from(EXTRAS);
-    for n in &g.objs {
+    for n in g.objs.iter().map(|n| volt_name(n)) {
         let _ = write!(s, "    fn of_any(x: {}::{n}&) -> py::PyObject* {{\n        return of_obj(x.o.p);\n    }}\n", g.alias);
     }
-    for n in &g.enums {
-        let _ = write!(s, "    fn of_any(x: {}::{n}) -> py::PyObject* {{\n        return to_{n}(x);\n    }}\n", g.alias);
+    for n in g.enums.iter().map(|n| volt_name(n)) {
+        let _ = write!(s, "    fn of_any(x: {}::{n}) -> py::PyObject* {{\n        return to_enum_{n}(x);\n    }}\n", g.alias);
     }
     for (ps, r) in g.fns.borrow().iter() {
         let name = Gen::fn_helper(ps, r);

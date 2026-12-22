@@ -1,5 +1,5 @@
 // a global initialized from another constant global, a C macro constant included: the C backend
-// writes the other global's initializer there, since C wants a constant expression (T-0141)
+// writes the other global's initializer there, since C wants a constant expression
 use std::io;
 use { "c_import.h" } as local;
 

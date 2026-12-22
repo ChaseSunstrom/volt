@@ -28,7 +28,8 @@ static int unsetenv(const char *k) { return _putenv_s(k, ""); }
 #include "voltvm.h"
 
 // a new directory for the test's files, its path with forward slashes (it goes in Volt string
-// literals): 0 if none could be made
+// literals): 0 if none could be made (Windows' is long: a buffer for a file in it has room
+// for more than 64 bytes)
 static int new_dir(char *out, size_t n) {
 #ifdef _WIN32
     static int k = 0;
@@ -99,7 +100,7 @@ static long long user_of(voltvm_volt_vm *vm, const char *what) {
 // a script calling a static inline function of vmhost.h that imports.volt doesn't: its own C is
 // built for it (with the compilers); its value, else -1
 static long long thrice_of(voltvm_volt_vm *vm, const char *dir, const char *what) {
-    char src[512];
+    char src[4096];
     snprintf(src, sizeof src, "use { \"%s/vmhost.h\" } as h;\nexport fn thrice() -> i32 { return h::h_thrice(5); }\n", dir);
     if (volt_vm_load(vm, S("thrice.volt"), S(src)).error) {
         say_error(vm, what);
@@ -115,7 +116,7 @@ static void header_changes(voltvm_volt_vm *vm) {
         printf("reload: no temporary directory\n");
         return;
     }
-    char h[64], src[256];
+    char h[600], src[4096];
     snprintf(h, sizeof h, "%s/rh.h", dir);
     snprintf(src, sizeof src, "use { \"%s\" } as r;\nexport fn hv() -> i32 { return r::HV; }\n", h);
     for (int v = 1; v <= 2; v++) {
@@ -133,7 +134,7 @@ static void header_changes(voltvm_volt_vm *vm) {
         printf("reload hv %d\n", ((int (*)(void))volt_vm_find(vm, S("hv")))());
     }
     // and when what changed is a header that one includes
-    char in[64];
+    char in[600];
     snprintf(in, sizeof in, "%s/rh_in.h", dir);
     FILE *f = fopen(h, "w");
     if (f) {
@@ -184,7 +185,7 @@ static void header_removed(voltvm_volt_vm *vm, const char *what) {
         printf("%s: no temporary directory\n", what);
         return;
     }
-    char h[64], src[512];
+    char h[600], src[4096];
     snprintf(h, sizeof h, "%s/hg.h", dir);
     snprintf(src, sizeof src, "use { \"%s\" } as g;\nexport fn after_hg() -> i32 { return g::hg(); }\n", h);
     if (!header_fn(h, "hg", 8) || volt_vm_load(vm, S("after_hg.volt"), S(src)).error) {
@@ -205,7 +206,7 @@ static void header_fn_changes(voltvm_volt_vm *vm, const char *what) {
         printf("%s: no temporary directory\n", what);
         return;
     }
-    char h[64], src[512];
+    char h[600], src[4096];
     snprintf(h, sizeof h, "%s/hf.h", dir);
     int got[2] = { -1, -1 };
     for (int i = 0; i < 2; i++) {
@@ -243,7 +244,7 @@ static void header_inline_changes(voltvm_volt_vm *vm, const char *what) {
         printf("%s: no temporary directory\n", what);
         return;
     }
-    char h[64], src[512];
+    char h[600], src[4096];
     snprintf(h, sizeof h, "%s/hx.hpp", dir);
     int got[2] = { -1, -1 };
     for (int i = 0; i < 2; i++) {
@@ -277,7 +278,7 @@ static void kept_removed(voltvm_volt_vm *vm, const char *what, const char *file,
         printf("%s: no temporary directory\n", what);
         return;
     }
-    char h[64], g[64], g2[64], in[64], src[512];
+    char h[600], g[600], g2[600], in[600], src[4096];
     snprintf(h, sizeof h, "%s/%s", dir, file);
     snprintf(g, sizeof g, "%s/kg.h", dir);
     snprintf(g2, sizeof g2, "%s/kg2.h", dir);
@@ -372,7 +373,7 @@ static void std_kept(voltvm_volt_vm *vm, const char *dir) {
         printf("std: no temporary directory\n");
         return;
     }
-    char log[64], cxx[64], clangxx[64], path[4096], real[256];
+    char log[600], cxx[600], clangxx[600], path[4096], real[4096];
     snprintf(log, sizeof log, "%s/log", tmp);
     snprintf(cxx, sizeof cxx, "%s/cxx", tmp);
     snprintf(clangxx, sizeof clangxx, "%s/clang++", tmp);
@@ -389,7 +390,7 @@ static void std_kept(voltvm_volt_vm *vm, const char *dir) {
     int got[2] = { -1, -1 };
     int again = 0;
     for (int i = 0; i < 2; i++) {
-        char name[16], fn[16], src[512];
+        char name[16], fn[16], src[4096];
         snprintf(name, sizeof name, "std%d.volt", i + 1);
         snprintf(fn, sizeof fn, "std%d", i + 1);
         snprintf(src, sizeof src, "use { \"%s/vmstd.hpp\" } as s;\nexport fn %s() -> i32 { return s::vs::big(%d, 9); }\n", dir, fn, 3 + 10 * i);
@@ -445,7 +446,7 @@ int main(int argc, char **argv) {
              "export fn run() -> i64 { return sum(); }\n",
              argv[2], argv[2]);
     voltvm_volt_vm *vm = volt_vm_new(std_dir);
-    // (stderr: where a crash came, which the test shows when it fails; T-0654)
+    // (stderr: where a crash came, which the test shows when it fails)
     fprintf(stderr, "host_imports: vm made\n");
     if (volt_vm_load(vm, S("imports.volt"), S(script)).error) {
         say_error(vm, "load");
@@ -525,7 +526,7 @@ int main(int argc, char **argv) {
     // gcc can't write LLVM bitcode
     char *box_cxx = getenv("CXX") ? strdup(getenv("CXX")) : NULL;
     setenv("CXX", "g++", 1);
-    char cpp[512];
+    char cpp[4096];
     snprintf(cpp, sizeof cpp, "use { \"%s/vmhost.hpp\" } as hp;\nexport fn three() -> i32 { val v: i32[2] = { 1, 2 }; return hp::vm::total(v[0..2]); }\n", argv[2]);
     if (volt_vm_load(box, S("box_gxx.volt"), S(cpp)).error) {
         say_error(box, "box_gxx");

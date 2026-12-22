@@ -2,6 +2,11 @@
 name = "volt"
 version = "0.1.0"
 edition = "2024"
+# (std's file locks, which bolt and the tests take)
+rust-version = "1.89"
+description = "The Volt programming language: its stage 0 compiler, voltc-bootstrap, and its build tool, bolt"
+homepage = "https://chasesunstrom.github.io/volt/"
+repository = "https://github.com/ChaseSunstrom/volt"
 license = "MIT OR Apache-2.0"
 
 # The stage0 compiler (Rust): builds the self-hosted voltc in voltc/.

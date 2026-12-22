@@ -5,10 +5,10 @@ sidebar:
   order: 10
 ---
 
-`libvoltvm` puts Volt inside another program, the way Lua is embedded: the host makes a VM, hands
-it Volt source text, and calls the functions that text exports. The library holds the compiler
-itself and compiles in memory, through LLVM's ORC JIT, so nothing runs a C compiler or writes a
-file. Its interface is a C one, and `bolt build` also writes it for C++, Rust and Python.
+`libvoltvm` puts Volt inside another program, the way Lua is embedded: the host makes a VM, hands it
+Volt source text, and calls the functions that text exports. The library holds the compiler itself
+and compiles in memory, through LLVM's ORC JIT, so nothing runs a C compiler or writes a file. Its
+interface is a C one, and `bolt build` also writes it for C++, Rust and Python.
 
 ```sh
 cd voltc/embed && bolt build      # target/debug/libvoltvm.so (.dylib on macOS, voltvm.dll on Windows), and bindings/voltvm.{h,hpp,rs,py,pyi}
@@ -32,8 +32,8 @@ compiles for).
 
 A script is an ordinary Volt file without a `main`. Its `export fn`s have the C calling convention
 and their own names, so the host casts what `volt_vm_find` gives it to a function pointer of the
-same C signature and calls it. Each script is a package, named for its file, that the scripts
-loaded after it can use ([below](#scripts-as-packages)); only an `export fn` name can clash between
+same C signature and calls it. Each script is a package, named for its file, that the scripts loaded
+after it can use ([below](#scripts-as-packages)); only an `export fn` name can clash between
 scripts. A script's globals are set up when it loads.
 
 ```c
@@ -76,62 +76,74 @@ and extension (`scripts/util.volt` is `util`). A script loaded later reaches its
 functions, generics and globals as `util::...`, as a program reaches a package:
 
 ```c
-volt_vm_load(vm, S("util.volt"),
+volt_vm_load(vm, S("util.volt"), S(
     "public struct point { x: i32; y: i32; }\n"
     "public var made: i32 = 0;\n"
-    "public fn make(x: i32, y: i32) -> point { made += 1; return { x: x, y: y }; }\n");
-volt_vm_load(vm, S("main_script.volt"),
-    "export fn run() -> i32 { val p = util::make(3, 4); return p.x + p.y + util::made; }\n");
+    "public fn make(x: i32, y: i32) -> point { made += 1; return { x: x, y: y }; }\n"));
+volt_vm_load(vm, S("main_script.volt"), S(
+    "export fn run() -> i32 { val p = util::make(3, 4); return p.x + p.y + util::made; }\n"));   // 8
 ```
 
-The later script is compiled against what the VM already has of the earlier one: `util::make` is
-the code util's load compiled, and `util::made` is util's own global, not a copy (a generic is
-made for the script that uses it, from util's source). In a sandbox that's no symbol the host has
-to allow: scripts' code meets inside the VM.
+The later script is compiled against what the VM already has of the earlier one: `util::make` is the
+code util's load compiled, and `util::made` is util's own global, not a copy (a generic is made for
+the script that uses it, from util's source). In a sandbox that's no symbol the host has to allow:
+scripts' code meets inside the VM.
+
+### Loading a script again
 
 Loading a name again replaces that script, when no script loaded since uses it; when one does, the
 load is refused naming it (`can't load util.volt again: main_script uses it`), and the earlier
-script stays. A load that fails to compile changes nothing; one that fails to link (a symbol that
-isn't there) leaves nothing of itself behind, no package and no code, and a script it was replacing
-is gone too (its code makes way before the new code is added). A load that fails after the library
-its C or C++ imports were built into is linked leaves that library loaded, its symbols named for that
-load, so loading the script again builds and uses its own. A file whose name can't be a package's (`my-util.volt`, a keyword, or
-`std`) is refused, and so is a second file of one name (`b/init.volt` after `a/init.volt`). A
-script whose C or C++ imports were built into a library (outside a sandbox) can't be loaded again:
-the library stays loaded, and the new code's symbols would come from it.
+script stays.
+
+- A load that fails to compile changes nothing. One that fails to link (a symbol that isn't there)
+  leaves nothing of itself behind, no package and no code, and a script it was replacing is gone too
+  (its code makes way before the new code is added).
+- A script whose C or C++ imports were built into a library (outside a sandbox) can't be loaded
+  again once it has loaded: the library stays, and the new code's symbols would come from it. After
+  a load that failed once its library was in, it can: that library's symbols are named for the load
+  that failed.
+- A file whose name can't be a package's (`my-util.volt`, a keyword, or `std`) is refused, and so is
+  a second file of one name (`b/init.volt` after `a/init.volt`).
+
+### Scripts with C and C++ imports
 
 A later script that uses an earlier one importing C or C++ runs no compiler for those imports: the
-earlier load built them, and its headers' text is kept (read again when a file the headers read,
-the ones they include among them, changed on disk; the C compiler lists them with `-H`; with one that
+earlier load built them, and its headers' text is kept (read again when a file the headers read, the
+ones they include among them, changed on disk; the C compiler lists them with `-H`; with one that
 doesn't, such as tcc, only the headers the imports name are watched, not those they include). A
 header an import names by its full path (C, C++, or C of another standard than Volt's own C's),
 removed since, keeps the text it last had: a later load goes on, its library built with a copy of
-that text (its `#include "..."` lines still read the headers next to where it was; one removed
-with it fails the build), and a new script
-importing the removed header is refused, naming it. Each
+that text (its `#include "..."` lines still read the headers next to where it was; one removed with
+it fails the build), and a new script importing the removed header is refused, naming it. Each
 load's header functions are its own: two scripts importing a header whose `static inline` function
 changed between their loads each call the body they were compiled with, and so do C++ `inline` and
-template functions (a library calls its own copy, not an earlier load's). Only what the later script's own code calls
-(a header's function, a C++ wrapper, through its own imports or a generic made for it) is built for
-it. A C++ header doing `import std;` has the C++ library's std module built once, by the first load
-that needs it, for the VM's later loads.
+template functions (a library calls its own copy, not an earlier load's). Only what the later
+script's own code calls (a header's function, a C++ wrapper, through its own imports or a generic
+made for it) is built for it. A C++ header doing `import std;` has the C++ library's std module
+built once, by the first load that needs it, for the VM's later loads.
 
-An earlier script's global holding a trait's values (`public var held: shape? = null;`) was laid out,
-and that script's code built, for the types attached to the trait when it loaded. A later script
-attaching the trait to another type is refused, naming the trait and the global (`the global
-shapes::held holds shape's union, ...: a later script can't attach shape to another type`); one that
-only uses the global loads. So is attaching a trait whose union an earlier script's `export fn` takes
-or gives (`export fn spun(x: spin) -> i32`): that function is the earlier script's code, and switches
-on the tags it saw (`the export fn takers::spun takes or gives spin's union, ...`). For the same reason a script attaching the trait before the global's
-script loaded can't be loaded again (`can't load cube.volt again: the global tank::held holds
-solid's union, ..., cube's among them`): the union's tags would change.
+### Traits across scripts
+
+An earlier script's global holding a trait's values (`public var held: shape? = null;`) was laid
+out, and that script's code built, for the types attached to the trait when it loaded. So some later
+loads are refused, each naming the trait and what holds it:
+
+- a script attaching the trait to another type
+  (`the global shapes::held holds shape's union, ...: a later script can't attach shape to another type`);
+  one that only uses the global loads;
+- one attaching a trait whose union an earlier script's `export fn` takes or gives
+  (`the export fn takers::spun takes or gives spin's union, ...`): that function switches on the
+  tags it saw;
+- loading again a script that attached the trait before the global's script loaded
+  (`can't load cube.volt again: the global tank::held holds solid's union, ..., cube's among them`):
+  the union's tags would change.
 
 ## Host functions
 
 A script declares a host function as it would a C one, `extern "C" fn name(...) -> R;`, and
-`volt_vm_define` gives that name an address before the script loads. Arguments and results cross
-as they do for C: integers, floats, `bool`, pointers, structs of those, and `str` as a pointer and a
-length ([what crosses as what](/volt-bootstrap/interop/other-languages/#they-call-volt)).
+`volt_vm_define` gives that name an address before the script loads. Arguments and results cross as
+they do for C: integers, floats, `bool`, pointers, structs of those, and `str` as a pointer and a
+length ([what crosses as what](/volt/interop/other-languages/#they-call-volt)).
 
 ## Sandboxes
 
@@ -149,27 +161,26 @@ Symbols not found: [ getpid ] (this VM is a sandbox: it reaches only the symbols
 ```
 
 A sandbox's script imports C and C++ headers too, but their code isn't a library the VM loads (a
-library's code would reach past the sandbox): clang compiles it to LLVM bitcode, and the JIT runs
-it with the script, so what it calls goes through the same allowances. `$CC` and `$CXX` (else
-`clang` and `clang++`) must be clang of the LLVM the VM runs (23): anything else is refused,
-naming clang:
+library's code would reach past the sandbox): clang compiles it to LLVM bitcode, and the JIT runs it
+with the script, so what it calls goes through the same allowances. `$CC` and `$CXX` (else `clang`
+and `clang++`) must be clang of the LLVM the VM runs (23): anything else is refused, naming clang:
 
 ```text
 a sandbox's script imports C++ through clang++ (LLVM bitcode, run by the JIT under the sandbox), and $CXX is g++
 ```
 
-The host allows the C functions a script's imports call (`strlen` for `use { "string.h" }`), and
-for C++ what the header's code needs from the C++ library: on Linux with libstdc++, a header with a
+The host allows the C functions a script's imports call (`strlen` for `use { "string.h" }`), and for
+C++ what the header's code needs from the C++ library: on Linux with libstdc++, a header with a
 `std::vector` member needs `_Znwm` and `_ZdlPvm` (new and delete), its errors
-(`_ZSt20__throw_length_errorPKc`, `_ZSt28__throw_bad_array_new_lengthv`,
-`_ZSt17__throw_bad_allocv`, and `_ZSt21__glibcxx_assert_failPKciS0_S0_` for an unoptimized
-build's checks) and exceptions (`__gxx_personality_v0`, `__cxa_begin_catch`, `__cxa_end_catch`,
-`__cxa_rethrow`, `_Unwind_Resume`, `_ZSt9terminatev`, `_ZSt17current_exceptionv`,
-`_ZTVN10__cxxabiv117__class_type_infoE`), and every C++ import's glue `fprintf`, `stderr` (a C++
-exception reaching Volt stops the program, printing it) and `longjmp` (one leaving a call C++ made
-into Volt). Clang's own helpers for 128-bit arithmetic and thread locals (`__udivti3`,
-`__emutls_get_address`, ...) are allowed with the memory functions. The libraries an import names
-aren't loaded (loading one runs its code); their symbols come from what the process already has.
+(`_ZSt20__throw_length_errorPKc`, `_ZSt28__throw_bad_array_new_lengthv`, `_ZSt17__throw_bad_allocv`,
+and `_ZSt21__glibcxx_assert_failPKciS0_S0_` for an unoptimized build's checks) and exceptions
+(`__gxx_personality_v0`, `__cxa_begin_catch`, `__cxa_end_catch`, `__cxa_rethrow`, `_Unwind_Resume`,
+`_ZSt9terminatev`, `_ZSt17current_exceptionv`, `_ZTVN10__cxxabiv117__class_type_infoE`), and every
+C++ import's glue `fprintf`, `stderr` (a C++ exception reaching Volt stops the program, printing it)
+and `longjmp` (one leaving a call C++ made into Volt). Clang's own helpers for 128-bit arithmetic
+and thread locals (`__udivti3`, `__emutls_get_address`, ...) are allowed with the memory functions.
+The libraries an import names aren't loaded (loading one runs its code); their symbols come from
+what the process already has.
 
 The std a script sees is the other half: a std directory with only some modules in it is a smaller
 std, and `""` is none, so a script has only its own code and the host's functions. A sandbox's
@@ -245,10 +256,11 @@ rustc --edition 2021 main.rs -L target/debug -l voltvm
   wrappers) is compiled into a library the VM loads with the script, linked with the libraries the
   imports name. In a sandbox it's LLVM bitcode clang writes ([above](#sandboxes)), and C++ modules
   can't be imported (a module's interface is native code).
-- A panic in a script (a failed bounds check, an overflow in a debug VM, `@panic`) ends the
-  process, as it would in a Volt program.
+- A panic in a script (a failed bounds check, an overflow in a debug VM, `@panic`) ends the process,
+  as it would in a Volt program.
 - A script's code stays until it's loaded again or its VM is freed; a script that others use can't
-  be replaced, so a new version of it goes in a new VM. Two scripts' `export fn`s can't share a name.
+  be replaced, so a new version of it goes in a new VM. Two scripts' `export fn`s can't share a
+  name.
 - Each load has its own copy of std's globals: std is compiled into every script, so a global of std
   one script sets isn't the one another script reads.
 - A load's C and C++ build under `/tmp/voltvm-*` is removed once the library is loaded, and a C++

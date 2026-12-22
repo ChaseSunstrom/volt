@@ -43,13 +43,14 @@ under qemu.
   points the exception vectors (`VBAR_EL1`) at entries that each go to `volt_fault`. On a Cortex-M4,
   `riscv64-none` and `aarch64-none` it turns the FPU on.
 - **std**, in Volt. Printing, `box`, `vec`, `map`, `string` and the other collections, `std::math`
-  (as [`std::math::portable`](/volt-bootstrap/std/math-functions/#in-volt-stdmathportable)), and panics all
+  (as [`std::math::portable`](/volt/std/math-functions/#in-volt-stdmathportable)), and panics all
   work. Memory comes from a heap between two addresses the linker script gives. What
   needs an OS (files, threads, sockets, the clock, the process's arguments) isn't there: calling it
   fails to link, naming the function.
-- **What LLVM's code calls**: `memcpy`, `memset` and the like, 64-bit division (and on a Cortex-M0,
-  which has no divide instruction, 32-bit division and 64-bit shifts and multiplies: `std::softint`),
-  and floating point where the core has no unit for it, written in Volt too (`std/bare.volt`).
+- **What LLVM's code calls**: `memcpy`, `memset` and the like, 64-bit and 128-bit division (and on a
+  Cortex-M0, which has no divide instruction, 32-bit division and 64-bit shifts and multiplies:
+  `std::softint`), and floating point where the core has no unit for it, written in Volt too
+  (`std/bare.volt`).
   Floating point without hardware is `std::softfloat`: integer code that rounds exactly as IEEE 754
   hardware does (a test compares it with the CPU, bit for bit, on millions of values). It covers `f32`
   and `f64` on `riscv32-none`, `thumbv6m-none` and `thumbv7m-none`, and `f64` on `thumbv7em-none`,
@@ -62,12 +63,13 @@ doesn't define, and every function in it is either the compiler's own (the start
 compiled Volt function) or one that std or the program defines under a C name (`memcpy`,
 `__adddf3`, `to_console` and the like, each written in Volt).
 
-Printing a float with a precision (`{:.3}`, `{:.5e}`) works out its exact digits on the stack, about 2
-KB while it runs (about 5 KB in a debug build for a Cortex-M0), and reading one (`parse_float`, a JSON
-number) about 1 KB; leave room for that in the stack the linker script sets aside. Reading floats also
-brings an 11 KB table of powers of ten into flash; a program that never parses one doesn't have it.
-Tables like that stay out of RAM: a `val` global whose value is a constant is read-only data, in
-flash; a `var` takes RAM.
+Printing a float with a precision (`{:.3}`, `{:.5e}`) works out its exact digits on the stack, about
+2 KB while it runs (about 5 KB in a debug build for a Cortex-M0), and reading one (`parse_float`, a
+JSON number) about 1 KB; leave room for that in the stack the linker script sets aside. Printing an
+`f128`, with a precision or without, takes about 7 KB; a program that prints none doesn't have that
+code. Reading floats also brings an 11 KB table of powers of ten into flash; a program that never
+parses one doesn't have it. Tables like that stay out of RAM: a `val` global whose value is a
+constant is read-only data, in flash; a `var` takes RAM.
 
 ## The board
 
@@ -142,7 +144,7 @@ SysTick's control register).
 `--link-script` says where memory is. It must put the start code where the CPU begins (on RISC-V and
 `aarch64-none`, the `.text.volt_start` section at the reset or load address; on a Cortex-M,
 `.vector_table` at the start of flash, with `.vector_table.irq`, the program's device interrupts,
-right after it: `KEEP(*(.vector_table)) KEEP(*(.vector_table.irq))`) and define the symbols the start code and the heap read:
+right after it) and define the symbols the start code and the heap read:
 
 | Symbol | Is |
 | --- | --- |
@@ -153,14 +155,44 @@ right after it: `KEEP(*(.vector_table)) KEEP(*(.vector_table.irq))`) and define 
 | `__init_array_start`, `__init_array_end` | the constructors to run before `main` |
 | `__heap_start`, `__heap_end` | the memory `box`, `vec` and the rest allocate from |
 
+Leave the script out, or a symbol out of it, and `ld.lld` lists what's missing (`undefined symbol:
+__data_load`). This is the whole of one for a Cortex-M3 with flash at 0 and RAM at `0x20000000`,
+which keeps the top 8 KB of RAM for the stack. For another Cortex-M, change the two `MEMORY` lines
+and that size:
+
+```text
+/* the LM3S6965: 256K of flash at 0, where the vector table must start, and 64K of RAM at 0x20000000.
+   .data lives in RAM but is loaded into flash, and the start code copies it over. */
+MEMORY {
+  FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 256K
+  RAM (rwx) : ORIGIN = 0x20000000, LENGTH = 64K
+}
+SECTIONS {
+  .vector_table : { KEEP(*(.vector_table)) KEEP(*(.vector_table.irq)) } > FLASH
+  .text : { *(.text .text.*) } > FLASH
+  .rodata : { *(.rodata .rodata.*) } > FLASH
+  .ARM.exidx : { *(.ARM.exidx .ARM.exidx.*) } > FLASH
+  .init_array : { __init_array_start = .; KEEP(*(.init_array .init_array.*)) __init_array_end = .; } > FLASH
+  .data : ALIGN(4) { __data_start = .; *(.data .data.*) . = ALIGN(4); __data_end = .; } > RAM AT > FLASH
+  __data_load = LOADADDR(.data);
+  .bss (NOLOAD) : ALIGN(4) { __bss_start = .; *(.bss .bss.* COMMON) . = ALIGN(4); __bss_end = .; } > RAM
+  . = ALIGN(16);
+  __heap_start = .;
+  __stack_top = ORIGIN(RAM) + LENGTH(RAM);
+  __heap_end = __stack_top - 0x4000;
+}
+```
+
+On RISC-V and `aarch64-none`, where everything is loaded into RAM, the
+[examples](#examples)' `virt.ld` is the one to start from.
+
 ## Examples
 
-[examples/bare-metal](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/bare-metal)
+[examples/bare-metal](https://github.com/ChaseSunstrom/volt/tree/main/examples/bare-metal)
 has blinky for four boards qemu emulates: its RISC-V `virt` board, its AArch64 `virt` board, the
 LM3S6965 (a Cortex-M3) and the BBC micro:bit (an nRF51822, a Cortex-M0 with 16 KB of RAM), and on
-the two Cortex-M boards an interrupts program that handles PendSV, SVCall, SysTick (through its own `volt_fault`) and a
-device interrupt.
-Each has its `board.volt`, its linker script and a `run.sh` that builds it and runs it under qemu.
+the two Cortex-M boards an interrupts program that handles PendSV, SVCall, SysTick (through its own
+`volt_fault`) and a device interrupt. Each has its `board.volt`, its linker script and a `run.sh` that builds it and runs it under qemu.
 The test suite runs each, in debug and release builds, with the C compiler set to `false`.
 
 ## Not yet

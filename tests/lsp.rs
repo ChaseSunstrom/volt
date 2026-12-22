@@ -151,6 +151,30 @@ impl Server {
         }
     }
 
+    /// a server that's been initialized
+    fn ready() -> Server {
+        let mut s = Server::start();
+        s.request("initialize", &format!("{{\"processId\":null,\"rootUri\":\"{}\",\"capabilities\":{{}}}}", file_uri(&s.dir)));
+        s.notify("initialized", "{}");
+        s
+    }
+
+    fn open(&mut self, uri: &str, text: &str) {
+        self.notify("textDocument/didOpen", &format!("{{\"textDocument\":{{\"uri\":\"{uri}\",\"languageId\":\"volt\",\"version\":1,\"text\":{}}}}}", js(text)));
+    }
+
+    /// the document at uri is text now
+    fn change(&mut self, uri: &str, text: &str) {
+        self.notify("textDocument/didChange", &format!("{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":2}},\"contentChanges\":[{{\"text\":{}}}]}}", js(text)));
+    }
+
+    /// method asked at the ^^ in marked, whose text (without it) the document at uri gets first
+    fn typed(&mut self, uri: &str, method: &str, marked: &str) -> String {
+        let (text, pos) = cursor(marked);
+        self.change(uri, &text);
+        self.request(method, &at(uri, &pos))
+    }
+
     fn notify(&mut self, method: &str, params: &str) {
         self.send(&format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{params}}}"));
     }
@@ -184,11 +208,39 @@ fn js(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
             c => o.push(c),
         }
     }
     o.push('"');
     o
+}
+
+/// marked without its ^^, and where that was as an LSP position (UTF-16 columns)
+fn cursor(marked: &str) -> (String, String) {
+    let i = marked.find("^^").unwrap_or_else(|| panic!("no ^^ in {marked}"));
+    let before = &marked[..i];
+    let line = before.matches('\n').count();
+    let col = before[before.rfind('\n').map_or(0, |n| n + 1)..].encode_utf16().count();
+    (format!("{before}{}", &marked[i + 2..]), format!("{{\"line\":{line},\"character\":{col}}}"))
+}
+
+/// a request's params: a position in a document
+fn at(uri: &str, pos: &str) -> String {
+    format!("{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{pos}}}")
+}
+
+/// where the only `what` in text is, as an LSP range
+fn range_of(text: &str, what: &str) -> String {
+    assert_eq!(text.matches(what).count(), 1, "{what} in {text}");
+    let end = text.replacen(what, &format!("{what}^^"), 1);
+    format!("{{\"start\":{},\"end\":{}}}", cursor(&text.replacen(what, &format!("^^{what}"), 1)).1, cursor(&end).1)
+}
+
+/// the labels of a completion's items
+fn labels(completion: &str) -> Vec<&str> {
+    completion.split("\"label\":\"").skip(1).map(|x| x.split('"').next().unwrap()).collect()
 }
 
 #[test]
@@ -588,7 +640,7 @@ fn builtins_and_std_files() {
     // a document whose first version doesn't parse (opened mid-edit): the items that parsed are
     // checked, for hover, and only the parse error is reported. (Its URI is file_uri's, as the
     // others': file:// + the path as Windows spells it, backslashes, is no URI, and the server went
-    // quiet on it there: T-0673)
+    // quiet on it there)
     let curi = file_uri(s.dir.join("c.volt"));
     let cdoc = format!("{{\"uri\":\"{curi}\"}}");
     let cat = |line: u32, ch: u32| format!("{{\"textDocument\":{cdoc},\"position\":{{\"line\":{line},\"character\":{ch}}}}}");
@@ -994,4 +1046,339 @@ fn generic_body_members() {
         assert!(s.skipped.iter().any(|m| m.contains("window/showMessage") && m.contains(&format!("'{name}' is also used as a member"))), "rename {name} doesn't warn: {:?}", s.skipped);
     }
     let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+/// what a C header declares has its `use` as its place: that isn't a name to rename, nor one the
+/// cursor is on, and std's names aren't a program's to rename
+#[test]
+fn c_names_are_not_renamed() {
+    let mut s = Server::ready();
+    let uri = file_uri(s.dir.join("c.volt"));
+    let src = "use { \"string.h\" } as c;\n\nfn main() -> void {\n    val n = c::strlen(\"abc\");\n    val m = c::strlen(\"de\") + n;\n}\n";
+    s.open(&uri, src);
+    let d = s.diagnostics_for(&uri);
+    assert!(!d.contains("\"severity\":1"), "{d}");
+    for col in [10, 21] {
+        let pos = format!("{{\"line\":0,\"character\":{col}}}");
+        let h = s.request("textDocument/hover", &at(&uri, &pos));
+        assert!(h.contains("\"result\":null"), "hover on the use line shows one of the header's fns: {h}");
+    }
+    let pos = "{\"line\":3,\"character\":17}";
+    let h = s.request("textDocument/hover", &at(&uri, pos));
+    assert!(h.contains("strlen"), "hover strlen: {h}");
+    let r = s.request("textDocument/prepareRename", &at(&uri, pos));
+    assert!(r.contains("\"error\"") && r.contains("'strlen' isn't declared in Volt source"), "prepareRename strlen: {r}");
+    let r = s.request("textDocument/rename", &format!("{},\"newName\":\"length\"}}", at(&uri, pos).trim_end_matches('}').to_string() + "}"));
+    assert!(r.contains("\"error\"") && !r.contains("newText"), "rename strlen: {r}");
+    let h = s.request("textDocument/documentHighlight", &at(&uri, pos));
+    assert_eq!(start_lines(&h), [3, 4], "highlights of strlen: {h}");
+    let r = s.request("textDocument/references", &format!("{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{pos},\"context\":{{\"includeDeclaration\":true}}}}"));
+    assert_eq!(start_lines(&r), [3, 4], "references of strlen: {r}");
+}
+
+/// a package's open files are checked as the editor has them, saved or not: an edit to one shows in
+/// the others, and a rename's edits fit all of them. Closing one leaves what's on disk
+#[test]
+fn unsaved_files_count() {
+    let mut s = Server::ready();
+    let dir = s.dir.join("pkg dir");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("bolt.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n").unwrap();
+    let main = "fn main() -> void {\n    val n: i32 = helper();\n}\n";
+    let util = "fn helper() -> i32 {\n    return 1;\n}\n";
+    std::fs::write(dir.join("src/main.volt"), main).unwrap();
+    std::fs::write(dir.join("src/util.volt"), util).unwrap();
+    // (an editor escapes the space; a location comes back as the client wrote the file)
+    let (muri, uuri) = (file_uri(dir.join("src/main.volt")).replace(' ', "%20"), file_uri(dir.join("src/util.volt")).replace(' ', "%20"));
+    s.open(&muri, main);
+    assert!(s.diagnostics_for(&muri).contains("\"diagnostics\":[]"));
+    s.open(&uuri, util);
+    assert!(s.diagnostics_for(&uuri).contains("\"diagnostics\":[]"));
+
+    // helper moves down and returns something else, unsaved
+    let edited = "// two\n// lines\nfn helper() -> bool {\n    return true;\n}\n";
+    s.change(&uuri, edited);
+    let d = s.diagnostics_for(&muri);
+    assert!(d.contains("expected i32, found bool"), "main.volt after an edit to util.volt: {d}");
+    let r = s.request("textDocument/definition", &at(&muri, "{\"line\":1,\"character\":19}"));
+    assert!(r.contains(&uuri) && r.contains(&range_of(edited, "helper")), "definition of helper: {r}");
+    let rename = format!("{{\"textDocument\":{{\"uri\":\"{muri}\"}},\"position\":{{\"line\":1,\"character\":19}},\"newName\":\"ready\"}}");
+    let r = s.request("textDocument/rename", &rename);
+    assert!(r.contains(&format!("\"{uuri}\":[{{\"range\":{}", range_of(edited, "helper"))) && r.contains(&range_of(main, "helper")), "rename helper: {r}");
+
+    // while util.volt doesn't parse, a rename could miss uses there: it says why it won't. main.volt
+    // keeps what it had (the error shows where it is)
+    s.change(&uuri, &format!("{edited}fn x( {{\n"));
+    let r = s.request("textDocument/rename", &rename);
+    assert!(r.contains("\"error\"") && r.contains("util.volt has errors that stop it parsing"), "rename while util.volt doesn't parse: {r}");
+
+    // closed: the file on disk, with the old helper
+    s.notify("textDocument/didClose", &format!("{{\"textDocument\":{{\"uri\":\"{uuri}\"}}}}"));
+    let mut d = s.diagnostics_for(&muri);
+    while !d.contains("\"diagnostics\":[]") {
+        d = s.diagnostics_for(&muri);
+    }
+
+    // a file changed outside the editor counts once the client says so
+    std::fs::write(dir.join("src/util.volt"), edited).unwrap();
+    s.notify("workspace/didChangeWatchedFiles", &format!("{{\"changes\":[{{\"uri\":\"{uuri}\",\"type\":2}}]}}"));
+    let d = s.diagnostics_for(&muri);
+    assert!(d.contains("expected i32, found bool"), "main.volt after util.volt changed on disk: {d}");
+}
+
+/// ranged edits (textDocumentSync 2), several in one change: each in the text the one before left, in
+/// UTF-16 columns, in a file with CRLF line ends
+#[test]
+fn ranged_edits() {
+    let mut s = Server::ready();
+    let uri = file_uri(s.dir.join("edits.volt"));
+    let text = "// \u{1F600} caf\u{e9}\r\nfn main() -> void {\r\n    val s = \"\u{1F600}\"; val x: i32 = 1;\r\n}\r\n";
+    s.open(&uri, text);
+    assert!(s.diagnostics_for(&uri).contains("\"diagnostics\":[]"));
+    let line = text.lines().nth(2).unwrap();
+    let col = |what: &str| line[..line.find(what).unwrap()].encode_utf16().count();
+    // 1 becomes "no" (past the emoji), then a line is added above, then the x: i32 that moved with it
+    // becomes x: bool
+    let edits = format!(
+        "[{{\"range\":{{\"start\":{{\"line\":2,\"character\":{one}}},\"end\":{{\"line\":2,\"character\":{}}}}},\"text\":\"\\\"no\\\"\"}},{{\"range\":{{\"start\":{{\"line\":1,\"character\":0}},\"end\":{{\"line\":1,\"character\":0}}}},\"text\":\"// new\\r\\n\"}},{{\"range\":{{\"start\":{{\"line\":3,\"character\":{ty}}},\"end\":{{\"line\":3,\"character\":{}}}}},\"text\":\"bool\"}}]",
+        col("1;") + 1,
+        col("i32") + 3,
+        one = col("1;"),
+        ty = col("i32")
+    );
+    s.notify("textDocument/didChange", &format!("{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":2}},\"contentChanges\":{edits}}}"));
+    let d = s.diagnostics_for(&uri);
+    let start = col("1;") + 1;
+    assert!(d.contains("expected bool, found str") && d.contains(&format!("\"start\":{{\"line\":3,\"character\":{start}}},\"end\":{{\"line\":3,\"character\":{}}}", start + 4)), "after three edits: {d}");
+    // one at the very end, where the text has no line end
+    s.notify("textDocument/didChange", &format!("{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":3}},\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":5,\"character\":0}},\"end\":{{\"line\":5,\"character\":0}}}},\"text\":\"fn last() -> void {{}}\"}}]}}"));
+    let r = s.request("textDocument/documentSymbol", &doc_param(&format!("{{\"uri\":\"{uri}\"}}")));
+    assert!(r.contains("\"last\"") && r.contains("\"start\":{\"line\":5,\"character\":3}"), "symbols after an edit at the end: {r}");
+}
+
+/// while the text doesn't parse, what was checked still answers, where it is now: the lines below an
+/// edit moved with it. The outline and the folds are of what does parse
+#[test]
+fn half_typed_text() {
+    let mut s = Server::ready();
+    let uri = file_uri(s.dir.join("typing.volt"));
+    let text = "fn early() -> i32 {\n    return 1;\n}\n\nfn later() -> i32 {\n    return early();\n}\n\nfn main() -> void {\n    val n = later();\n}\n";
+    s.open(&uri, text);
+    let _ = s.diagnostics_for(&uri);
+    let typing = text.replace("\nfn later", "\nfn typing( {\n    val s = \"half\n\nfn later");
+    s.change(&uri, &typing);
+    let d = s.diagnostics_for(&uri);
+    assert!(d.contains("\"severity\":1"), "{d}");
+    let h = s.request("textDocument/hover", &at(&uri, &cursor(&typing.replace("later();", "la^^ter();")).1));
+    assert!(h.contains("fn later() -> i32"), "hover below an edit that doesn't parse: {h}");
+    let r = s.request("textDocument/definition", &at(&uri, &cursor(&typing.replace("later();", "la^^ter();")).1));
+    assert!(r.contains(&range_of(&typing.replace("later();", ""), "later")), "definition below it: {r}");
+    let r = s.request("textDocument/documentSymbol", &doc_param(&format!("{{\"uri\":\"{uri}\"}}")));
+    for name in ["early", "later", "main"] {
+        assert!(r.contains(&format!("\"name\":\"{name}\"")), "the outline lost {name}: {r}");
+    }
+    let f = s.request("textDocument/foldingRange", &doc_param(&format!("{{\"uri\":\"{uri}\"}}")));
+    assert!(f.contains("\"startLine\":0,\"endLine\":1"), "folds while a string is open: {f}");
+}
+
+/// what isn't a request the server can answer: it says so, or skips it, and goes on
+#[test]
+fn protocol_errors() {
+    let mut s = Server::start();
+    let hover = at("file:///none.volt", "{\"line\":0,\"character\":0}");
+    let r = s.request("textDocument/hover", &hover);
+    assert!(r.contains("-32002"), "a request before initialize: {r}");
+    s.request("initialize", "{\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}");
+    s.notify("initialized", "{}");
+    // it asks to hear of files changed outside the editor; the client's answer is no request
+    let m = s.recv();
+    assert!(m.contains("client/registerCapability") && m.contains("**/*.volt") && m.contains("bolt.lock"), "{m}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":\"volt-files\",\"result\":null}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"meth");
+    let m = s.recv();
+    assert!(m.contains("-32700") && m.contains("\"id\":null"), "a body that isn't JSON: {m}");
+    s.send("[1]");
+    let m = s.recv();
+    assert!(m.contains("-32600"), "a body that isn't an object: {m}");
+    // a header without a length has no body; its names are in any case
+    s.input.write_all(b"X-Other: 1\r\n\r\n").unwrap();
+    let m = s.recv();
+    assert!(m.contains("-32700"), "a header without a length: {m}");
+    s.input.write_all(b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length:46\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"nope/nope\"}").unwrap();
+    let m = s.recv();
+    assert!(m.contains("\"id\":99") && m.contains("-32601"), "a lower-case header: {m}");
+    let r = s.request("textDocument/hover", &hover);
+    assert!(r.contains("\"result\":null"), "hover in a file that isn't open: {r}");
+    // canceled, or about text that changes in the next message: not worked out
+    let uri = file_uri(s.dir.join("busy.volt"));
+    s.open(&uri, "fn main() -> void {}\n");
+    let _ = s.diagnostics_for(&uri);
+    let frame = |m: String| format!("Content-Length: {}\r\n\r\n{m}", m.len());
+    let changed = |v: u32| frame(format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":{v}}},\"contentChanges\":[{{\"text\":\"fn main() -> void {{}}\\n// {v}\\n\"}}]}}}}"));
+    let ask = |id: u32| frame(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/semanticTokens/full\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}}}}}}"));
+    let all = [changed(2), ask(201), changed(3), ask(202), frame("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":202}}".into())].concat();
+    s.input.write_all(all.as_bytes()).unwrap();
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        let m = s.recv();
+        if m.contains("\"id\":20") {
+            got.push(m);
+        }
+    }
+    assert!(got[0].contains("\"id\":201") && got[0].contains("-32801"), "a request the text changed under: {got:?}");
+    assert!(got[1].contains("\"id\":202") && got[1].contains("-32800"), "a canceled request: {got:?}");
+    let r = s.request("shutdown", "null");
+    assert!(r.contains("\"result\":null"), "{r}");
+    let r = s.request("textDocument/hover", &hover);
+    assert!(r.contains("-32600"), "a request after shutdown: {r}");
+    // a length past what a usize holds is a message that never ends, not a crash
+    s.input.write_all(b"Content-Length: 99999999999999999999999\r\n\r\n{}").unwrap();
+    drop(s.input);
+    assert!(s.child.wait().unwrap().success());
+}
+
+const TYPING: &str = "use std::io;
+use std::vec;
+
+struct point {
+    x: i32;
+    y: i32;
+}
+
+struct line {
+    from: point;
+    to: point*;
+}
+
+attach fn origin(static this: point) -> point {
+    return { x: 0, y: 0 };
+}
+
+attach fn norm(this: point&, k: i32) -> line {
+    return { from: *this, to: null };
+}
+
+// makes a point
+fn make(ch: u8, x: i32) -> point {
+    return { x: x, y: 0 };
+}
+
+fn other() -> i32 {
+    val hidden = 1;
+    val p = 7;
+    return hidden + p;
+}
+
+fn main() -> void {
+    val p = point::origin();
+    val l: line = { from: p, to: null };
+    var ps: std::vec<point> = {};
+    val pair: (a: i32, b: point) = (1, p);
+    val maybe: point? = p;
+    HERE
+}
+";
+
+/// completion after a chain: a call's result, an element, through a pointer, a tuple's field; after
+/// a type's ::, its static fns; the locals of the fn the cursor is in; nothing in a comment or a string
+#[test]
+fn completion_follows_the_text() {
+    let mut s = Server::ready();
+    let uri = file_uri(s.dir.join("typing.volt"));
+    s.open(&uri, &TYPING.replace("HERE", ""));
+    let d = s.diagnostics_for(&uri);
+    assert!(!d.contains("\"severity\":1"), "{d}");
+    let mut after = |code: &str| {
+        let r = s.typed(&uri, "textDocument/completion", &TYPING.replace("HERE", &format!("{code}^^")));
+        labels(&r).iter().map(|x| x.to_string()).collect::<Vec<_>>()
+    };
+    let has = |got: &[String], want: &[&str], not: &[&str], code: &str| {
+        for w in want {
+            assert!(got.iter().any(|g| g == w), "completion after `{code}` lacks {w}: {got:?}");
+        }
+        for w in not {
+            assert!(!got.iter().any(|g| g == w), "completion after `{code}` has {w}: {got:?}");
+        }
+    };
+    for code in ["p.", "(p).", "l.from.", "l.to->", "ps.items()[0].", "ps[0].", "p.norm(1).from.", "make(')', 2).", "point::origin().", "pair.b.", "(*l.to).", "maybe.value.", "p.no", "val s = \"p.\"; p."] {
+        has(&after(code), &["x", "y", "norm"], &["origin", "from", "return"], code);
+    }
+    has(&after("p.norm(1)."), &["from", "to"], &["x"], "p.norm(1).");
+    has(&after("pair."), &["a", "b"], &["x"], "pair.");
+    has(&after("ps."), &["len", "push"], &["x"], "ps.");
+    has(&after("maybe."), &["value", "none", "x"], &["from"], "maybe.");
+    has(&after("if (maybe) { maybe.y; maybe."), &["x"], &["from"], "maybe.");
+    has(&after("\"s\"."), &[], &["return"], "\"s\".");
+    has(&after("point::"), &["origin"], &["norm", "x"], "point::");
+    has(&after(""), &["p", "l", "make", "return"], &["hidden"], "");
+    // (a block's own locals end with it, a binding with the block that follows)
+    let scoped = "for (q&) in ps.items() { val inner = q.x; } val (one, two) = (l, p); if (p.x > 0) { val deep = two; }";
+    s.change(&uri, &TYPING.replace("HERE", scoped));
+    let d = s.diagnostics_for(&uri);
+    assert!(!d.contains("\"severity\":1"), "{d}");
+    let r = s.typed(&uri, "textDocument/completion", &TYPING.replace("HERE", &format!("{scoped} ^^")));
+    has(&labels(&r).iter().map(|x| x.to_string()).collect::<Vec<_>>(), &["one", "two", "p"], &["q", "inner", "deep"], "");
+    let mut after = |code: &str| {
+        let r = s.typed(&uri, "textDocument/completion", &TYPING.replace("HERE", &format!("{code}^^")));
+        labels(&r).iter().map(|x| x.to_string()).collect::<Vec<_>>()
+    };
+    has(&after("std::println(\"{p."), &["x"], &["return"], "std::println(\"{p.");
+    has(&after("std::println(\"{"), &["p", "l"], &["return"], "std::println(\"{");
+    has(&after("/* http://x */ p."), &["x"], &["return"], "/* http://x */ p.");
+    for code in ["// p.", "// see ", "/* p.", "val s = \"p.", "val s = \"see "] {
+        assert!(after(code).is_empty(), "completion in `{code}`");
+    }
+}
+
+/// a build file (bolt.toml's [build]) has the bolt package, as when bolt runs it
+#[test]
+fn build_files() {
+    let mut s = Server::ready();
+    std::fs::write(s.dir.join("bolt.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[build]\nfiles = [\"build.volt\"]\n").unwrap();
+    let uri = file_uri(s.dir.join("build.volt"));
+    s.open(&uri, "fn main() -> void {\n    bolt::link_c(\"m\");\n}\n");
+    let d = s.diagnostics_for(&uri);
+    assert!(d.contains("\"diagnostics\":[]"), "a build file: {d}");
+    let other = file_uri(s.dir.join("other.volt"));
+    s.open(&other, "fn main() -> void {\n    bolt::link_c(\"m\");\n}\n");
+    let d = s.diagnostics_for(&other);
+    assert!(d.contains("\"severity\":1"), "a file that isn't one: {d}");
+}
+
+/// signature help: which argument the cursor is in, whatever the ones before it hold; a static fn's,
+/// a method's; each with its doc comment
+#[test]
+fn signatures_follow_the_text() {
+    let mut s = Server::ready();
+    let uri = file_uri(s.dir.join("typing.volt"));
+    s.open(&uri, &TYPING.replace("HERE", ""));
+    let _ = s.diagnostics_for(&uri);
+    let mut help = |code: &str| s.typed(&uri, "textDocument/signatureHelp", &TYPING.replace("HERE", &format!("{code}^^")));
+    for (code, sig, arg) in [
+        ("make(", "fn make(ch: u8, x: i32) -> point", 0),
+        ("make('(', ", "fn make(ch: u8, x: i32) -> point", 1),
+        ("make(0 /* ) , */, ", "fn make(ch: u8, x: i32) -> point", 1),
+        ("make(@cast<u8>(p.norm(1, 2)), ", "fn make(ch: u8, x: i32) -> point", 1),
+        ("p.norm(", "attach fn norm(this: point&, k: i32) -> line", 1),
+        ("ps[0].norm(", "attach fn norm(this: point&, k: i32) -> line", 1),
+        ("val vs: std::vec<std::vec<i32>> = {}; make(vs.at(0).at(0), ", "fn make(ch: u8, x: i32) -> point", 1),
+        ("make(1, 2).norm(", "attach fn norm(this: point&, k: i32) -> line", 1),
+    ] {
+        let r = help(code);
+        assert!(r.contains(sig) && r.contains(&format!("\"activeParameter\":{arg}")), "signature help after `{code}`: {r}");
+    }
+    let r = help("make(");
+    assert!(r.contains("\"value\":\"makes a point"), "make's doc comment: {r}");
+    let r = help("point::origin(");
+    assert!(r.contains("fn origin(static this: point) -> point"), "signature help of a static fn: {r}");
+    // a call's own ones, not those of a method named like it
+    let r = help("std::math::max(");
+    assert!(r.contains("fn max(a: T, b: T) -> T") && !r.contains("(this"), "signature help of std::math::max: {r}");
+    // past the last parameter none is marked
+    let r = help("make(1, 2, ");
+    assert!(r.contains("\"activeParameter\":2"), "signature help past the end: {r}");
+    for code in ["make(1, 2); ", "make(1 /* ", "} fn make("] {
+        let r = help(code);
+        assert!(r.contains("\"result\":null"), "signature help after `{code}`: {r}");
+    }
 }

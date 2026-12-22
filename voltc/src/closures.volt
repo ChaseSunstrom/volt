@@ -150,6 +150,11 @@ attach fn closure_expr(this: checker&, cl: closure&, want: u32?, span: span) -> 
         }
         put(&gps, move gp);
     }
+    for (p&) in cl.params.items() {
+        if (p.fallback) {
+            return fails(p.fallback.span, "a closure's parameter can't have a default: every call gives all its arguments");
+        }
+    }
     var want_ps: std::vec<u32>? = null;
     var want_r: u32 = VOID;
     if (want) {

@@ -9,7 +9,7 @@ sidebar:
 
 `val` declares a name whose value can't change: it can't be reassigned, and nothing changes it
 through a reference either
-([references to a val](/volt-bootstrap/guide/references/#references-to-a-val)). `var` declares one
+([references to a val](/volt/guide/references/#references-to-a-val)). `var` declares one
 that can. The type comes from the value, or is written after a colon. A `var` declared without a
 value starts at zero.
 
@@ -30,33 +30,12 @@ fn main() -> void {
 
 Function parameters are `val`s too; `fn f(var x: i32)` gives the function its own mutable copy.
 
-## Integers of any width
+A name is ASCII letters, digits and `_`, and lives until the end of the block it's declared in. A
+later declaration may use the same name, in an inner block or in the same one, with another type if
+you like: from there on the name means the new variable.
 
-Besides the standard sizes, an integer can have any width from 1 to 128 bits: `u3`, `i7`, `u24`,
-`u48`, `i100`. Each is held in the next standard size up (`@sizeof(u24)` is 4, `@sizeof(i100)` is
-16) and computes as its width says: a literal out of range is an error, a debug build stops the
-program when `+`, `-` or `*` overflows the width (`integer overflow`) and a release build wraps
-there, `+%`, `-%` and `*%` always wrap at it, and a cast truncates or extends to it. A narrower one
-widens to a wider one as the standard integers do, and printing, comparing, hashing and `@typeinfo`
-(`@typeinfo(u24).short_name` is `"u24"`) all work. Zig's own `u3` or `u24` comes in as exactly that (see
-[Volt calls Zig](/volt-bootstrap/interop/rust-and-zig/#volt-calls-zig)). Nothing here needs std, and
-each operation costs one extra instruction or two to wrap the value to its width.
-
-```volt
-use std::io;
-
-fn main() -> void {
-    val c: u24 = 16777215;
-    val b: i7 = -64;
-    std::println("{} {} {}", c +% 1, b -% 1, @cast<u3>(13));
-    std::println("{} {}", @sizeof(u24), @sizeof(u48));
-}
-// expect: 0 63 5
-// expect: 4 8
-```
-
-A C function or a binding that calls an `export fn` taking one passes its storage size; a value out
-of the width's range stops the program at the call (`argument 'x' is out of u24's range`).
+Comments are `// to the end of the line` and `/* between these */` (which don't nest). The `//`
+comment right above a declaration is its documentation: editors show it, and `voltc doc` prints it.
 
 ## Types
 
@@ -73,21 +52,58 @@ of the width's range stops the program at the call (`argument 'x' is out of u24'
 | `T[N]`, `T[]` | an array; `T[]` takes its length from the initializer |
 | `T[..]` | a slice: a view into an array (pointer and length) |
 | `(A, B)` | a tuple |
-| `T?` | an [optional](/volt-bootstrap/guide/errors/#optionals) |
-| `E!T` | an [error union](/volt-bootstrap/guide/errors/) |
-| `T&`, `T*` | a [reference and a pointer](/volt-bootstrap/guide/references/) |
-| `fn(A) -> R` | a [function value](/volt-bootstrap/guide/closures/) |
-| `type` | a type, as a value at [compile time](/volt-bootstrap/guide/comptime/#types-as-values) |
+| `T?` | an [optional](/volt/guide/errors/#optionals) |
+| `E!T` | an [error union](/volt/guide/errors/) |
+| `T&`, `T*` | a [reference and a pointer](/volt/guide/references/) |
+| `fn(A) -> R` | a [function value](/volt/guide/closures/) |
+| `type` | a type, as a value at [compile time](/volt/guide/comptime/#types-as-values) |
+
+### Integers of any width
+
+Besides the standard sizes, an integer can have any width from 1 to 128 bits: `u3`, `i7`, `u24`,
+`u48`, `i100`. It works like the standard ones, at its own width:
+
+- A literal out of its range is an error. `+`, `-` and `*` that overflow it stop a debug build
+  (`integer overflow`) and wrap at it in a release build; `+%`, `-%` and `*%` always wrap at it.
+- A narrower one converts to a wider one by itself, and `@cast` truncates or extends to the width.
+- It prints, compares and [hashes](/volt/std/collections/#comparing-values-eq-cmp-and-hash), and
+  `@typeinfo(u24).short_name` is `"u24"`.
+
+Each is held in the next standard size up (`@sizeof(u24)` is 4, `@sizeof(i100)` is 16), and an
+operation costs an extra instruction or two to wrap the value to its width.
+
+```volt
+use std::io;
+
+fn main() -> void {
+    val c: u24 = 16777215;
+    val b: i7 = -64;
+    std::println("{} {} {}", c +% 1, b -% 1, @cast<u3>(13));
+    std::println("{} {}", @sizeof(u24), @sizeof(u48));
+}
+// expect: 0 63 5
+// expect: 4 8
+```
+
+Zig has the same integers, so its `u3` or `u24` comes in as exactly that (see
+[Volt calls Zig](/volt/interop/rust-and-zig/#volt-calls-zig)). C hasn't: C code that calls an
+`export fn` taking one passes the storage size, and a value out of the width's range stops the
+program at the call (`argument 'x' is out of u24's range`).
+
+### f128
 
 `f128` is IEEE binary128. Most CPUs have no instructions for it, so its arithmetic is calls to
-soft-float routines: the C runtime's (libgcc's or compiler-rt's), and where there is none with them
-(aarch64 macOS, bare metal and WebAssembly) Volt's own `std::softfloat`, exported under the same
-names. `%` is always
-`std::softfloat`'s: the exact remainder, as C's `fmod` gives it, on every target.
+soft-float routines: the C runtime's (libgcc's or compiler-rt's), or Volt's own `std::softfloat`
+where the C runtime has none (macOS, Windows on arm64) or there's no C runtime (bare metal and
+WebAssembly). `%` is `std::softfloat`'s on every target: the exact remainder, as C's `fmod` gives it.
 
 An `f128` constant has all of binary128's precision. A literal like `0.1` is read straight to the
 nearest binary128, not through an `f64`, and `val THIRD: f128 = 1.0 / 3.0;` is folded at compile
 time in binary128, rounding each step as the same operation at run time would.
+
+The other floats' constants are folded in their own type too: with `val X: f32 = 0.1;`, `X as f64` is
+`0.10000000149011612` at compile time as at run time. A literal, whole or not, is rounded once,
+straight to the type it's used as.
 
 ### Type aliases
 
@@ -114,7 +130,7 @@ fn main() -> void {
 // expect: 3.5 1
 ```
 
-An alias can't be defined in terms of itself (`type a = b; type b = a;` is an error).
+An alias can't be defined in terms of itself (using `a` after `type a = b; type b = a;` is an error).
 
 ## Literals
 
@@ -175,42 +191,44 @@ fn main() -> void {
 
 The arithmetic, comparison, logical and bitwise operators are C's. What's different:
 
-- Integer overflow **panics** in debug builds and wraps in `--release` builds (dividing by zero
-  panics in debug builds too: see [Safety](/volt-bootstrap/guide/safety/)). `+%`, `-%` and `*%`
+- Integer overflow **panics** in debug builds and wraps in `--release` builds. `+%`, `-%` and `*%`
   always wrap, for hashes and checksums; on two literals they wrap in the type the value gets
   (`val b: u8 = 134 *% 115;` is 50).
-- A shift by at least the type's width (`x >> 64` on a `u64`) panics in debug builds; `--release`
-  builds shift by the amount modulo the width.
+- Dividing by zero, and shifting by at least the type's width (`x >> 64` on a `u64`), panic in debug
+  builds too. `--release` builds shift by the amount modulo the width (see
+  [Safety](/volt/guide/safety/)).
 - `x++` and `x--` are statements, not expressions.
 - `&`, `|` and `^` bind tighter than comparisons: `x & 1 == 1` is `(x & 1) == 1`, not C's
-  `x & (1 == 1)`. `as` binds tighter than arithmetic: `n as i64 * 2` converts `n`, then
-  multiplies.
-- A value converts by itself where nothing can be lost: an integer to a wider one of the same
-  signedness (`u32` to `u64`, `i8` to `i32`), an unsigned one to a wider signed one (`u32` to
-  `i64`), `usize` and `u64` either way on a 64-bit target (and `isize` and `i64`), `u32` and
-  `usize` either way on a 32-bit one (`usize` is as wide as a pointer),
-  an integer to a float that holds all its values (`i32` or `u32` to `f64`, `u16` to `f32`), and
-  a float to a wider one (`f32` to `f64`). So `xs.len` passes as a `u64`, and `n * 1.5` with an
-  `i32` `n` is an `f64`.
-- `x as T` converts only when nothing can be lost (widening an integer or a float, a `bool` to an
-  integer, `T&` to `T*` or `void*`; any integer to a float, rounding when it must, and a plain enum
-  to an integer); anything else is a compile error.
-  `@cast<T>(x)` converts anything to anything, unchecked: narrowing (`u64` to `u32`) and changing
-  sign take it.
-- `a ?? b` is the value of optional `a`, or `b` when it's null.
-- `==` and `!=` on a struct (or an enum with payloads) call its `eq(other)`: one it attaches, like
-  `std::string`'s (`attach operator ==` is another way to write it), or a
-  [derived](/volt-bootstrap/guide/comptime/#derive) one. A type without one can't be compared.
-  Structs and enums get the other operators the same way: see
-  [Operators](/volt-bootstrap/guide/structs/#operators). `eq` takes one side by reference, so both sides can't be temporaries
-  (`make() == make()`: store one in a variable first). Arrays, tuples and slices don't take `==`;
-  a slice's `eq(&other)` compares it element by element.
+  `x & (1 == 1)`.
+- `a ?? b` is the value of [optional](/volt/guide/errors/#optionals) `a`, or `b` when it's null.
 - `a..b` and `a..=b` are ranges (exclusive and inclusive).
 - Operands and arguments are evaluated left to right. `place = value` evaluates the value first,
   then the place; `place += value` evaluates the place first, since it reads it.
 - A statement that only computes a value (`x + 1;`, `a == b;`) is an error, since it does nothing.
   When it looks like a missing `=`, the message says so: `x + 1;` suggests `+=`, `a == b;`
   suggests `=`.
+
+### Converting numbers
+
+A number converts **by itself** where nothing can be lost:
+
+- an integer to a wider one of the same sign (`u32` to `u64`, `i8` to `i32`), and an unsigned one to
+  a wider signed one (`u32` to `i64`);
+- `usize` to and from the unsigned integer as wide as a pointer (`u64` on a 64-bit target, `u32` on a
+  32-bit one), and `isize` to and from the signed one;
+- an integer to a float that holds all its values (`i32` or `u32` to `f64`, `u16` to `f32`), and a
+  float to a wider one (`f32` to `f64`).
+
+So `xs.len` passes as a `u64`, and `n * 1.5` with an `i32` `n` is an `f64`.
+
+**`x as T`** asks for a conversion that is still safe: those above, any integer to any float
+(rounding when it must), a `bool` or a plain enum to an integer, and `T&` to `T*` or `void*`.
+Anything else is a compile error. `as` binds tighter than arithmetic: `n as i64 * 2` converts `n`,
+then multiplies.
+
+**`@cast<T>(x)`** converts anything to anything, unchecked. Narrowing (`u64` to `u32`), changing sign
+and turning a float into an integer take it, and so does making a plain enum of its number (an enum or
+a `bool` converts to any number type as its number).
 
 ```volt
 use std::io;
@@ -225,10 +243,21 @@ fn main() -> void {
 // expect: 200 44 true
 ```
 
+### Comparing structs, arrays and text
+
+`==` and `!=` on a struct (or an enum with payloads) call its `eq(other)`: one it attaches, like
+`std::string`'s, or a [derived](/volt/guide/comptime/#derive) one. A type without one can't be
+compared. `eq` takes one side by reference, so both sides can't be temporaries (`make() == make()`:
+store one in a variable first). Structs and enums get the other operators the same way: see
+[Operators](/volt/guide/structs/#operators).
+
+`str`s compare by their bytes. Arrays, tuples and other slices don't take `==`; a slice's
+`eq(&other)` compares it element by element.
+
 ## Control flow
 
 `if` and `while` take a `bool` in parentheses (or an optional or a pointer, which they check for
-null and [narrow](/volt-bootstrap/guide/errors/#narrowing)), and their bodies always have braces (an
+null and [narrow](/volt/guide/errors/#narrowing)), and their bodies always have braces (an
 `if` without them is a value, below).
 
 ```volt
@@ -251,13 +280,13 @@ fn main() -> void {
 ```
 
 `if (val v = e)` and `while (val x = e)` bind the value of an optional or an error union when it
-has one; see [Binding in if and while](/volt-bootstrap/guide/errors/#binding-in-if-and-while).
+has one; see [Binding in if and while](/volt/guide/errors/#binding-in-if-and-while).
 
 ### if as a value
 
 Without braces, `if (c) a else b` is an expression: its value is `a` when `c` holds, else `b`. The
 `else` is required, `else if` chains, and the arms are expressions, as a
-[match](/volt-bootstrap/guide/enums-match/#match)'s are; they take their type from where the value goes.
+[match](/volt/guide/enums-match/#match)'s are; they take their type from where the value goes.
 A condition narrows an optional in the arm as it does in a statement `if`, and the binding forms work
 too. An arm can also leave (`else return 0`), or be a block that leaves (`else { ...; return; }`).
 
@@ -311,9 +340,10 @@ fn main() -> void {
 
 A type that attaches `next(this: T&) -> X?` is an iterator: `for` calls `next` until it returns
 `null`, binding each value. `next` can return a pointer, `X*`, instead: each element then binds as
-an `X&`, so the loop can change what it points at, and collections iterate without copying. An iterator in a `var` is advanced by the loop; a `val` one is copied
-first, and a temporary (like `m.iter()`) lives until the loop ends. The index, labels, `break`, `continue` and accumulators
-work as they do for arrays.
+an `X&`, so the loop can change what it points at, and collections iterate without copying. An
+iterator in a `var` is advanced by the loop; a `val` one is copied first, and a temporary (like
+`m.iter()`) lives until the loop ends. The index works as it does for arrays, and so do the labels,
+`break` values and accumulators below.
 
 ```volt
 use std::io;
@@ -375,8 +405,10 @@ fn main() -> void {
 // expect: 00 10 11 20 21 22 | 8 positive
 ```
 
-A `for` can also build a value: after the iterable, `[ var name: T = start ]` declares an
-accumulator, and the loop's value is what it holds at the end.
+### for as a value
+
+A `for` can build a value: after the iterable, `[ var name: T = start ]` declares an accumulator, and
+the loop's value is what it holds at the end.
 
 ```volt
 use std::io;

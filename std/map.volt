@@ -1,7 +1,7 @@
 // std::map: a hash map with open addressing. Keys need `hash(this: K&) -> u64` and eq (std::compare).
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
-// FNV-1a hashes for the built-in key types; a key type K needs `hash(this: K&) -> u64` and eq
+// text's hash (FNV-1a); a key type K of your own needs `hash(this: K&) -> u64` and eq
 public attach fn hash(this: str&) -> u64 {
     var h: u64 = 14695981039346656037;
     for (b) in *this {
@@ -9,18 +9,52 @@ public attach fn hash(this: str&) -> u64 {
     }
     return h;
 }
-// integers: their bits spread by map_mix
-public attach fn hash(this: i32&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: i64&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: u32&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: u64&) -> u64 { return std::map_mix(*this); }
-public attach fn hash(this: usize&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: u8&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: i8&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: i16&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: u16&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: isize&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: bool&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
+
+// integers of any width, bools, pointers (the address) and enums whose variants hold nothing: their
+// bits spread by map_mix. Tuples and fixed arrays: their elements' hashes, combined
+<K: type>
+public attach fn hash(this: K&) -> u64 {
+    comptime match (@typeinfo(K).kind) {
+        .INT(k) => {
+            comptime if (k.1 > 64) {
+                val x = @cast<u128>(*this);
+                return std::map_mix(std::map_mix(@cast<u64>(x >> 64)) ^ @cast<u64>(x));
+            } else {
+                return std::map_mix(@cast<u64>(*this));
+            }
+        },
+        .BOOL => { return std::map_mix(@cast<u64>(*this)); },
+        .POINTER(p) => { return std::map_mix(@cast<u64>(@cast<usize>(*this))); },
+        .TUPLE(ts) => {
+            var h: u64 = 14695981039346656037;
+            comptime for (t, i) in ts {
+                h = (h ^ (&@field(this, i)).hash()) *% 1099511628211;
+            }
+            return h;
+        },
+        .ARRAY(a) => {
+            var h: u64 = 14695981039346656037;
+            for (i) in 0..a.1 {
+                h = (h ^ (&(*this)[i]).hash()) *% 1099511628211;
+            }
+            return h;
+        },
+        .ENUM(e) => {
+            comptime for (v) in e.1 {
+                comptime if (v.payload != null) {
+                    @compile_error(@typeinfo(K).short_name + " has no hash: its variants hold values, so put @derive(eq, hash) on it, or attach hash(this: " + @typeinfo(K).short_name + "&) -> u64 and eq");
+                }
+            }
+            return std::map_mix(@cast<u64>(@discriminant(this)));
+        },
+        .FLOAT(b) => {
+            @compile_error(@typeinfo(K).short_name + " has no hash: 0.0 == -0.0 though their bits differ, and a NaN equals nothing, itself included, so it can't be found again; hash an integer made from it (its bits, or it rounded)");
+        },
+        default => {
+            @compile_error(@typeinfo(K).short_name + " has no hash: attach hash(this: " + @typeinfo(K).short_name + "&) -> u64 (and eq), or put @derive(eq, hash) on it");
+        },
+    }
+}
 
 // spreads the bits of an integer key (splitmix64's finalizer)
 public fn map_mix(x: u64) -> u64 {
@@ -75,7 +109,7 @@ attach fn slot(this: std::map<K, V, A>&, key: K&, h: u64) -> usize {
     var i = @cast<usize>(h) & mask;
     loop {
         val s = state[i];
-        if (s == 0 || (s == tag && slots[i].key.eq(key))) {
+        if (s == 0 || (s == tag && (&slots[i].key).eq(key))) {
             return i;
         }
         i = (i + 1) & mask;
@@ -86,6 +120,9 @@ attach fn slot(this: std::map<K, V, A>&, key: K&, h: u64) -> usize {
 <K: type, V: type, A: std::mem::allocator>
 @attributes([@invalidates])
 public attach fn reserve(this: std::map<K, V, A>&, n: usize) -> std::mem::mem_error!void {
+    if (n > (@cast<usize>(0) -% 1) / 8) {
+        return std::mem::mem_error::OUT_OF_MEMORY; // the counting below would wrap around
+    }
     if (n * 4 <= this.cap * 3) {
         return;
     }
@@ -152,7 +189,7 @@ public attach fn put(this: std::map<K, V, A>&, key: K, value: V) -> void {
     if ((this.len + 1) * 4 > this.cap * 3) {
         this.grow();
     }
-    val h = key.hash();
+    val h = (&key).hash();
     val i = this.slot(&key, h);
     val state = @slice(this.state, this.cap);
     if (state[i] != 0) {
@@ -174,7 +211,7 @@ public attach fn get_or_put(this: std::map<K, V, A>&, key: K, value: V) -> V& {
     if ((this.len + 1) * 4 > this.cap * 3) {
         this.grow();
     }
-    val h = key.hash();
+    val h = (&key).hash();
     val i = this.slot(&key, h);
     val state = @slice(this.state, this.cap);
     val at = &(@slice(this.slots, this.cap)[i]);
@@ -219,7 +256,7 @@ public attach fn remove(this: std::map<K, V, A>&, key: K) -> V? {
     if (this.cap == 0) {
         return null;
     }
-    val i = this.slot(&key, key.hash());
+    val i = this.slot(&key, (&key).hash());
     val state = @slice(this.state, this.cap);
     if (state[i] == 0) {
         return null;
@@ -234,7 +271,7 @@ public attach fn remove(this: std::map<K, V, A>&, key: K) -> V? {
     var gap = i;
     var j = (i + 1) & mask;
     while (state[j] != 0) {
-        val home = @cast<usize>(slots[j].key.hash()) & mask;
+        val home = @cast<usize>((&slots[j].key).hash()) & mask;
         if (((j -% home) & mask) >= ((j -% gap) & mask)) {
             state[gap] = state[j];
             @write(&slots[gap], @read(&slots[j]));
@@ -271,44 +308,63 @@ public struct entry {
     value: V&;
 }
 
-// walks a map's entries in no particular order; changing the map while walking isn't allowed
+// walks a map's entries in no particular order; changing the map while walking isn't allowed.
+// It goes over the slots 64 at a time, and from one 64 to one far away (map_stride): slot by slot, the
+// keys would come in the order of their hashes, and another map filled from them (with fewer slots, or
+// with keys of its own) would get them all in one stretch, which every put then walks to its end
 <K: type, V: type>
 public struct map_iter {
     slots: std::map_slot<K, V>*;
     state: u8*;
     cap: usize;
     i: usize = 0; // the next slot to look at
+    end: usize;   // the end of the 64 it's in
+    left: usize;  // the 64s to look at after this one
 }
+
+// from one 64 slots to the next 64 to look at, going around at the end. An odd number of 64s, so every
+// 64 has its turn before one comes again; and this one because the 64s looked at so far lie evenly
+// over the slots of a map of any size: for each k, its low k bits are a fraction of 2^k that no fraction
+// with a small denominator is close to
+val map_stride: u64 = 2490266779 * 64;
 
 // for (e) in m.iter(): each entry, with e.value a reference into the map
 <K: type, V: type, A: std::mem::allocator>
 public attach fn iter(this: std::map<K, V, A>&) -> std::map_iter<K, V> {
-    return { slots: this.slots, state: this.state, cap: this.cap };
+    if (this.cap <= 64) {
+        return { slots: this.slots, state: this.state, cap: this.cap, end: this.cap, left: 0 };
+    }
+    return { slots: this.slots, state: this.state, cap: this.cap, end: 64, left: this.cap / 64 - 1 };
 }
 
 // the next full slot's entry
 <K: type, V: type>
 public attach fn next(this: std::map_iter<K, V>&) -> std::entry<K, V>? {
-    while (this.i < this.cap) {
-        val i = this.i;
-        this.i += 1;
-        if (@slice(this.state, this.cap)[i] != 0) {
-            val at = &(@slice(this.slots, this.cap)[i]);
-            return { key: &at.key, value: &at.value };
+    loop {
+        while (this.i < this.end) {
+            val i = this.i;
+            this.i += 1;
+            if (@slice(this.state, this.cap)[i] != 0) {
+                val at = &(@slice(this.slots, this.cap)[i]);
+                return { key: &at.key, value: &at.value };
+            }
         }
+        if (this.left == 0) {
+            return null;
+        }
+        this.left -= 1;
+        this.i = ((this.end - 64) +% @cast<usize>(std::map_stride)) & (this.cap - 1);
+        this.end = this.i + 64;
     }
-    return null;
 }
 
 // a deep copy: a new map holding a copy of every key and value
 <K: type, V: type, A: std::mem::allocator>
 public attach fn copy(this: std::map<K, V, A>&) -> std::map<K, V, A> {
     var out: std::map<K, V, A> = { allocator: copy this.allocator };
-    for (i) in 0..this.cap {
-        if (@slice(this.state, this.cap)[i] != 0) {
-            val at = &(@slice(this.slots, this.cap)[i]);
-            out.put(copy at.key, copy at.value);
-        }
+    out.reserve(this.len) catch @panic("out of memory");
+    for (e) in this.iter() {
+        out.put(copy *e.key, copy *e.value);
     }
     return out;
 }

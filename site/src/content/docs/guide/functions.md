@@ -55,7 +55,7 @@ fn main() -> void {
 
 A parameter of a type that owns something (a `std::string`, a `vec`) takes ownership of the
 argument: the caller's value moves in. Take a reference, `T&`, to borrow it instead. See
-[Ownership](/volt-bootstrap/guide/ownership/).
+[Ownership](/volt/guide/ownership/).
 
 ## Overloading
 
@@ -149,11 +149,11 @@ fn main() -> i32 {
 
 ## Methods and more
 
-- Functions attached to a type are methods: [Structs and methods](/volt-bootstrap/guide/structs/).
-- `<T: type>` functions are templates: [Templates](/volt-bootstrap/guide/templates/).
+- Functions attached to a type are methods: [Structs and methods](/volt/guide/structs/).
+- `<T: type>` functions are templates: [Templates](/volt/guide/templates/).
 - Function values and closures (a `fn` isn't declared inside another; a closure is):
-  [Closures](/volt-bootstrap/guide/closures/).
-- `comptime fn` runs while compiling: [Comptime](/volt-bootstrap/guide/comptime/).
-- `async fn` runs as a frame that can suspend: [Async](/volt-bootstrap/guide/async/).
-- `test "name" { ... }` blocks run under `--test`: [Tests](/volt-bootstrap/bolt/testing/#test-blocks).
-- `extern "C" fn` and `export fn` meet C: [C interop](/volt-bootstrap/interop/c/).
+  [Closures](/volt/guide/closures/).
+- `comptime fn` runs while compiling: [Comptime](/volt/guide/comptime/).
+- `async fn` runs as a frame that can suspend: [Async](/volt/guide/async/).
+- `test "name" { ... }` blocks run under `--test`: [Tests](/volt/bolt/testing/#test-blocks).
+- `extern "C" fn` and `export fn` meet C: [C interop](/volt/interop/c/).

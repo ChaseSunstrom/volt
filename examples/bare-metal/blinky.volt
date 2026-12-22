@@ -47,7 +47,13 @@ fn main() -> i32 {
     std::println("usize: {} {} map {} {}", @sizeof(usize) == @sizeof(u8*), (~@cast<usize>(0)) +% 1 == 0, squares.len, sum);
     // f128: no core has it in hardware, std::softfloat's quad routines do it
     val q = @cast<f128>(*count) / 3.0 + 0.5;
-    std::println("f128: {} {} {}", @cast<f64>(q * q), q > 1.0, @cast<i32>(q * 4.0));
+    std::println("f128: {} {} {}", q * q, q > 1.0, @cast<i32>(q * 4.0));
+    // f16 and 128-bit integers, whose conversions and divisions std does too
+    val h = @cast<f16>(*count) / 7.0;
+    val big = @cast<i128>(*count) << 90;
+    val wide = @cast<u128>(big);
+    std::println("f16: {} {}", h, @cast<u128>(h * -7.0));
+    std::println("i128: {} {} {} {}", big / 7, @cast<f64>(big), @cast<u128>(@cast<f32>(big)) == wide, @cast<f128>(~wide) > 0.0);
     // 0 when the vec and the box agree
     return @cast<i32>(blinks.len) - @cast<i32>(*count);
 }

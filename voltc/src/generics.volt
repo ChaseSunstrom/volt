@@ -338,7 +338,7 @@ attach fn garg_gval(this: checker&, g: garg&, kind: pkind, e: u32) -> compile_er
                     .INT(n, nt) => {
                         // a bool generic parameter passed on by name (sg<T, B> in a method's this):
                         // its binding is 1 or 0, as here (an int generic in a bool's place passes
-                        // too while bindings carry no type: T-0524)
+                        // too while bindings carry no type)
                         if (generic && (n == 0 || n == 1)) {
                             return gval::INT(n);
                         }
@@ -367,13 +367,16 @@ attach fn fn_gval(this: checker&, x: expr&, t: u32, e: u32) -> compile_error!gva
     }
 }
 
-// an env with the params bound so far (unbound ones are left out)
+// an env with the params bound so far (the others name nothing: a program's own struct T, or a val N,
+// isn't what an unbound T or N of std's stands for)
 attach fn partial_env(this: checker&, ns: u32, gps: std::vec<gparam>&, binds: std::vec<gval?>&) -> u32 {
     var e: env = { ns: ns };
     for (i) in 0..gps.len {
         val b = *binds.at(i);
         if (b) {
             put(&e.generics, { name: gps.at(i).name, g: b, ty: param_ty(gps.at(i)) });
+        } else {
+            put(&e.unbound, gps.at(i).name);
         }
     }
     return this.new_env(move e);
@@ -382,6 +385,7 @@ attach fn partial_env(this: checker&, ns: u32, gps: std::vec<gparam>&, binds: st
 // the type pat denotes with these bindings, or null if it names an unbound param or doesn't resolve
 attach fn resolve_partial(this: checker&, pat: ty&, gps: std::vec<gparam>&, binds: std::vec<gval?>&, ns: u32) -> u32? {
     val e = this.partial_env(ns, gps, binds);
+    this.env_at(e).probe = true;
     val t = this.resolve_type(pat, e) catch |x| { return null; };
     return t;
 }
@@ -679,6 +683,13 @@ attach fn infer(this: checker&, pat: ty&, actual: u32, gps: std::vec<gparam>&, b
                     aps = ps;
                     ar = r;
                 },
+                .CLOSURE(c) => {
+                    // a closure becomes the fn value; a generic one has no types of its own yet
+                    if (this.ci(c).gen == null) {
+                        aps = &this.ci(c).params;
+                        ar = this.ci(c).ret;
+                    }
+                },
                 default => {},
             }
             val ps = aps ?? return;
@@ -831,19 +842,23 @@ attach fn cpp_dyn_fits(this: checker&, d: u32, rv: tval?, static_ty: u32?) -> bo
     }
 }
 
-// the type static fn d is attached to, as its receiver names it ("T" when that's generic), for an
-// error saying to call it through its type (T-0631)
-attach fn static_owner(this: checker&, d: u32) -> std::string {
+// the type static fn d is attached to (null: d isn't one, or it's generic)
+attach fn static_of(this: checker&, d: u32) -> u32? {
     match (this.recv_of(d)) {
         .STATIC(pat) => {
-            val p = pat ?? return S("T");
+            val p = pat ?? return null;
             val gps = this.fn_generics(d);
             var binds = none_binds(gps.len);
-            val t = this.recv_pat_type(p, gps, &binds, this.decls.at(@cast<usize>(d)).ns) ?? return S("T");
-            return this.ty_name(t);
+            return this.recv_pat_type(p, gps, &binds, this.dl(d).ns);
         },
-        default => { return S("T"); },
+        default => { return null; },
     }
+}
+
+// that type as its receiver names it ("T" when it's generic), for an error saying to call it through its type
+attach fn static_owner(this: checker&, d: u32) -> std::string {
+    val t = this.static_of(d) ?? return S("T");
+    return this.ty_name(t);
 }
 
 // a receiver pattern's type; `this: T*` takes its receiver like `this: T&`
@@ -1416,6 +1431,13 @@ fn needs_context(e: expr&) -> bool {
     }
 }
 
+fn is_closure_lit(e: expr&) -> bool {
+    match (e.kind) {
+        .CLOSURE(c&) => { return true; },
+        default => { return false; },
+    }
+}
+
 // can decl d take n arguments (receiver not counted)?
 attach fn arity_fits(this: checker&, d: u32, n: usize) -> bool {
     val f = this.fn_decl_of(d) ?? return false;
@@ -1525,11 +1547,34 @@ attach fn blanket_positions(this: checker&, d: u32) -> i32 {
 // scores, the one with fewer blanket positions (more specific) wins.
 attach fn resolve_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
     // a C++ name Volt couldn't declare ahead (use cpp's @cpp_call), of this receiver's or type's
-    // class: clang works out this call
-    for (d&) in cands.items() {
-        if (this.cpp_call_attr(*d) != null && this.cpp_dyn_fits(*d, rv, static_ty)) {
-            return this.cpp_dyn_call(*d, name, rv, static_ty, explicit, args, want, span);
+    // class: clang works out this call. Not one the import's own Volt makes: that's of the overload
+    // it declared (a try_ form's)
+    if (cands.len > 1 && starts_with(this.files.at(@cast<usize>(span.file)).name, "<use cpp as ")) {
+        var declared: std::vec<u32> = {};
+        for (d&) in cands.items() {
+            if (this.cpp_call_attr(*d) == null) {
+                put(&declared, *d);
+            }
         }
+        if (declared.len > 0 && declared.len < cands.len) {
+            return this.resolve_call(name, &declared, rv, static_ty, explicit, args, want, span);
+        }
+    }
+    var per_use: u32? = null;
+    var dots = false; // (a C variadic one)
+    for (d&) in cands.items() {
+        val callee = this.cpp_call_attr(*d) ?? continue;
+        if (this.cpp_dyn_fits(*d, rv, static_ty)) {
+            per_use = per_use ?? *d;
+            dots = dots || cpp_variadic(callee) != null;
+        }
+    }
+    if (dots) {
+        return this.cpp_variadic_call(name, cands, rv, static_ty, explicit, args, want, span);
+    }
+    if (per_use) {
+        var pre: std::vec<tval?> = {};
+        return this.cpp_dyn_call(per_use, name, rv, static_ty, explicit, args, &pre, want, span);
     }
     // a call with no receiver: a method of the same name (use std::json makes json's attached
     // write reachable as std::write), or a static one (a C++ class's static f beside the free f
@@ -1548,7 +1593,7 @@ attach fn resolve_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tva
         }
     }
     // ...and with no plain function there, it doesn't call a type's static one (beside a method of
-    // that name or not): a static is called through its type, T::f() (T-0631)
+    // that name or not): a static is called through its type, T::f()
     if (cands.len > 0 && rv == null && static_ty == null) {
         var plain = false;
         var first_static: u32? = null;
@@ -1604,9 +1649,17 @@ attach fn resolve_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tva
     for (k) in 0..args.len {
         put(&wants, null);
     }
+    // (a closure literal may be wanted as a std::func, made from the literal itself, so with one only
+    // the methods of the receiver's type count)
+    var by_type = false;
+    if (rp) {
+        for (a&) in args.items() {
+            by_type = by_type || is_closure_lit(a);
+        }
+    }
     var fits: std::vec<u32> = {};
     for (d&) in cands.items() {
-        if (this.arity_fits(*d, args.len)) {
+        if (this.arity_fits(*d, args.len) && (!by_type || this.takes_this(*d, rcopy.ty))) {
             put(&fits, *d);
         }
     }
@@ -1765,7 +1818,7 @@ attach fn pick_call(this: checker&, name: str, cands: std::vec<u32>&, rp: tval*,
                 }
             }
             if (kept.len == 0 && reasons.len > 0) {
-                put(&kept, copy *reasons.at(0));
+                return this.no_method(span, r.ty, name); // (other types have one of this name)
             }
             reasons = move kept;
         }
@@ -1956,10 +2009,17 @@ attach fn emit_call(this: checker&, made: u32, a: adj, rv: tval?, pre: std::vec<
             continue;
         }
         val d = p.fallback ?? return fail(span, fmt("missing argument '{}'", S(p.name)));
+        for (f) in this.defaults.items() {
+            if (f.0 == inst && f.1 == j) {
+                return fail(span, fmt("the default of '{}' is a call that leaves it out again, without end", S(p.name)));
+            }
+        }
         // (@location() in a default is the call's place)
         val was = this.default_at;
         this.default_at = span;
+        put(&this.defaults, (inst, j));
         val v = this.in_env_expr_as(fenv, d, p.ty);
+        this.defaults.pop();
         this.default_at = was;
         put(&vals, try v);
     }
@@ -2019,6 +2079,17 @@ attach fn emit_call(this: checker&, made: u32, a: adj, rv: tval?, pre: std::vec<
     return this.lent_by(site_result(vnew(ac.ty, this.wrap_pre(move prefix, ac.c, ac.ty)), site), inst, lent);
 }
 
+// is a t called like a fn: a C fn pointer, a fn value, a closure, a std::func, or a reference to one?
+attach fn callable(this: checker&, t: u32) -> bool {
+    val v = this.t.ref_inner(t) ?? t;
+    match (*this.t.get(v)) {
+        .FN_PTR(ps, rt, va) => { return true; },
+        .FN_VAL(ps, rt) => { return true; },
+        .CLOSURE(c) => { return true; },
+        default => { return this.fn_holder(v) != null; },
+    }
+}
+
 // x.name(args): fn-typed field, trait-union dispatch, or an attached method
 attach fn method_call(this: checker&, r: tval, name: str, gargs: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
     if (name == "delete") {
@@ -2048,14 +2119,8 @@ attach fn method_call(this: checker&, r: tval, name: str, gargs: std::vec<garg>&
             val fs = try this.struct_fields(sid, span);
             for (f&) in fs.items() {
                 if (f.name == name) {
-                    // a field holding a fn (a C fn pointer, a fn value, a std::func) is called
-                    var callable = this.fn_holder(f.ty) != null;
-                    match (*this.t.get(f.ty)) {
-                        .FN_PTR(ps, rt, va) => { callable = true; },
-                        .FN_VAL(ps, rt) => { callable = true; },
-                        default => {},
-                    }
-                    if (callable) {
+                    // a field holding a fn (a C fn pointer, a fn value, a closure, a std::func) is called
+                    if (this.callable(f.ty)) {
                         val fv = try this.field(r, name, span);
                         return this.call_value(fv, args, span);
                     }
@@ -2068,14 +2133,7 @@ attach fn method_call(this: checker&, r: tval, name: str, gargs: std::vec<garg>&
             for (i) in 0..ts.len {
                 val n = *names.at(i);
                 if (idx == i || (n != null && (n ?? "") == name)) {
-                    var callable = this.fn_holder(*ts.at(i)) != null;
-                    match (*this.t.get(*ts.at(i))) {
-                        .FN_PTR(ps, rt, va) => { callable = true; },
-                        .FN_VAL(ps, rt) => { callable = true; },
-                        .CLOSURE(c) => { callable = true; },
-                        default => {},
-                    }
-                    if (callable) {
+                    if (this.callable(*ts.at(i))) {
                         val fv = try this.field(r, name, span);
                         return this.call_value(fv, args, span);
                     }

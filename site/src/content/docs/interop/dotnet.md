@@ -7,10 +7,13 @@ sidebar:
 
 ## Volt calls .NET
 
-C# sources and .NET assemblies are imported like a header. Nothing in the C# is written for Volt
-(no `[UnmanagedCallersOnly]`), and the Volt code has no runtime configs, start calls or function
+C# sources and .NET assemblies are imported like a header. Nothing in the C# is written for Volt (no
+`[UnmanagedCallersOnly]`), and the Volt code has no runtime configs, start calls or function
 pointers: bolt builds the sources with `dotnet build`, asks .NET what the assembly exports, and
 writes a C# shim and the Volt declarations that call it. .NET starts the first time it's called.
+
+It needs the .NET SDK: `$DOTNET`, else `$DOTNET_ROOT/dotnet`, else `dotnet` on the PATH. The program
+links its `libhostfxr` with an rpath, and an assembly's own dependencies are found next to it.
 
 ```volt ignore
 use std::io;
@@ -29,14 +32,14 @@ fn main() -> void {
 
 | .NET | Volt |
 | --- | --- |
-| a class, interface or static class | a handle: .NET's collector keeps the object while Volt holds it, and a copy refers to the same object |
+| a class, interface or static class | a handle: .NET's collector keeps the object while Volt holds it, and a copy refers to the same object; `is_null()` for a `null` one |
 | a struct whose fields are all public, settable numbers, `bool`s, enums or such structs | a Volt struct with those fields, passed by value |
 | any other struct | a handle |
 | `new T(...)` | `T::new(...)`, one per public constructor |
 | a public method | a method, or `T::F(...)` for a static one; overloads stay overloads |
 | a property or public field | `X()` and, when it can be set, `set_X(v)`; `T::X()` for a static one (constants too) |
 | an imported base class or interface `B` | `as_B()`: the same object, as a `B` |
-| an `enum` | a Volt enum with the same values |
+| an `enum` | a Volt enum with the same values (a `ulong` one's past `long.MaxValue` too); of two names for one value, the first |
 | `bool`, `sbyte`…`ulong`, `float`, `double` | the same; `char` is `u32` |
 | `string` | `str` in, `std::string` out (`null` is `""`) |
 | `T[]` of those and of `string` | `T[..]` in (what .NET changes in it comes back), `std::vec<T>` out |
@@ -48,20 +51,22 @@ fn main() -> void {
 | a generic method (`T Max<T>(T a, T b)`) or class (`Box<T>`) | a Volt generic: `Gen::Max<i32>(3, 9)`, `geo::Box<i32>::new(3)`; each instance the program uses is built, and one the C# compiler rejects (a type that doesn't meet a constraint) is an error at the call with its reason. A type argument is a number, `std::string` or one of the import's types |
 
 An exception stops the program with its type and message, as a Volt panic does (.NET declares no
-exceptions to make an error of). What the table doesn't cover is left out — a `ref` of text or of
-an enum, a generic method in a generic class, a delegate with `ref` or `out` parameters, a
-multi-dimensional array — listed in a comment of the generated declarations (`VOLT_SHOW_IMPORT=1
-voltc check main.volt` prints them). There each Volt fn has the declaration it calls above it, in C#'s
-spelling (`// .NET: public double Norm()`), which an editor's hover shows. bolt needs the .NET SDK:
-`$DOTNET`, else `$DOTNET_ROOT/dotnet`, else `dotnet` on the PATH; the program links its `libhostfxr`
-with an rpath, and an assembly's own dependencies are found next to it.
+exceptions to make an error of).
+
+What the table doesn't cover is left out: a `ref` of text or of an enum, a generic method in a
+generic class, a delegate with `ref` or `out` parameters, a multi-dimensional array, a pointer or a
+`Span`, a type or member whose types are in an assembly that isn't there. So is anything whose glue
+the C# compiler rejects (an `[Obsolete]` error, a class with `required` members), with its reason.
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with those in a
+comment. There each Volt fn has the declaration it calls above it, in C#'s spelling
+(`// .NET: public double Norm()`), which an editor's hover shows.
 
 ## The interop/dotnet package
 
 The `interop/dotnet` package (in the repository) starts the .NET runtime inside a Volt program
-through hostfxr, the library `dotnet` itself uses, for calls made by hand. Its build file finds the install that
-`dotnet --list-runtimes` reports (`$DOTNET_ROOT/dotnet` when that's set) and links `libhostfxr`
-with an rpath to it.
+through hostfxr, the library `dotnet` itself uses, for calls made by hand. Its build file finds the
+install that `dotnet --list-runtimes` reports (`$DOTNET_ROOT/dotnet` when that's set) and links
+`libhostfxr` with an rpath to it.
 
 ```toml
 # bolt.toml
@@ -146,17 +151,17 @@ any number of assemblies.
 ## C# calls Volt
 
 A Volt library that lists `csharp` among its bindings gets one C# file from `bolt build`
-(`target/debug/bindings/NAME.cs`), for .NET 7 or later (.NET 8 when a struct holds an array of
-text or of structs, which C# gets as an inline array, and .NET 9 when a callback gives back a
-slice, a `Func` returning a `Span`). It has the structs and enums, a `Native`
-class of `[LibraryImport]` declarations, and on top of those the package's functions in a static
-class `Api` and a class per export struct.
+(`target/debug/bindings/NAME.cs`), for .NET 7 or later (.NET 8 when a struct holds an array of text
+or of structs, which C# gets as an inline array, and .NET 9 when a callback gives back a slice, a
+`Func` returning a `Span`). It has the structs and enums, a `Native` class of `[LibraryImport]`
+declarations, and on top of those the package's functions in a static class `Api` and a class per
+export struct.
 
 The examples here use `greet`, the library every client in
-[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt)
+[examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt)
 calls: `export fn add(a: i64, b: i64) -> i64`, `export fn hello(name: str) -> std::string`, and an
 `export struct tally` with `tally_new`, `tally_add` and `tally_name`. What `export` means, and what
-crosses as what, is in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+crosses as what, is in [They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ```toml
 # bolt.toml of the Volt library
@@ -194,28 +199,27 @@ back; enums are C# enums. A number by reference (`n: i32*`, `x: f64&`) is a poin
 
 ### Every shape
 
-C# takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape) C does:
+C# takes [every shape](/volt/interop/other-languages/#every-shape) C does:
 
-- **Owned values as parameters.** Text (`std::string`) is a `string`, which Volt copies. A handle
-  by value is given to the fn: the class lets its handle go (`Release()` does that by hand), and
-  Volt deletes it. One lent to a call that hasn't returned can't be disposed of or given away
-  until it does (a callback trying throws `InvalidOperationException`), nor lent and given in one
-  call.
+- **Owned values as parameters.** Text (`std::string`) is a `string`, which Volt copies. A handle by
+  value is given to the fn: the class lets its handle go (`Release()` does that by hand), and Volt
+  deletes it. One lent to a call that hasn't returned can't be disposed of or given away until it
+  does (a callback trying throws `InvalidOperationException`), nor lent and given in one call.
 - **Traits.** A Volt trait is an interface to implement. A fn taking `s: shape&` lends Volt the
   object for the call; one taking `s: shape` gives it, and Volt calls `Dispose()` on it (when it's
   `IDisposable`) once it's done. A Volt value of the trait comes back as a `volt_shape`, which
   implements the interface and frees Volt's value on `Dispose()` (or in its finalizer).
-- **Callbacks taking and giving text, handles and errors.** Text is a `string` both ways, a
-  handle is its class (one Volt lends is a class that never frees it), and an `E!T` callback
-  returns its `T` or throws: `VoltException.For(code)` makes the exception for one of the error
-  set's codes. Any other exception comes out of the call that took the callback.
-- **Lists, and text and handles in slices and optionals.** A `std::vec<T>` comes back as a
-  `List<T>` (of `string`s, or of the classes, each the caller's). As a parameter it takes any
-  `IEnumerable<T>`, and so does a slice of text or of an export struct (lent for the call; a
-  list's handles are given). An optional text or handle is a `string?` or a nullable class, and an
-  optional in a slice converts from `T?`.
-- **Closures given back.** A fn returning `fn(A) -> R` gives a `closureN` with `Invoke`, which
-  frees Volt's closure on `Dispose()` (or in its finalizer).
+- **Callbacks taking and giving text, handles and errors.** Text is a `string` both ways, a handle
+  is its class (one Volt lends is a class that never frees it), and an `E!T` callback returns its
+  `T` or throws: `VoltException.For(code)` makes the exception for one of the error set's codes. Any
+  other exception comes out of the call that took the callback.
+- **Lists, and text and handles in slices and optionals.** A `std::vec<T>` comes back as a `List<T>`
+  (of `string`s, or of the classes, each the caller's). As a parameter it takes any
+  `IEnumerable<T>`, and so does a slice of text or of an export struct (lent for the call; a list's
+  handles are given). An optional text or handle is a `string?` or a nullable class, and an optional
+  in a slice converts from `T?`.
+- **Closures given back.** A fn returning `fn(A) -> R` gives a `closureN` with `Invoke`, which frees
+  Volt's closure on `Dispose()` (or in its finalizer).
 
 With a library like the one there (a `shape` trait, `describe(s: shape&)`, `grow_twice(s: shape)`,
 `shout`, `greeter` and `owners`):
@@ -241,6 +245,5 @@ using var ann = account.open("ann");
 var names = Api.owners(new[] { ann });                // a List<string>: ann
 ```
 
-A method of an interface that throws doesn't unwind into Volt: the exception is kept, the
-method gives Volt an empty value, and the call that lent or gave the object throws it when it
-returns.
+A method of an interface that throws doesn't unwind into Volt: the exception is kept, the method
+gives Volt an empty value, and the call that lent or gave the object throws it when it returns.

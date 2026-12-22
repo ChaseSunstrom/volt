@@ -89,16 +89,19 @@ members = ["crates/*"]
 | `kind` | `"volt"` (the default: a `.a` for Volt programs), `"shared"` (`libNAME.so`, `libNAME.dylib` on macOS, `NAME.dll` on Windows), `"static"` (`libNAME.a`) |
 | `bindings` | languages to write bindings for: `c`, `cpp`, `rust`, `zig`, `python`, `pyi` (its type stubs), `csharp`, `java`, `go`, `lua`, `dart`, `swift`, `kotlin`, `ruby`, `node` (a Node-API addon's C, `NAME_node.c`), `js` (its loader), `ts` (its types, `NAME.d.ts`), `json` (the model). With a `shared` kind, bolt also compiles the Node addon (`NAME.node`) and the Lua and Ruby modules (`lua/NAME.so`, `ruby/NAME.so`; `ruby/NAME.bundle` on macOS) when their headers are installed, and writes Swift's module map (`CNAME/module.modulemap`) and Kotlin/Native's cinterop definition (`NAME.def`) |
 
-See [Other languages](/volt-bootstrap/interop/other-languages/).
+See [Other languages](/volt/interop/other-languages/).
 
 ## Dependencies
+
+`[dependencies]` and `[dev-dependencies]` (for tests, examples and benchmarks) map each package's name
+to where it is:
 
 | Key | |
 | --- | --- |
 | `path` | a local package |
 | `git` | a git repository, with at most one of `rev`, `branch`, `tag` |
 | `version` | a requirement the dependency's version must meet: `0.2` (same as `^0.2`), `~1.4`, `=1.0.3`, `>=1.2, <2`, `1.*` |
-| `optional` | only included when a feature turns it on (`dep:NAME`) |
+| `optional` | only included when a feature turns it on (`dep:NAME`); not for dev-dependencies |
 | `features` | the dependency's features to turn on |
 | `default-features` | `false` to leave its default features off |
 
@@ -117,11 +120,12 @@ reads features with `@cfg("feature", "NAME")`.
 | `inherits` | the profile it starts from (required for a new profile) |
 | `optimize` | `--release`: optimized, without the overflow and double-free checks (the rest trap) |
 | `leak-check` | `--leak-check` |
-| `backend` | `"c"` or `"llvm"`; left out, voltc's default: LLVM on x86-64 and aarch64 (but Windows), C elsewhere ([backends](/volt-bootstrap/voltc/backends/)) |
+| `backend` | `"c"` or `"llvm"`; left out, voltc's default: LLVM on x86-64 and aarch64, C elsewhere ([backends](/volt/voltc/backends/)) |
 | `cc-flags` | extra flags for the C compiler |
 
 The built-in profiles are `dev` (target/debug), `release`, `test` (like dev) and `bench` (like
-release). In a workspace, only the root's profiles count.
+release). In a workspace, only the root's profiles count. See
+[Profiles](/volt/bolt/workspaces/#profiles).
 
 ## [std]
 
@@ -131,17 +135,20 @@ release). In a workspace, only the root's profiles count.
 | `none` | `true`: build without std |
 | `prebuilt` | `false`: compile std with the program instead of into its own `.a` |
 
+Packages built together have to agree on it.
+
 ## [build]
 
-`files` lists [build files](/volt-bootstrap/bolt/build-files/), run before building.
+`files` lists [build files](/volt/bolt/build-files/), run before building.
 
 ## [foreign]
 
 Each key names a library in another language, `{ rust = "crate dir" }`, `{ zig = "file.zig" }` or
-`{ go = "module dir" }`.
-bolt builds it into a static library, writes its C API to `NAME.h` and links it into the package's
-programs, and the code imports it with `use { "NAME.h" } as NAME;`. See
-[Rust, Zig and Go](/volt-bootstrap/interop/rust-and-zig/).
+`{ go = "module dir" }`. bolt builds it into a static library, writes its C API to `NAME.h` and links
+it into the package's programs, and the code imports it with `use { "NAME.h" } as NAME;`. It's for
+code that has a C API of its own; ordinary Rust, Zig and Go need no entry here, as `use { "../geom" }
+as geom;` imports them directly. See
+[Rust, Zig and Go](/volt/interop/rust-and-zig/#go-and-c-apis-you-write-yourself).
 
 ## [workspace]
 
@@ -151,4 +158,4 @@ programs, and the code imports it with `use { "NAME.h" } as NAME;`. See
 | `exclude` | directories the globs shouldn't pick up |
 | `default-members` | what bolt works on at the root when neither `-p` nor `--workspace` is given (without it: the root's own package, else every member) |
 
-See [Workspaces](/volt-bootstrap/bolt/workspaces/).
+See [Workspaces](/volt/bolt/workspaces/).

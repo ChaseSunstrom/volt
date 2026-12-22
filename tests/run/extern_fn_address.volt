@@ -1,4 +1,4 @@
-// @cast<void*>(f) on a function's name is the C function's address (T-0140): it casts back to its
+// @cast<void*>(f) on a function's name is the C function's address: it casts back to its
 // extern "C" fn type, and C code given it (qsort's comparator) calls it directly
 use std::io;
 

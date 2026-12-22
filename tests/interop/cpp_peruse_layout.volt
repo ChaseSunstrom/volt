@@ -1,7 +1,7 @@
 // Volt types holding i64 and f64 (8-aligned on x86-64, 4-aligned in i386's C) mirrored for a C++
 // template: each mirror checks its size and alignment against the target's C layout of the type
 // (an @align(16) struct, an array member, and a tuple whose type name has quotes among them), and
-// one of i128, u128, f16, f128 and a vector, checked as the C compiler's own types (T-0688)
+// one of i128, u128, f16, f128 and a vector, checked as the C compiler's own types
 use std::io;
 use std::simd;
 use { "cpp_peruse_layout.hpp" } as cpp;

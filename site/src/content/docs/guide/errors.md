@@ -74,7 +74,7 @@ fn main() -> void {
 ```
 
 An error that reaches the end of `main` (`fn main() -> !void`) prints `error: NAME` and exits with 1
-(see [main](/volt-bootstrap/guide/functions/#main)), with its error return trace: where the error
+(see [main](/volt/guide/functions/#main)), with its error return trace: where the error
 came from (the place it was put in an error union, `return fs_error::NOT_FOUND`), then each `try`
 that passed it up, innermost first:
 
@@ -154,7 +154,7 @@ fn main() -> void {
 
 `defer` runs a statement when the scope ends, however it ends; `errdefer` only when it ends by
 returning an error. They run in reverse order. (Deleting owned values is automatic: see
-[Ownership](/volt-bootstrap/guide/ownership/). `defer` is for everything else.)
+[Ownership](/volt/guide/ownership/). `defer` is for everything else.)
 
 ```volt
 use std::io;
@@ -281,7 +281,7 @@ its value in place (`&x.value` is a reference to it). A condition is always a `b
 an optional is allowed (it means "has a value"), and so is a pointer ("isn't null").
 
 Pointers (`T*`) may be null too; `if (p)` and `p ?? x` turn one into a reference. See
-[References and pointers](/volt-bootstrap/guide/references/).
+[References and pointers](/volt/guide/references/).
 
 ## Binding in if and while
 

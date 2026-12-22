@@ -17,5 +17,5 @@ SECTIONS {
   . = ALIGN(16);
   __heap_start = .;
   __stack_top = ORIGIN(RAM) + LENGTH(RAM);
-  __heap_end = __stack_top - 0x2000; /* 8K of stack: a debug build formats a float in about 5K */
+  __heap_end = __stack_top - 0x2800; /* 10K of stack: a debug build formats an f64 in about 5K, an f128 in 7K */
 }

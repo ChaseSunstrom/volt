@@ -9,4 +9,4 @@ fn main() -> void {
     puts("a");
     other::puts(@cast<u8*>("b".ptr));
 }
-// error: C function 'volt_ext_puts' is declared twice
+// error: C function 'puts' is declared twice

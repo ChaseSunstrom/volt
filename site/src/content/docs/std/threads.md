@@ -7,9 +7,8 @@ sidebar:
 
 `std::thread` works the same way on Linux, macOS, FreeBSD and Windows. It contains no OS code
 itself. The runtime starts and joins the system's threads, and it sleeps and wakes on a memory
-word, which is a futex on Linux, ulock on macOS and `WaitOnAddress` on Windows (on FreeBSD a
-waiting thread yields instead of sleeping). The locks are built on that word, so a `mutex`
-allocates nothing.
+word, which is a futex on Linux, ulock on macOS, `_umtx_op` on FreeBSD and `WaitOnAddress` on
+Windows. The locks are built on that word, so a `mutex` allocates nothing.
 
 ## Spawning and joining
 
@@ -52,7 +51,7 @@ fn main() -> !void {
 system won't start another thread. Like `box`, it takes an optional allocator for the closure's
 memory: `spawn(f, my_allocator)`. Call `std::thread::yield_now()` to let other threads run.
 
-The closure must be [send](/volt-bootstrap/guide/traits/#send-and-sync): one capturing a raw
+The closure must be [send](/volt/guide/traits/#send-and-sync): one capturing a raw
 pointer, or a reference to something that isn't sync, warns where `spawn` is called. Capturing
 numbers, strings, std's containers and locks, or references to them is fine.
 

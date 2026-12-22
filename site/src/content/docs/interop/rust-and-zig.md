@@ -5,13 +5,21 @@ sidebar:
   order: 3
 ---
 
+Volt imports a Rust crate, a Zig file or a Go package with a `use` line, as it does a C header, and
+`bolt` (`voltc` runs it: `$BOLT`, else the one next to `voltc` or on `PATH`) builds a shim for the
+calls with that language's own toolchain. The other way, a Cargo or Zig project's build can build a
+Volt package: see [They use Volt](#they-use-volt).
+
+Runnable examples: Volt calling
+[Rust](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/rust) and
+[Zig](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/zig), and
+[Rust](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/rust),
+[Zig](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/zig) and
+[Go](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt/go) calling Volt.
+
 ## Volt calls Rust
 
-Runnable examples: [Volt calls Rust](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/rust) and [Zig](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/zig), and
-[Rust](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/rust), [Zig](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/zig) and [Go](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/calls-volt/go) calling Volt.
-
-One line imports a crate, as one imports a C header, and its public API is Volt functions and
-types:
+One line imports a crate, as one imports a C header, and its public API is Volt functions and types:
 
 ```volt ignore
 use std::io;
@@ -29,26 +37,31 @@ fn main() -> !void {
 
 The crate is plain Rust: `pub fn`, `pub struct`, `impl` blocks, `String`, `Vec`, `Option`, `Result`.
 Nothing in it is written for Volt, with no `extern "C"`, `#[no_mangle]` or `#[repr(C)]`. voltc runs
-`bolt import`, which reads the crate's public API as rustdoc sees it, builds a small shim crate with
-cargo, and gives voltc the Volt declarations. Being rustdoc's view, it has what macros make, the
-side of each `#[cfg]` that holds for the build, what `pub use` re-exports, by its public path
-(`pub use inner::helper as renamed;` is `renamed`; `pub use extra::*;` brings `extra`'s items in),
-and each `const`'s value as rustc works it out. An item under `#[cfg(doc)]`, which only
-documentation sees, is kept when the build has one of its name (rustc's expanded source of the
-crate says), so a documented stand-in brings in the item it documents. rustdoc writes this as
-JSON, which stable's rustdoc does with `RUSTC_BOOTSTRAP=1` (bolt sets it); with a toolchain whose
-rustdoc can't, bolt reads rustc's expanded source of the crate instead, which has what macros make
-and the side of each `#[cfg]` that holds but not what `pub use` re-exports (and, when rustc can't
-write that either, the source as written, which has none of those), and says so. It caches the
-result and redoes it when the crate changes. It works the same with `voltc run main.volt` and in a
-bolt package.
+`bolt import`, which reads the crate's public API, builds a small shim crate with cargo, and gives
+voltc the Volt declarations. It caches the result and redoes it when the crate changes. It works the
+same with `voltc run main.volt` and in a bolt package.
 
-The import names a directory with a `Cargo.toml`, or a single `.rs` file: `use { "stats.rs" } as
-stats;` makes that file a crate of its own (the files its `mod x;` lines name sit next to it), for
-code that has no Cargo project around it. `use rust { "geom" } as geom;` says the language outright
-(`use zig` and `use go` too). bolt reads `$CARGO` for cargo, else `cargo` on the PATH. Each Volt
-fn has the declaration it calls in a comment above it (`// Rust: pub fn mean(xs: &[f64]) -> f64`),
-which an editor's hover shows; Zig's and Go's do too.
+The import names a directory with a `Cargo.toml`, or a single `.rs` file:
+`use { "stats.rs" } as stats;` makes that file a crate of its own (the files its `mod x;` lines name
+sit next to it), for code that has no Cargo project around it. `use rust { "geom" } as geom;` says
+the language outright (`use zig` and `use go` too). bolt reads `$CARGO` for cargo, else `cargo` on
+the PATH. Each Volt fn has the declaration it calls in a comment above it
+(`// Rust: pub fn mean(xs: &[f64]) -> f64`), which an editor's hover shows; Zig's and Go's do too.
+
+Names are kept, but for those Volt can't write, in every language `use` imports: a Volt keyword gets
+a `_` after it (`move` is `move_`), and a letter past ASCII is its code (`größe` is
+`gr_u00f6_u00dfe`). Two types of one name in two modules stay two types, each in its module's
+namespace.
+
+The API is the crate's as rustdoc sees it: what macros make, the side of each `#[cfg]` that holds
+for the build, each `const`'s value as rustc works it out, and what `pub use` re-exports, by its
+public path (`pub use inner::helper as renamed;` is `renamed`; `pub use extra::*;` brings `extra`'s
+items in). An item under `#[cfg(doc)]`, which only documentation sees, is kept when the build has
+one of its name, so a documented stand-in brings in the item it documents. rustdoc writes this as
+JSON, which stable's does with `RUSTC_BOOTSTRAP=1` (bolt sets it). With a toolchain whose rustdoc
+can't, bolt says so and reads rustc's expanded source instead, which lacks what `pub use`
+re-exports, or, when rustc can't write that either, the source as written, without macros or
+`#[cfg]`s too.
 
 | Rust | Volt |
 | --- | --- |
@@ -56,6 +69,7 @@ which an editor's hover shows; Zig's and Go's do too.
 | `impl T { pub fn m(&self) }` | `attach fn m(this: T&)`; without `self`, `T::f(...)` (so `T::new(...)`) |
 | `i8`…`u64`, `isize`, `usize`, `f32`, `f64`, `bool` | the same; `char` is `u32` |
 | `&str`, `String` | `str` in, `std::string` out (a copy) |
+| `&i32` and the like, `&char`, `&String` | the value itself, in and out (an `Option<&i32>` result is `i32?`); `&mut i32` is `i32&` |
 | `Cow<str>`, `Cow<[T]>` of a number | `str`, `T[..]` in (Rust gets it borrowed); `std::string`, `std::vec<T>` out (a copy) |
 | `&[T]`, `&mut [T]`, `Vec<T>`, `&Vec<T>` | `T[..]` in (a `&Vec<T>` gets a `Vec` made for the call), `std::vec<T>` out; `&[&str]`, `Vec<String>`: `str[..]`, `std::vec<std::string>` |
 | `&mut Vec<T>` of a number | `std::vec<T>&` (`geom::push_evens(&pv, 3)`): Rust gets a `Vec` of its items, and the `Vec`'s items replace them when the call ends (a panic leaves Volt's as it was); of anything else it's left out |
@@ -71,7 +85,7 @@ which an editor's hover shows; Zig's and Go's do too.
 | any other `Result<T, E>` | `rust_error!T`; the `Err`'s text (`Display`, else `Debug`) is in `rust_error::ERROR` |
 | a struct whose fields are all `pub` numbers, `bool`s, `char`s, fieldless enums or such structs (and not `#[non_exhaustive]`) | a Volt struct with those fields, passed by value |
 | a type's `std` impls | a method each, the shim calling Rust's: `Display` is `to_string()` (and `{}` prints it), `Debug` `debug_string()`, and for a struct or an enum with data `PartialEq` is `eq` (Volt's `==`), `Ord` `cmp` (an `i32`, as `std::compare` has it) and `Hash` `hash` (a `u64`, so it keys a `std::map`); a method of the type's own of the name wins |
-| any other struct, or an enum with data | an owned handle: deleting it drops the Rust value, `copy` clones it (when it's `Clone`); a method taking `self` (or `self: Box<Self>`, `Rc<Self>`, `Arc<Self>`) empties it, one taking `&Rc<Self>`, `&Arc<Self>`, `Pin<&mut Self>` or `Pin<&Self>` borrows it |
+| any other struct, or an enum with data | an owned handle: deleting it drops the Rust value, `copy` clones it (when it's `Clone`); a method taking `self` (or `self: Box<Self>`, `Rc<Self>`, `Arc<Self>`) empties it, one taking `&Rc<Self>`, `&Arc<Self>`, `Pin<&mut Self>` or `Pin<&Self>` borrows it. A struct's public field `f` is `f()` (text and lists copied, a handle lent; an `Option`, tuple, map or `Box` of those too, but not a closure) and `set_f(v)`, unless it has methods of those names |
 | a `&mut T`, or a `&T` of a type that isn't `Clone` (an `Option` of one too), as a result | a lent handle: a reference into Rust's value, which deleting doesn't free; giving it away (a by-value call) stops the program. A `Clone` type's `&T` is a clone |
 | `&[T]`, `Vec<T>` of the crate's types, as a result | `std::vec<T>`: of lent handles from a slice, of owned ones from a `Vec`; plain structs and enums copied |
 | `async fn f() -> T`, or a result of `impl Future<Output = T>` | a Volt `async fn f() -> T`: `await` it, or call it to run it to the end; each poll of Rust's future that finds it not done suspends the frame: `await` sleeps until Rust's waker fires (no polling), `resume` returns at once, and `std::exec::run_all` runs several such frames, sleeping while all of them wait. A crate that depends on tokio has its futures polled in a tokio runtime |
@@ -83,8 +97,8 @@ which an editor's hover shows; Zig's and Go's do too.
 | `pub trait T` | a Volt trait `T` (a method with a body in Rust is `@optional`); the crate's types implementing it attach it |
 | a parameter of `&dyn T`, `&mut dyn T`, `&impl T`, `impl T`, `S: T`, `Box<dyn T>` | a value of any type attaching `T`, Volt's own or the crate's: lent for the call when Rust borrows it, otherwise moved to Rust, which drops it when it's done with it |
 | a result of `Box<dyn T>` or `impl T` | a `dyn_T`, which attaches `T`; deleting it drops the Rust value |
-| a trait with type parameters or associated types (`trait Source { type Item; fn next(&mut self) -> Option<Self::Item>; }`, `trait Convert<T>`) | a generic Volt trait taking them in order (`geom::Source<i32>`, a bound `<S: geom::Source<i32>>`): each crate type attaches the instances it implements (`Convert<f64>` and `Convert<std::string>` both: the result's type picks; a method that doesn't name the parameter is in both, so a call of it is ambiguous), and a result of `Box<dyn Source<Item = i32>>` is a `dyn_Source_i32` attaching `Source<i32>`. Its type arguments are numbers, `char`s, `String`, the crate's types (a generic one's instances too), and `Vec`, `Option`, arrays and tuples of those (`Convert<(i32, bool)>`, `Convert<[i32; 2]>`, whose Volt result is a `std::vec<i32>`; `Box<dyn Source<Item = (i32, i32)>>` is a `dyn_Source_tup2_i32_i32`, its `next` a `(i32, i32)?`); a reference or a slice (a lifetime in the impl) leaves the instance out |
-| a `T: Send` or `T: Sync` bound, and a type's `Send` and `Sync` | Volt's [send and sync](/volt-bootstrap/guide/traits/#send-and-sync): the generic's bound is `<T: send>`, and a crate type's handle is `@send`, `@sync`, `@not_send` or `@not_sync` as rustdoc says, so a value that isn't warns at the call (before rustc's own error) |
+| a trait with type parameters or associated types (`trait Source { type Item; ... }`, `trait Convert<T>`) | a generic Volt trait taking them in order: `geom::Source<i32>`, a bound `<S: geom::Source<i32>>` ([more](#generic-traits)) |
+| a `T: Send` or `T: Sync` bound, and a type's `Send` and `Sync` | Volt's [send and sync](/volt/guide/traits/#send-and-sync): the generic's bound is `<T: send>`, and a crate type's handle is `@send`, `@sync`, `@not_send` or `@not_sync` as rustdoc says, so a value that isn't warns at the call (before rustc's own error) |
 | a supertrait of the crate's (`trait Greeter: Named`) | the trait, with the supertrait's methods through the supertrait's own attach (Volt has no supertraits: a bound names both, `<T: geom::Greeter + geom::Named>`) |
 | an associated const (`const CAP: u32;`) | `T::CAP()` on each type implementing the trait (unless the type has a `CAP` of its own, another of its traits' consts has the name, or its module has an item of it) |
 | a tuple of numbers, text, plain structs and fieldless enums | a Volt tuple (`(i32, f64)`); a result's elements may be anything a result can be |
@@ -96,23 +110,25 @@ bolt for those two, which it builds into the shim as `largest::<i32>` and `large
 checks the program again (only when the instances it needs change). rustc checks each instance's
 bounds: types that don't meet them are an error at the call, with rustc's reason.
 
-Closures and traits cross both ways. Their methods' and closures' types are numbers, `bool`,
-`char`, and text: `&str` and `String` in as `str`, `String` out as `std::string`, and a trait
-method's `&str` result as `str` (lent, as in Rust). A Volt closure Rust calls, and a Volt type's
-method of a crate trait, also take the crate's structs (a copy; a `&mut Point` is Volt's to
-change, copied back), fieldless enums, its handle types (one given by value is Volt's to delete; a
-`&Tally` is lent), `&i32` and `&mut i32` (as `i32&`), slices, `Vec`s and arrays of numbers and text
-(lent as `i32[..]` and `str[..]`), and `Option`s of numbers, text, structs and enums (`i32?`); they
-give back structs, enums, handles, `Vec`s and arrays of numbers, `String`s, structs and enums (a
-`std::vec`: Rust checks an array's count), and `Option`s and tuples of any of those
-(`geom::evens(xs[..], || (v: i32[..], by: i32?) -> std::vec<i32> { ... })`). A closure giving a `Result`
-leaves out the function taking it; a trait method giving one keeps Rust's body (one without a body
-leaves the trait out). A Rust type's own impl of a method with a body
-(`Square`'s `describe`) runs on its `dyn_T` and on the type; a Volt type that writes an `@optional`
-one has it called by Rust, and a value of the trait union has the one the member it holds wrote
-(Rust's body when that member didn't write it); a default body's calls of other methods reach the
-Volt value's own. Rust may hand a Volt value it was given to another
-thread, as C code could: Volt has no `Send`.
+### Closures and traits
+
+Both cross both ways. Their methods' and closures' types are numbers, `bool`, `char`, and text:
+`&str` and `String` in as `str`, `String` out as `std::string`, and a trait method's `&str` result
+as `str` (lent, as in Rust). A Volt closure Rust calls, and a Volt type's method of a crate trait,
+also take the crate's structs (a copy; a `&mut Point` is Volt's to change, copied back), fieldless
+enums, its handle types (one given by value is Volt's to delete; a `&Tally` is lent), `&i32` and
+`&mut i32` (as `i32&`), slices, `Vec`s and arrays of numbers and text (lent as `i32[..]` and
+`str[..]`), and `Option`s of numbers, text, structs and enums (`i32?`); they give back structs,
+enums, handles, `Vec`s and arrays of numbers, `String`s, structs and enums (a `std::vec`: Rust
+checks an array's count), and `Option`s and tuples of any of those
+(`geom::evens(xs[..], || (v: i32[..], by: i32?) -> std::vec<i32> { ... })`). A closure giving a
+`Result` leaves out the function taking it; a trait method giving one keeps Rust's body (one without
+a body leaves the trait out). A Rust type's own impl of a method with a body (`Square`'s `describe`)
+runs on its `dyn_T` and on the type; a Volt type that writes an `@optional` one has it called by
+Rust, and a value of the trait union has the one the member it holds wrote (Rust's body when that
+member didn't write it); a default body's calls of other methods reach the Volt value's own. Rust
+may hand a Volt value it was given to another thread, as C code could: the shim says each is `Send`
+and `Sync`, and sharing it safely is the program's job.
 
 ```volt ignore
 use std::io;
@@ -137,24 +153,45 @@ fn main() -> void {
 }
 ```
 
-Volt's own types attach a trait that's generic, has associated types or consts, or has a
-supertrait of the crate's only once Volt can give Rust a value of one; until then such a trait is
-the crate's types' alone (its parameters a Rust function takes aren't Volt's to pass). A trait
-with a generic supertrait (`trait Labeled: Convert<i32>`) or another crate's (`trait Shown:
-Display`) is a bound Volt doesn't spell: the crate's types attach it, and their supertrait's
-instance on its own. A generic trait's method taking a value of a type parameter (`fn put(&mut
-self, v: T)` of `Store<T>`) is the instances' whose argument isn't text: `Store<String>`'s `put`
-would take a `str` where the trait says `T`, so that instance leaves it out. A function with a type
-the table doesn't have, and a type generic over a const (`Buf<const N: usize>`), are left out,
-listed in a comment of the generated declarations (`VOLT_SHOW_IMPORT=1 voltc check main.volt`
-prints them).
+### Generic traits
+
+Each crate type attaches the instances of a generic trait it implements. When it implements two
+(`Convert<f64>` and `Convert<String>`), the result's type picks; a method that doesn't name the
+parameter is in both, so a call of it is ambiguous. A result of `Box<dyn Source<Item = i32>>` is a
+`dyn_Source_i32` attaching `Source<i32>`.
+
+- **Type arguments** are numbers, `char`s, `String`, the crate's types (a generic one's instances
+  too), and `Vec`, `Option`, arrays and tuples of those: `Convert<(i32, bool)>`, `Convert<[i32; 2]>`
+  (whose Volt result is a `std::vec<i32>`), and `Box<dyn Source<Item = (i32, i32)>>` is a
+  `dyn_Source_tup2_i32_i32`, its `next` a `(i32, i32)?`. A reference or a slice (a lifetime in the
+  impl) leaves the instance out.
+- **Volt's own types** can't attach a crate's trait that's generic, has associated types or consts,
+  or has a supertrait of the crate's: Volt can't give Rust a value of one yet. Such a trait is the
+  crate's types' alone.
+- A generic trait's method taking a value of a type parameter (`fn put(&mut self, v: T)` of
+  `Store<T>`) is left out of the instances whose argument is text: `Store<String>`'s `put` would
+  take a `str` where the trait says `T`.
+- A trait with a generic supertrait (`trait Labeled: Convert<i32>`) or another crate's
+  (`trait Shown: Display`) is a bound Volt doesn't spell: the crate's types attach it, and their
+  supertrait's instance on its own.
+
+### What's left out
+
+A function with a type the table doesn't have, and a type generic over a const
+(`Buf<const N: usize>`), are left out, and so is one whose glue rustc rejects, with its reason, and
+a function with a type's name (`fn token` next to `struct token`), which are one in Volt.
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
+each and why: look there when a name you expect is missing.
+
+### Panics
 
 A panic through a function stops the program with Rust's message, as it would in Rust. Every
-function and method also has a `try_` form (`geom::try_at(xs, 9)`, and a closure's `try_call`)
-that returns the panic as `rust_error::PANIC` with its message instead, the way C++'s `try_` forms
-return exceptions; a `Result` function's `try_` form gives its own errors or `PANIC`. A crate
-built with `panic = "abort"` aborts instead, as Rust does. cargo builds the shim from the crate's
-directory, so its `rust-toolchain.toml` and dependencies apply.
+function and method also has a `try_` form (`geom::try_at(xs, 9)`, and a closure's `try_call`) that
+returns the panic as `rust_error::PANIC` with its message instead, the way C++'s `try_` forms return
+exceptions; a `Result` function's `try_` form gives its own errors or `PANIC`. A crate's own `try_f`
+keeps its name, and `f` then has no `try_` form. A crate built with
+`panic = "abort"` aborts instead, as Rust does. cargo builds the shim from the crate's directory, so
+its `rust-toolchain.toml` and dependencies apply.
 
 ## Volt calls Zig
 
@@ -203,37 +240,62 @@ fn main() -> !void {
 | `comptime T: type`, `x: anytype` (and `@TypeOf(x)`), `comptime n: usize` | a generic fn: `<T: type>`, `<T_x: type>`, `<n: usize>` |
 | `pub fn Name(comptime T: type) type { return struct { ... }; }` | a generic struct, `Name<T>`, with its fields and methods |
 | a struct whose fields are all numbers, `bool`s, enums or such structs (a `packed struct` too) | a Volt struct with those fields, passed by value; a field of an odd width (`u3`, `i7`, `u24`) is Volt's own `u3`, `i7`, `u24` |
-| any other struct, or one with a `deinit` | an owned handle: deleting it calls `deinit` (with the allocator when it takes one) and frees it; `copy` copies it when it has no `deinit` |
-| `union(enum)` | an owned handle (as a struct is), made per variant (`Shape::circle(2.0)`, `Shape::none()`), with `tag()` (a Volt enum of its tags, `Shape_tag`, or the union's own tag enum) and `as_circle()` giving the payload or `null`; deleting it deinits its active payload. A variant whose payload is text, a slice of numbers or text, or a pointer gets a maker that copies it (`Note::text("hi")`): the union frees the copy when it's deleted, and a copy of the union copies it too, while a union Zig made keeps what Zig gave it (Volt frees only the copies of the unions it made: one Zig hands back, even a copy of Volt's, never frees them); a pointer to an opaque type or to one with a `deinit` has no maker. A payload with a `deinit` has an `as_` read that lends it (`held.as_buf()`, a reference into the union, never freed by Volt) |
-| a bare, `extern` or `packed` union | an owned handle made per field (`Bits::i(7)`), with `i()` reading a field and `set_f(1.5)` making `f` the active field; reading one that isn't active is Zig's safety check (it stops the program in a debug or `ReleaseSafe` build). Volt remembers the field it made or set (a bare union has no tag to say): text, a slice or a pointer is copied, a payload with a `deinit` moves in (`Slot::buf(kd::Buf::init(4))`), and the next set or deleting the union frees that one's payload; a read of one with a `deinit` lends it. A union Zig made, or one moved to Zig, isn't Volt's to free |
+| any other struct, or one with a `deinit` | an owned handle: deleting it calls `deinit` (with the allocator when it takes one) and frees it; `copy` copies it when it has no `deinit`. A field `f` is `f()` and, for a number, `set_f(v)`, unless it has methods of those names. A method taking `self` by value empties the handle when the struct has a `deinit`, but for one that only reads (it gives a number, `bool`, text or plain struct, and neither it nor what it calls frees, grows or keeps anything), which borrows it; one bolt can't tell about empties the handle |
+| `union(enum)` | an owned handle (as a struct is), made per variant (`Shape::circle(2.0)`, `Shape::none()`), with `tag()` and `as_circle()` ([more](#unions)) |
+| a bare, `extern` or `packed` union | an owned handle made per field (`Bits::i(7)`), with `i()` reading a field and `set_f(1.5)` making `f` the active field ([more](#unions)) |
 | `opaque {}` | a handle Volt borrows: `*T`, `*const T` and `?*T` results give one and `*T` parameters take one, and Volt never frees it (Zig's functions do; using it after that is the same mistake as in C) |
 | an `enum` | a Volt enum with the same values |
 | `pub extern fn` (`extern "c"`, `callconv(.c)`) of numbers and `bool`s | an `extern "C" fn` of the same C symbol, with no shim between: the program links whatever provides it (another imported `.zig` file's `export fn`, a C library) |
 | `pub extern fn` taking or giving pointers to opaque types or `extern struct`s, or with a platform's calling convention (`callconv(.{ .x86_64_win = .{} })`, `.stdcall`, a const naming one) | a `fn`, through the shim |
 | `pub const` of a number, `bool` or string | a `val` |
 
-Generic functions and types get an instance per one a program uses: a call to
-`fm::largest(xs[..])`, `fm::times<3>(7)` or a use of `fm::Stack<u8>` has bolt add that instance and
-zig build it, as with Rust's generics above. One zig rejects is an error at the call,
-with zig's reason (`fm::biggerOf("a", "b")`: operator > not allowed for type '[]const u8'). bolt
-reads `$ZIG` for the compiler, else `zig` on the PATH. An `extern fn` with Zig's own calling
-convention (`.auto`: Zig can't export one, so nothing links it), one a call can't use (`.naked`,
-an interrupt's), or a type C doesn't have (a slice, an error union: Zig refuses them in a C
-function), a pointer to a pointer, a slice
-of an opaque type's pointers, and a function with a type the table doesn't have are left out,
-listed with the reason in a comment of the generated declarations (a variadic `extern fn` too).
-`c_long` and `c_ulong` are 64 bits, or 32 on Windows, as C's are; bolt builds the shim for the
-system it runs on. A file with `export fn`s is best imported under one name: two `use` lines naming
-it, both used, are two libraries that each define its C symbols, and the link fails.
+Generic functions and types get an instance per one a program uses: a call to `fm::largest(xs[..])`,
+`fm::times<3>(7)` or a use of `fm::Stack<u8>` has bolt add that instance and zig build it, as with
+Rust's generics above. One zig rejects is an error at the call, with zig's reason
+(`fm::biggerOf("a", "b")`: operator > not allowed for type '[]const u8').
+
+bolt reads `$ZIG` for the compiler, else `zig` on the PATH. `c_long` and `c_ulong` are 64 bits, or
+32 on Windows, as C's are; bolt builds the shim for the system it runs on.
+
+A file with `export fn`s is best imported under one name: two `use` lines naming it, both used, are
+two libraries that each define its C symbols, and the link fails.
+
+### Unions
+
+A tagged union's `tag()` is a Volt enum of its tags (`Shape_tag`, or the union's own tag enum),
+`as_circle()` gives the payload or `null`, and deleting the handle deinits its active payload. A
+payload with a `deinit` has an `as_` read that lends it (`held.as_buf()`, a reference into the
+union, never freed by Volt). A variant whose payload is text, a slice of numbers or text, or a
+pointer gets a maker that copies it (`Note::text("hi")`): the union frees the copy when it's
+deleted, and a copy of the union copies it too. A pointer to an opaque type or to one with a
+`deinit` has no maker.
+
+Reading a field of a bare, `extern` or `packed` union that isn't active is Zig's safety check (it
+stops the program in a debug or `ReleaseSafe` build). Such a union has no tag to say which is, so
+Volt remembers the field it made or set: text, a slice or a pointer is copied, a payload with a
+`deinit` moves in (`Slot::buf(kd::Buf::init(4))`), and the next set or deleting the union frees that
+one's payload. A read of one with a `deinit` lends it.
+
+What Volt frees is what it copied into the unions it made. A union Zig made, one moved to Zig, and
+one Zig hands back (even a copy of Volt's) keep what Zig gave them.
+
+### What's left out
+
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
+what they leave out and why:
+
+- a function with a type the table doesn't have, a pointer to a pointer, or a slice of an opaque
+  type's pointers;
+- an `extern fn` that's variadic, has Zig's own calling convention (`.auto`: Zig can't export one,
+  so nothing links it) or one a call can't use (`.naked`, an interrupt's), or names a type C doesn't
+  have (a slice, an error union: Zig refuses them in a C function);
+- a function Zig can't compile once it's called (a `@compileError` in it, say), with Zig's reason.
 
 ## Volt calls Go
 
 A `.go` file imports its package (the files of its directory), and a directory with a `go.mod`
 imports that module's package. Nothing in the Go code is written for Volt: no `//export`, no cgo.
 bolt asks Go's own type checker what the package exports and writes a cgo shim for it:
-
-(On Windows arm64 a program that links Go this way stops at start for now, T-0630; Go calling
-Volt works there.)
 
 ```volt ignore
 use std::io;
@@ -253,6 +315,9 @@ fn main() -> !void {
 }
 ```
 
+bolt reads `$GO` for the go command, else `go` on the PATH; cgo needs a C compiler. On Windows arm64
+a program that links Go this way stops as it starts, for now (Go calling Volt works there).
+
 | Go | Volt |
 | --- | --- |
 | an exported `func F(...)` | `fn F(...)`, the same name |
@@ -266,7 +331,7 @@ fn main() -> !void {
 | `(T, bool)` | `T?` |
 | several results; with an `error` last | a tuple, its elements named as Go names them (`(lo: isize, hi: isize)`); `go_error!(A, B)` |
 | a struct whose fields are all exported numbers, `bool`s, enums or such structs | a Volt struct with those fields, passed by value |
-| any other struct | an owned handle (a cgo `Handle`): Go's collector keeps the value until Volt deletes it. `T::new()` is Go's zero value, `copy` copies it as Go's assignment does, an exported field `F` is `F()` and `set_F(v)`. A `*T` result is a handle to that same value, a `T` one to a copy |
+| any other struct | an owned handle (a cgo `Handle`): Go's collector keeps the value until Volt deletes it. `T::new()` is Go's zero value, `copy` copies it as Go's assignment does, an exported field `F` is `F()` and `set_F(v)`. A `*T` result is a handle to that same value (`is_null()` when it's `nil`), a `T` one to a copy |
 | `*T` of one of the package's structs, as a parameter | `T&` (Go's change to a plain struct comes back) |
 | `*int` and other pointers to numbers | `isize&` in (Go's change comes back); out, a `ptr<isize>` handle with `get()` and `put(v)` |
 | `type T int` with constants of type `T` | a Volt enum with the same values |
@@ -277,14 +342,15 @@ fn main() -> !void {
 | `chan T`, `<-chan T`, `chan<- T` | one `chan<T>` handle whichever way it goes: `chan<T>::new(capacity)`, `send(v)`, `recv()` (a `T?`: null once it's closed and empty), `close()`, `len()`, `cap()`; a call taking a `<-chan T` takes it |
 | a slice of other elements (`[][]int`: `slice<std::vec<isize>>`), a pointer to another type (`ptr<T>`), an array of other elements, a named slice, array, map, channel or pointer type, `any`, another package's struct | a handle: a slice's `get(i)`, `put(i, v)`, `push(v)`, `len()`, `items()`; a pointer's `get()`, `put(v)`; with a named type's own methods |
 | `func(...) ...`, a named func type (`type Op = fn(...) -> ...;` in Volt too) | a Volt fn value in (Go keeps it until its collector is done with it, then deletes it); a value called with `f.call(...)` out. It takes and gives numbers, `bool`s, text, slices, the package's types and funcs, several results (a tuple), `(T, bool)` (`T?`) and an `error` last (`go_error!T`); a `*int` parameter is an `isize&` |
-| an interface | a Volt trait: the Go types with its methods attach it, a Volt type attaching it passes where Go takes one, and Go's values of it are `dyn_I` handles (`t.as_I()` of a Go type, `dyn_I::new(v)` of a Volt value). A Volt type's methods have the fn values' types; a method taking an array takes a `T[..]`, one giving an array gives a `std::vec<T>` (its length is checked), and one giving a `*T` of a plain struct gives the struct (Go gets a pointer to a copy) |
-| a generic `func` or type (`Max[T cmp.Ordered]`, `Stack[T]`) | a generic `fn` or `struct`: each instance a program uses is built for it, and go checks its constraints (one they reject is an error at the call, with go's reason). Maps, sets, channels, pointers, slices of slices and arrays of slices of its type parameters are `map<K, V>`, `set<K>`, `chan<T>`, `ptr<T>`, `slice<std::vec<T>>` and `array2<std::vec<T>>` (the length is in the name: `array3<...>` for `[3][]T`). A Volt list can be the type argument (`Len<std::vec<isize>>(lists.items())` where Go takes `[]T`): Go reads each list in place |
+| an interface | a Volt trait: the Go types with its methods attach it, a Volt type attaching it passes where Go takes one, and Go's values of it are `dyn_I` handles ([more](#interfaces-and-generics)) |
+| a generic `func` or type (`Max[T cmp.Ordered]`, `Stack[T]`) | a generic `fn` or `struct`: each instance a program uses is built for it ([more](#interfaces-and-generics)) |
 | an exported constant of any type | a `val` of its value |
 | an exported variable `V` | `V()` and `set_V(v)` |
 | `type A = B` | `type A = B;` |
 | another package's type the API names (`time.Time`) | the same, in a namespace of its package's name (`geom::time::Time`), with its methods |
 
-The newer forms in use (`kinds.go` is ordinary Go, as in the table):
+Interfaces, generics, funcs, maps and channels (`kinds.go` is ordinary Go, each declaration in a
+comment):
 
 ```volt ignore
 use std::io;
@@ -319,20 +385,45 @@ fn main() -> k::go_error!void {
 }
 ```
 
-A `main` package works too (its `main` isn't run). The program links every `use go` import into
-one library, so it has one Go runtime, started when the program starts. A panic stops the program
-with Go's message, as it does in Go; each function's `try_` form (and a Go func value's
-`try_call`) returns it as `go_error::PANIC` instead. The shim recovers it, so it never unwinds
-through C, and the same goes for a panic while a Volt closure's slice result is handed to Go (it
-stops the program with Go's message). Errors cross as their text: an error a Volt function gives Go is a new Go error with that
-text. Calls are safe from any Volt thread, and Go may call a Volt closure from any goroutine, as C
-code could. bolt reads `$GO` for the go command, else `go` on the PATH; cgo needs a C compiler.
+### Interfaces and generics
 
-What Go's own rules keep out, listed in a comment of the generated declarations
-(`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them): an unexported type, or an internal
-package's, which no other package can name; an interface with unexported methods, which only its
-own package's types can have (Go's values of it are still `dyn_I` handles); a constraint, which
-only a type parameter can have; and an untyped constant no Go number holds (`1 << 100`).
+- **An interface's values**: `t.as_I()` of a Go type and `dyn_I::new(v)` of a Volt value make a
+  `dyn_I`. A Volt type's methods have the types a fn value's can: one taking an array takes a
+  `T[..]`, one giving an array gives a `std::vec<T>` (its length is checked), and one giving a `*T`
+  of a plain struct gives the struct (Go gets a pointer to a copy).
+- **A generic's instances** have Go's constraints checked: one go rejects is an error at the call,
+  with its reason. Maps, sets, channels, pointers, slices of slices and arrays of slices of its type
+  parameters are `map<K, V>`, `set<K>`, `chan<T>`, `ptr<T>`, `slice<std::vec<T>>` and
+  `array2<std::vec<T>>` (the length is in the name: `array3<...>` for `[3][]T`). A Volt list can be
+  the type argument (`Len<std::vec<isize>>(lists.items())` where Go takes `[]T`): Go reads each list
+  in place.
+
+### Panics, threads and the Go runtime
+
+The program links every `use go` import into one library, so it has one Go runtime, started when the
+program starts. A `main` package works too (its `main` isn't run).
+
+A panic stops the program with Go's message, as it does in Go. Each function's `try_` form (and a Go
+func value's `try_call`) returns it as `go_error::PANIC` instead. The shim recovers it, so it never
+unwinds through C, and the same goes for a panic while a Volt closure's slice result is handed to
+Go. Errors cross as their text: an error a Volt function gives Go is a new Go error with that text.
+
+Calls are safe from any Volt thread, and Go may call a Volt closure from any goroutine, as C code
+could.
+
+### What's left out
+
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
+what Go's own rules keep out:
+
+- an unexported type, or an internal package's, which no other package can name;
+- an interface with unexported methods, which only its own package's types can have (Go's values of
+  it are still `dyn_I` handles, as those of one whose methods have types Volt's can't: a one-way
+  channel, a named func type, any number of arguments);
+- a func type that takes or gives itself (`type State func() State`);
+- a constraint, which only a type parameter can have;
+- an untyped constant no Go number holds (`1 << 100`);
+- anything whose glue Go rejects, with its reason.
 
 ## Go, and C APIs you write yourself
 
@@ -351,9 +442,10 @@ bolt builds each one into a static library in `target/<profile>/foreign/`: a cra
 `cargo rustc --crate-type staticlib` (so any library crate works, with `--release` in an optimized
 profile), a Zig file with `zig build-lib` (`ReleaseSafe` or `Debug`), a Go module with
 `go build -buildmode=c-archive`. It also writes `NAME.h` (in `foreign/include/`), the library's C
-API: read from the source for Rust and Zig, and the header cgo writes for Go ([below](#go)). It links them, and the system libraries rustc says a Rust
-library needs, into the package's programs. The code imports the header like any C header, by its
-name (`foreign/include/` is on the include path):
+API: read from the source for Rust and Zig, and the header cgo writes for Go ([below](#go)). It
+links them, and the system libraries rustc says a Rust library needs, into the package's programs.
+The code imports the header like any C header, by its name (`foreign/include/` is on the include
+path):
 
 ```rust
 // ../geom/src/lib.rs
@@ -407,8 +499,8 @@ What goes into the header:
 | function pointers | `extern "C" fn(A) -> R`, in an `Option` for a nullable one | `*const fn (A) callconv(.c) R` |
 
 An enum's values become constants named `Enum_Variant` (`Quadrant_First`). A function whose types
-aren't in that table isn't declared, and the header says so in a comment.
-bolt reads `$CARGO`, `$ZIG` and `$GO` for the tools, else `cargo`, `zig` and `go` on the PATH.
+aren't in that table isn't declared, and the header says so in a comment. bolt reads `$CARGO`,
+`$ZIG` and `$GO` for the tools, else `cargo`, `zig` and `go` on the PATH.
 
 ### Go
 
@@ -447,7 +539,7 @@ fn main() -> void {
 
 The program links the Go runtime with it, which starts its threads when the program does. The other
 way round, `voltc bindings --lang go` writes a cgo package for a Volt library, see
-[They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt).
+[They call Volt](/volt/interop/other-languages/#they-call-volt).
 
 ## They use Volt
 
@@ -493,15 +585,16 @@ const mathlib = @import("mathlib");
 ```
 
 Both take voltc from `$VOLTC`, else the PATH, and std from `$VOLT_STD`, else voltc's own
-(`volt_build::Package::new(...).std(dir)` names it in Rust). Python
-and Node projects get the same from pip and npm: see
-[pip install and npm install](/volt-bootstrap/interop/other-languages/#pip-install-and-npm-install). The
-bindings' types are in [They call Volt](/volt-bootstrap/interop/other-languages/#they-call-volt):
-`Result` for errors, `String` and `&str` for text, a type that frees itself when dropped for an
-export struct (with its methods), and the same in Zig with error unions, slices and `deinit()`.
-Rust takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape), as C
-and C++ do: a generic's instances (`biggest_i32`), owned values as parameters, a Volt trait as a
-Rust trait to implement (or one Volt made, as a `Box<dyn T>`), any closure (`impl FnMut`) taking
-and giving text and handles, and closures given back as `Box<dyn FnMut>`. So does Zig: a Volt
-trait takes any Zig value with its methods (lent as a pointer or given), callbacks are a context
-and a function, and closures come back as a struct with `call` and `deinit()`.
+(`volt_build::Package::new(...).std(dir)` names it in Rust). The Volt library is optimized when the
+program is, and built for the machine voltc runs on: a program for another is an error. Python and Node projects get the same
+from pip and npm: see
+[pip install and npm install](/volt/interop/other-languages/#pip-install-and-npm-install). The
+bindings' types are in [They call Volt](/volt/interop/other-languages/#they-call-volt): `Result` for
+errors, `String` and `&str` for text, a type that frees itself when dropped for an export struct
+(with its methods), and the same in Zig with error unions, slices and `deinit()`. Rust takes
+[every shape](/volt/interop/other-languages/#every-shape), as C and C++ do: a generic's instances
+(`biggest_i32`), owned values as parameters, a Volt trait as a Rust trait to implement (or one Volt
+made, as a `Box<dyn T>`), any closure (`impl FnMut`) taking and giving text and handles, and
+closures given back as `Box<dyn FnMut>`. So does Zig: a Volt trait takes any Zig value with its
+methods (lent as a pointer or given), callbacks are a context and a function, and closures come back
+as a struct with `call` and `deinit()`.

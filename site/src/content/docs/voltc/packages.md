@@ -9,13 +9,13 @@ sidebar:
 
 A package is a directory of `.volt` files. Every file in it is wrapped in `namespace NAME`, so a
 package's names are reached as `NAME::...`: the ones it marks `public` (see
-[Visibility](/volt-bootstrap/guide/namespaces/#visibility)). voltc takes packages with `--pkg`:
+[Visibility](/volt/guide/namespaces/#visibility)). voltc takes packages with `--pkg`:
 
 ```sh
 voltc run main.volt --pkg geo=../geo --pkg json=../json
 ```
 
-bolt does this for a package's dependencies. The name has to be a valid Volt name (letters,
+bolt does this for a package's [dependencies](/volt/bolt/dependencies/). The name has to be a valid Volt name (letters,
 digits, `_`), and each package is given once.
 
 ## std
@@ -45,24 +45,32 @@ voltc run main.volt --pkg geo=../geo --link geo=libgeo.a
 
 The program still reads the package's sources, since templates are instantiated per program, but
 takes its non-generic functions from the library. bolt builds every dependency this way, once per
-profile. The exception is a package with a global whose type holds a trait union, or an `export fn`
-taking or giving one: its layout and tags depend on the types the program attaches, so voltc builds
-that package from source and warns why, whether or not the program attaches anything to that
-trait, and the same for every linked package that uses it (a path starting with its name), since their libraries
-refer to its symbols. `voltc lib` never does this: a library built with `--link` keeps its
+profile.
+
+The exception is a package with a global whose type holds a trait union, or an `export fn` taking or
+giving one: its layout and tags depend on the types the program attaches, so voltc builds that
+package from source and warns why, whether or not the program attaches anything to that trait, and
+the same for every linked package that uses it (a path starting with its name), since their
+libraries refer to its symbols. `voltc lib` never does this: a library built with `--link` keeps its
 references to the packages it links, and the program linking it decides.
 
 Symbol names and error codes are stable across builds, and the runtime lives in the program, not in
 libraries. Each library carries a **guard symbol** made from a hash of its exact sources, its
 `--cfg` settings and its mode (debug or release): a program checked against different sources, or
-built in the other mode, fails to link instead of misbehaving.
+built in the other mode, fails to link instead of misbehaving (`the library linked for package 'geo'
+was built from other sources or in the other mode (debug/release); rebuild it with voltc lib geo`).
+
+When a package imports code in another language (`use { "geom.rs" }`), `voltc lib` writes what that
+code has to be linked with next to the library, in `libgeo.a.flags`, and `--link` reads it from
+there: keep the two files together. Such a build also writes `OUT.deps`, the files it was made from
+beyond the Volt sources, one a line, for the build tool that decides whether to make it again.
 
 ## Libraries for other languages
 
 `voltc lib NAME --shared` builds a self-contained shared library (the package, what it uses from
 std, and the runtime; without `-o`, `libNAME.so`, `libNAME.dylib` on macOS or `NAME.dll` on
 Windows), and `--static` the same as a `.a`. `voltc bindings NAME --lang L` writes the
-declarations another language needs. See [Other languages](/volt-bootstrap/interop/other-languages/).
+declarations another language needs. See [Other languages](/volt/interop/other-languages/).
 
 ## Per-package configuration
 

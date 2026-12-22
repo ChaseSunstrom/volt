@@ -7,9 +7,10 @@ sidebar:
 
 ## Volt calls Swift
 
-Runnable example: [Volt calls Swift](https://github.com/ChaseSunstrom/volt-bootstrap/tree/main/examples/interop/volt-calls/swift).
-The other way, Swift calling a Volt library, is in [Other languages](/volt-bootstrap/interop/other-languages/#swift)
-and [below](#swift-calls-volt).
+Runnable example:
+[Volt calls Swift](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/swift).
+The other way, Swift calling a Volt library, is in
+[Other languages](/volt/interop/other-languages/#swift) and [below](#swift-calls-volt).
 
 One line imports Swift files, as one imports a C header:
 
@@ -28,10 +29,13 @@ fn main() -> !void {
 
 The Swift is ordinary: nothing in it is marked for Volt, and `internal` declarations count as well
 as `public` ones (only `private` and `fileprivate` ones are left out). voltc runs `bolt import`,
-which reads the files' declarations, writes a shim of `@_cdecl` functions that call them, and
-builds both into one Swift module with `swiftc -emit-library`. It caches the result and redoes it
-when a file changes. It works the same with `voltc run main.volt` and in a bolt package. bolt reads
-`$SWIFTC` for the compiler, else `swiftc` on the PATH.
+which reads the files' declarations, writes a shim of `@_cdecl` functions that call them, and builds
+both into one Swift module with `swiftc -emit-library`. It caches the result and redoes it when a
+file changes. It works the same with `voltc run main.volt` and in a bolt package.
+
+It needs a Swift toolchain: bolt reads `$SWIFTC` for the compiler, else `swiftc` on the PATH. The
+program links the module as a shared library from bolt's cache, and the Swift runtime from the
+toolchain.
 
 | Swift | Volt |
 | --- | --- |
@@ -49,7 +53,7 @@ when a file changes. It works the same with `voltc run main.volt` and in a bolt 
 | an enum without associated values | a Volt enum; an `Int` enum keeps its raw values when they're literals |
 | `init(...)`, and the memberwise and empty inits Swift writes itself | `T::new(...)`; a second `T::new_<its first label>(...)` |
 | a method, `mutating` or not, a `static func` (an `extension`'s too) | a method; `T::f(...)` |
-| a computed property, or a class's stored one | a method without arguments: `p.length()`; a getter that `throws` gives `swift_error!T` |
+| a computed property, a class's stored one, or one of a struct that's a handle | a method without arguments: `p.length()`; a getter that `throws` gives `swift_error!T` |
 | a top-level `let` of a number, `Bool` or string | a `val` |
 | overloads (`describe(_: Int)`, `describe(_: Double)`) | Volt overloads; ones whose Volt types are the same (Swift's labels alone differ: `move(by:)`, `move(to:)`) are each named for their labels, `move_by` and `move_to` |
 | an `async` func, init or getter | what it gives: the shim runs it in a detached task and waits for it |
@@ -57,54 +61,61 @@ when a file changes. It works the same with `voltc run main.volt` and in a bolt 
 | `@MainActor`, on a declaration, a type (and its subclasses) or an extension | called on the main thread (the one `main` runs on), an `async` one by running the main run loop until it's done; called from another thread, the program stops. A `@MainActor` struct is a handle (its fields are the actor's) |
 | `#if ... #elseif ... #else ... #endif` | the branch that holds: bolt asks swiftc about each condition (`os()`, `arch()`, `canImport()`, `swift(>=)`, `compiler(>=)`, `targetEnvironment()`, flags), with the target and flags the build uses |
 
-Generic functions, protocols, nested types, closures, an overload Swift tells apart by its result
-alone, a `mutating` method that's `async`, what's under an `#if` whose condition swiftc can't
-compile, and declarations marked with a global actor other than the main one or
-`@available(*, unavailable)` aren't callable from Volt; they're left out, listed in a comment of the
-generated declarations (`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them). An `async` call
-that waits for work the main actor has to do deadlocks, as it would blocking the main thread in
-Swift.
 Each Volt fn has the Swift declaration it calls in a comment above it
 (`// Swift: func scaled(by k: Double) -> Point`), which an editor's hover shows. A Swift name that
-is a Volt keyword gets a `_` after it (`move` is `move_`). The program links the module as a shared
-library from bolt's cache, and the Swift runtime from the toolchain.
+is a Volt keyword gets a `_` after it (`move` is `move_`).
+
+An `async` call that waits for work the main actor has to do deadlocks, as it would blocking the
+main thread in Swift.
+
+### What's left out
+
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
+what isn't callable from Volt:
+
+- generic functions, protocols, nested types and closures;
+- an overload Swift tells apart by its result alone, and a `mutating` method that's `async`;
+- what's under an `#if` whose condition swiftc can't compile;
+- declarations marked with a global actor other than the main one, or `@available(*, unavailable)`;
+- anything whose glue Swift rejects (a `~Copyable` type's), with its reason.
 
 ## Swift calls Volt
 
 `voltc bindings --lang swift` writes Swift over a Volt library's C header; how to build with it is
-under [Other languages](/volt-bootstrap/interop/other-languages/#swift).
+under [Other languages](/volt/interop/other-languages/#swift).
 
 ### Every shape
 
-Swift takes [every shape](/volt-bootstrap/interop/other-languages/#every-shape):
+Swift takes [every shape](/volt/interop/other-languages/#every-shape):
 
 - **Owned values as parameters.** A `std::string` parameter takes a `String` (Volt copies it); an
   export struct by value takes its class, which gives its handle up. A call can't give one object
-  twice, give away or close one a running call holds, or give one Volt only lent a callback: each
-  is a failed precondition, checked before anything is given.
-- **Traits.** A trait is a class protocol: an object conforming to it is lent (`s: shape&`) or
-  given (`s: shape`: Volt keeps it until it's done with it). A Volt value of the trait is a
-  `volt_shape`, which conforms too; `close()` or `deinit` frees it.
+  twice, give away or close one a running call holds, or give one Volt only lent a callback: each is
+  a failed precondition, checked before anything is given.
+- **Traits.** A trait is a class protocol: an object conforming to it is lent (`s: shape&`) or given
+  (`s: shape`: Volt keeps it until it's done with it). A Volt value of the trait is a `volt_shape`,
+  which conforms too; `close()` or `deinit` frees it.
 - **Callbacks taking and giving text and handles.** A callback is a closure taking and giving
-  `String`s and classes (one Volt lends is the callback's until it returns). An `E!T` callback
-  (or trait method) `throws`: the error set's enum gives Volt that error, and any other error
-  comes out of the Volt call, which `throws` it (Volt gets the set's first error meanwhile; when a
-  given object's method throws during a call that can't throw, the error is dropped).
+  `String`s and classes (one Volt lends is the callback's until it returns). An `E!T` callback (or
+  trait method) `throws`: the error set's enum gives Volt that error, and any other error comes out
+  of the Volt call, which `throws` it (Volt gets the set's first error meanwhile; when a given
+  object's method throws during a call that can't throw, the error is dropped).
 - **Closures given back** are classes called like functions, freed by `close()` or `deinit`.
-- **Names.** `close()` frees an object, so a Volt method or trait fn named `close` is `close_()`
-  in Swift; a parameter named like a type gets a `_` after it.
+- **Names.** `close()` frees an object, so a Volt method or trait fn named `close` is `close_()` in
+  Swift; a parameter named like a type gets a `_` after it.
 - **Lists, and text and handles in slices and optionals.** A `std::vec<T>` comes back as a `[T]`
   (`String`s, or classes the caller owns) and goes in from one (giving its handles up); `[String]`
   and arrays of a class (lent) go in for `std::string[..]` and a slice of an export struct. An
   optional text or handle is a `String?` or a `T?`, and a slice of optionals an `inout [T?]`. A
   slice of slices is a nested array (`inout [[[Int64]]]`, `[[String]]`).
-- **Structs with text, and errors as values.** A struct with text in it is a Swift struct of its
-  own with `String` fields (an array field is a tuple: `(Int32, Int32, Int32)`, `(String, String)`),
-  in and out, in arrays and through callbacks. An `E!T` parameter takes a `Result`:
+- **Structs with text, and errors as values.** A struct with text in it is a Swift struct of its own
+  with `String` fields (an array field is a tuple: `(Int32, Int32, Int32)`, `(String, String)`), in
+  and out, in arrays and through callbacks. An `E!T` parameter takes a `Result`:
   `ml_or(.success(4.5), 9.5)`, `ml_or(.failure(math_error.NEGATIVE), 9.5)`.
 
-For a library `shapes` with a trait `shape` (`area`, `name`, `grow`), `describe(s: shape&) ->
-std::string`, `make_square(side: f64) -> shape`, `doubler() -> fn(i32) -> i32` and
+For a library `shapes` with a trait `shape` (`area`, `name`, `grow`),
+`describe(s: shape&) -> std::string`, `make_square(side: f64) -> shape`,
+`doubler() -> fn(i32) -> i32` and
 `try_twice(f: fn(i32) -> bank_error!i32, x: i32) -> bank_error!i32`:
 
 ```swift

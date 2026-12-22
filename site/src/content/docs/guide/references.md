@@ -128,7 +128,7 @@ fn main() -> void {
 ```
 
 Returning a local that holds a reference to one of the function's own locals (a struct built with
-`{ x: &n }`, a pointer) builds, with a [warning](/volt-bootstrap/guide/safety/#what-the-compiler-warns-about);
+`{ x: &n }`, a pointer) builds, with a [warning](/volt/guide/safety/#what-the-compiler-warns-about);
 so does reading a view into a container (`xs.items()`) after a call that may move its storage.
 
 A reference keeps where it points when it's stored in a struct, tuple or array, passed or returned

@@ -13,9 +13,10 @@
 //   constructors -> T::new(...); properties and public fields -> X() and set_X(v); as_B() for each
 //   imported base class or interface B; an enum -> a Volt enum with the same values
 //   an exception -> the program stops with its text (.NET declares none to make an error of)
-use super::glue::{FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
+use super::glue::{blame, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,7 +65,7 @@ pub fn import(r: &Req) -> Result<(), String> {
             let name = format!("volt_user_{id}");
             let dir = out.join("user");
             let compile: String = sources.iter().map(|s| format!("    <Compile Include=\"{}\" />\n", xml(&s.display().to_string()))).collect();
-            let proj = format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>{tfm}</TargetFramework>\n    <AssemblyName>{name}</AssemblyName>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n  </PropertyGroup>\n  <ItemGroup>\n{compile}  </ItemGroup>\n</Project>\n");
+            let proj = format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>{tfm}</TargetFramework>\n    <AssemblyName>{name}</AssemblyName>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>\n  </PropertyGroup>\n  <ItemGroup>\n{compile}  </ItemGroup>\n</Project>\n");
             build(&dotnet, &dir, "User.csproj", &proj, "the sources")?;
             dir.join("bin").join(format!("{name}.dll"))
         }
@@ -75,7 +76,7 @@ pub fn import(r: &Req) -> Result<(), String> {
     let proj = format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>{tfm}</TargetFramework>\n    <Nullable>disable</Nullable>\n  </PropertyGroup>\n</Project>\n");
     crate::build::write_if_changed(&d.join("Describe.cs"), DESCRIBE)?;
     build(&dotnet, &d, "Describe.csproj", &proj, "bolt's assembly reader")?;
-    let o = dotnet_cmd(&dotnet).arg(d.join("bin").join("Describe.dll")).arg(&user).output().map_err(|e| format!("use dotnet: can't run {}: {e}", dotnet.display()))?;
+    let o = dotnet_cmd(&dotnet).arg(d.join("bin").join("Describe.dll")).arg(&user).output().map_err(|e| cant_run(&dotnet, e))?;
     if !o.status.success() {
         return Err(format!("use dotnet: can't read {}:\n{}", user.display(), String::from_utf8_lossy(&o.stderr)));
     }
@@ -93,13 +94,19 @@ pub fn import(r: &Req) -> Result<(), String> {
         let made = instances(&mut model, &mut lang, lines, &r.alias, skip);
         (model, lang, made)
     };
-    let build_with = |lines: &[String], skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
-        let (model, lang, _) = model_with(lines, skip);
-        let (shim, volt) = Gen::new(&model, &r.alias, &lang).write("the assembly");
-        crate::build::write_if_changed(&dir.join("Shim.cs"), &(shim + "}\n"))?;
-        build(&dotnet, &dir, "Shim.csproj", &proj, "the glue").map_err(|e| cs_errors(&e))?;
+    let barred = RefCell::default();
+    let build_with = |lines: &[String], skip: &BTreeMap<String, String>| super::build_glue(&barred, lines, |lines, barred| {
+        let (mut model, lang, _) = model_with(lines, skip);
+        model.barred = barred.clone();
+        let (shim, volt, parts) = Gen::new(&model, &r.alias, &lang).write("the assembly");
+        let shim_file = dir.join("Shim.cs");
+        crate::build::write_if_changed(&shim_file, &(shim + "}\n"))?;
+        build(&dotnet, &dir, "Shim.csproj", &proj, "the glue").map_err(|e| {
+            let errors = cs_errors(&e);
+            super::Rejected { parts: blame(&parts, &shim_file, &errors), errors }
+        })?;
         Ok((volt, String::new()))
-    };
+    });
     let methods = |l: &str, skip: &BTreeMap<String, String>| -> Vec<String> {
         let (model, _, made) = model_with(std::slice::from_ref(&l.to_string()), skip);
         made.first().cloned().flatten().and_then(|t| model.methods.get(&t).cloned()).unwrap_or_default().into_iter().map(|s| s.name).collect()
@@ -111,6 +118,10 @@ pub fn import(r: &Req) -> Result<(), String> {
     save(r, &Made { volt, flags, deps: files }, &st)
 }
 
+fn cant_run(dotnet: &Path, e: std::io::Error) -> String {
+    format!("use dotnet: can't run {}: {e} (set $DOTNET to the dotnet to use)", dotnet.display())
+}
+
 /// the dotnet command: $DOTNET, else $DOTNET_ROOT/dotnet, else dotnet on PATH
 fn dotnet() -> Result<PathBuf, String> {
     if let Some(d) = std::env::var_os("DOTNET") {
@@ -120,18 +131,20 @@ fn dotnet() -> Result<PathBuf, String> {
         return Ok(Path::new(&r).join("dotnet"));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).map(|d| d.join("dotnet")).find(|p| p.is_file()).ok_or_else(|| "use dotnet: there's no dotnet: install .NET, or set $DOTNET to it".to_string())
+    std::env::split_paths(&path).map(|d| d.join(format!("dotnet{}", std::env::consts::EXE_SUFFIX))).find(|p| p.is_file()).ok_or_else(|| "use dotnet: there's no dotnet: install .NET, or set $DOTNET to it".to_string())
 }
 
 fn dotnet_cmd(dotnet: &Path) -> Command {
     let mut c = Command::new(dotnet);
     c.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
+    // no MSBuild or compiler server left running: what this builds is built once
+    c.env("DOTNET_CLI_USE_MSBUILD_SERVER", "0").env("MSBUILDDISABLENODEREUSE", "1").env("UseSharedCompilation", "false");
     c
 }
 
 /// the newest Microsoft.NETCore.App runtime: its version and the install's root
 fn runtime(dotnet: &Path) -> Result<(String, PathBuf), String> {
-    let o = dotnet_cmd(dotnet).arg("--list-runtimes").output().map_err(|e| format!("use dotnet: can't run {}: {e}", dotnet.display()))?;
+    let o = dotnet_cmd(dotnet).arg("--list-runtimes").output().map_err(|e| cant_run(dotnet, e))?;
     // Microsoft.NETCore.App 10.0.12 [/opt/dotnet/shared/Microsoft.NETCore.App]
     String::from_utf8_lossy(&o.stdout)
         .lines()
@@ -161,7 +174,7 @@ fn fxr_dir(root: &Path, version: &str) -> Result<PathBuf, String> {
 fn build(dotnet: &Path, dir: &Path, proj_file: &str, proj: &str, what: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     crate::build::write_if_changed(&dir.join(proj_file), proj)?;
-    let o = dotnet_cmd(dotnet).args(["build", proj_file, "-c", "Release", "--nologo", "-v", "q", "-o", "bin"]).current_dir(dir).output().map_err(|e| format!("use dotnet: can't run {}: {e}", dotnet.display()))?;
+    let o = dotnet_cmd(dotnet).args(["build", proj_file, "-c", "Release", "--nologo", "-v", "q", "-o", "bin"]).current_dir(dir).output().map_err(|e| cant_run(dotnet, e))?;
     if !o.status.success() {
         return Err(format!("use dotnet: dotnet couldn't build {what}:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
     }
@@ -223,7 +236,7 @@ fn instances(m: &mut Model, lang: &mut Dotnet, lines: &[String], alias: &str, sk
                 d.name = inst.clone();
                 d.generic = false;
                 d.params.clear();
-                d.rust_name = Some(format!("{}<{}>", full.split('`').next().unwrap_or(&full).replace('+', "."), cs_args.join(", ")));
+                d.rust_name = Some(format!("{}<{}>", global(full.split('`').next().unwrap_or(&full)), cs_args.join(", ")));
                 d.fields = d.fields.map(|fs| fs.into_iter().map(|(n, p, t)| (n, p, t.map(|t| super::glue::substitute(&t, &subst)))).collect());
                 let mut ms = Vec::new();
                 for mut s in m.methods.get(path).cloned().unwrap_or_default() {
@@ -259,7 +272,7 @@ fn instances(m: &mut Model, lang: &mut Dotnet, lines: &[String], alias: &str, sk
                 s.params = s.params.iter().map(|(n, t)| (n.clone(), t.as_ref().map(|t| super::glue::substitute(t, &subst)))).collect();
                 s.ret = s.ret.as_ref().map(|t| super::glue::substitute(t, &subst));
                 s.generics.clear();
-                s.call = Some(format!("{method}<{}>", cs_args.join(", ")));
+                s.call = Some(format!("{}<{}>", cs_name(method), cs_args.join(", ")));
                 s.src = format!("{} [{}]", s.src, g.generics.iter().zip(&args).map(|(p, a)| format!("{p} = {a}")).collect::<Vec<_>>().join(", "));
                 s.name = inst;
                 m.methods.entry(ty.to_string()).or_default().push(s);
@@ -277,7 +290,7 @@ fn cs_arg(t: &Ty, m: &Model, lang: &Dotnet) -> Option<String> {
         Ty::Str | Ty::String => "string".into(),
         Ty::Named(n) => {
             let d = m.types.iter().find(|d| d.name == *n && !d.generic)?;
-            format!("global::{}", d.rust_name.clone().unwrap_or_else(|| lang.full.get(n).cloned().unwrap_or_default()).replace('+', "."))
+            d.rust_name.clone().unwrap_or_else(|| global(lang.full.get(n).unwrap_or(n)))
         }
         _ => return None,
     })
@@ -375,74 +388,122 @@ static class Describe {
     }
 
     static void Func(string name, string kind, IEnumerable<(string, string)> ps, Type ret, string decl = "", Type[] tps = null) {
-        Console.WriteLine($"func\t{name}\t{kind}\t{decl}");
-        foreach (var a in tps ?? new Type[0]) Console.WriteLine($"tparam\t{a.Name}");
-        foreach (var (n, t) in ps) Console.WriteLine($"param\t{n}\t{t}");
-        Console.WriteLine($"result\t{T(ret)}");
-        Console.WriteLine("end");
+        var text = $"func\t{name}\t{kind}\t{decl}\n";
+        foreach (var a in tps ?? new Type[0]) text += $"tparam\t{a.Name}\n";
+        foreach (var (n, t) in ps) text += $"param\t{n}\t{t}\n";
+        Console.WriteLine(text + $"result\t{T(ret)}\nend");
+    }
+
+    static string Why(Exception e) => "it can't be read: " + string.Join(" ", e.Message.Split((char[])null, StringSplitOptions.RemoveEmptyEntries));
+
+    // a member by itself: one whose types can't be read (they're in an assembly that isn't here)
+    // doesn't take the others along
+    static void Each<M>(Type t, IEnumerable<M> ms, Action<M> f) where M : MemberInfo {
+        foreach (var m in ms) {
+            try {
+                f(m);
+            } catch (Exception e) {
+                Console.WriteLine($"other\t{t.Name.Split('`')[0]}.{(m is ConstructorInfo ? "new" : m.Name)}\t{Why(e)}");
+            }
+        }
+    }
+
+    static string Text(MemberInfo m) {
+        try {
+            return m.ToString();
+        } catch (Exception) {
+            return m.Name;
+        }
     }
 
     static IEnumerable<(string, string)> Params(MethodBase m) => m.GetParameters().Select(p => (p.Name ?? "", P(p)));
 
-    static IEnumerable<(string, string)> One(string n, Type t) => new[] { (n, T(t)) };
+    static IEnumerable<(string, string)> Value(string n, Type t) => new[] { (n, T(t)) };
+
+    static void One(Type t) {
+        string kind = t.IsEnum ? "enum" : t.IsInterface ? "interface" : t.IsValueType ? "struct" : t.IsAbstract && t.IsSealed ? "static" : t.IsAbstract ? "abstract" : "class";
+        Console.WriteLine($"type\t{t.FullName}\t{kind}");
+        if (t.IsGenericTypeDefinition) foreach (var tp in t.GetGenericArguments()) Console.WriteLine($"tparam\t{tp.Name}");
+        var supers = new List<Type>();
+        for (var b = t.BaseType; b != null; b = b.BaseType) if (mine.Contains(b)) supers.Add(b);
+        supers.AddRange(t.GetInterfaces().Where(mine.Contains));
+        foreach (var s in supers) Console.WriteLine($"super\t{s.FullName}");
+        if (t.IsEnum) {
+            foreach (var n in Enum.GetNames(t)) Console.WriteLine($"value\t{n}\t{((Enum)Enum.Parse(t, n)).ToString("D")}");
+            Console.WriteLine("end");
+            return;
+        }
+        var inst = BindingFlags.Public | BindingFlags.Instance;
+        var stat = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        if (t.IsValueType) {
+            foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)) Console.WriteLine($"field\t{f.Name}\t{(f.IsPublic && !f.IsInitOnly ? "true" : "false")}\t{T(f.FieldType)}");
+        }
+        if (kind == "class" || kind == "struct") {
+            Each(t, t.GetConstructors().OrderBy(Text), c => Func("new", "ctor", Params(c), t, Decl(c)));
+        }
+        Each(t, t.GetMethods(inst).Concat(t.GetMethods(stat)).OrderBy(m => m.Name).ThenBy(Text), m => {
+            // (a record's <Clone>$ and the like are the compiler's own)
+            if (m.IsSpecialName || m.Name.Contains('<') || m.DeclaringType == typeof(object) || m.DeclaringType == typeof(ValueType)) return;
+            if (m.IsGenericMethodDefinition && t.IsGenericTypeDefinition) {
+                Console.WriteLine($"other\t{t.Name.Split('`')[0]}.{m.Name}\tit's generic in a generic type");
+                return;
+            }
+            Func(m.Name, m.IsStatic ? "static" : "inst", Params(m), m.ReturnType, Decl(m), m.IsGenericMethodDefinition ? m.GetGenericArguments() : null);
+        });
+        Each(t, t.GetProperties(inst).Concat(t.GetProperties(stat)).OrderBy(p => p.Name), p => {
+            if (p.GetIndexParameters().Length > 0) return;
+            var g = p.GetGetMethod();
+            var s = p.GetSetMethod();
+            var st = (g ?? s).IsStatic;
+            if (g != null) Func(p.Name, st ? "sget" : "get", new (string, string)[0], p.PropertyType);
+            // (an init one sets only while the object is made)
+            if (s != null && !s.ReturnParameter.GetRequiredCustomModifiers().Any(x => x.Name == "IsExternalInit")) Func(p.Name, st ? "sset" : "set", Value("value", p.PropertyType), typeof(void));
+        });
+        Each(t, t.GetFields(inst).Concat(t.GetFields(stat)).OrderBy(f => f.Name), f => {
+            Func(f.Name, f.IsStatic ? "sget" : "get", new (string, string)[0], f.FieldType);
+            if (!f.IsInitOnly && !f.IsLiteral) Func(f.Name, f.IsStatic ? "sset" : "set", Value("value", f.FieldType), typeof(void));
+        });
+        foreach (var s in supers) Func(s.FullName, "cast", new (string, string)[0], s);
+        Console.WriteLine("end");
+    }
 
     static void Main(string[] a) {
+        // (names past ASCII, whatever the console's code page)
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         var asm = Assembly.LoadFrom(a[0]);
         Type[] all;
         try {
             all = asm.GetExportedTypes();
-        } catch (ReflectionTypeLoadException e) {
-            all = e.Types.Where(t => t != null && t.IsVisible).ToArray();
+        } catch (Exception) {
+            // a type's base is in an assembly that isn't here: the others
+            try {
+                all = asm.GetTypes();
+            } catch (ReflectionTypeLoadException e) {
+                all = e.Types;
+                foreach (var why in e.LoaderExceptions.Where(x => x != null).Select(Why).Distinct()) Console.WriteLine($"other\ta type\t{why}");
+            }
+            all = all.Where(t => t != null && t.IsVisible).ToArray();
         }
         // (a delegate type is the fn type of its Invoke, not a type of its own)
         foreach (var t in all.OrderBy(t => t.FullName)) {
-            if (typeof(Delegate).IsAssignableFrom(t)) continue;
+            // (nor are the compiler's own, whose names C# can't say: a fixed buffer's)
+            if (typeof(Delegate).IsAssignableFrom(t) || t.Name.Contains('<')) continue;
             if (t.ContainsGenericParameters && (!t.IsGenericTypeDefinition || (t.IsNested && t.DeclaringType.IsGenericTypeDefinition))) Console.WriteLine($"other\t{t.FullName}\tit's inside a generic type");
             else mine.Add(t);
         }
+        // a type whose description fails (its base is in an assembly that isn't here) is left out whole
+        var console = Console.Out;
         foreach (var t in mine.OrderBy(t => t.FullName)) {
-            string kind = t.IsEnum ? "enum" : t.IsInterface ? "interface" : t.IsValueType ? "struct" : t.IsAbstract && t.IsSealed ? "static" : t.IsAbstract ? "abstract" : "class";
-            Console.WriteLine($"type\t{t.FullName}\t{kind}");
-            if (t.IsGenericTypeDefinition) foreach (var tp in t.GetGenericArguments()) Console.WriteLine($"tparam\t{tp.Name}");
-            var supers = new List<Type>();
-            for (var b = t.BaseType; b != null; b = b.BaseType) if (mine.Contains(b)) supers.Add(b);
-            supers.AddRange(t.GetInterfaces().Where(mine.Contains));
-            foreach (var s in supers) Console.WriteLine($"super\t{s.FullName}");
-            if (t.IsEnum) {
-                foreach (var n in Enum.GetNames(t)) Console.WriteLine($"value\t{n}\t{Convert.ToInt64(Enum.Parse(t, n))}");
-                Console.WriteLine("end");
-                continue;
+            var text = new System.IO.StringWriter();
+            Console.SetOut(text);
+            try {
+                One(t);
+            } catch (Exception e) {
+                text = new System.IO.StringWriter();
+                text.WriteLine($"other\t{t.FullName}\t{Why(e)}");
             }
-            var inst = BindingFlags.Public | BindingFlags.Instance;
-            var stat = BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly;
-            if (t.IsValueType) {
-                foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)) Console.WriteLine($"field\t{f.Name}\t{(f.IsPublic && !f.IsInitOnly ? "true" : "false")}\t{T(f.FieldType)}");
-            }
-            if (kind == "class" || kind == "struct") {
-                foreach (var c in t.GetConstructors().OrderBy(c => c.ToString())) Func("new", "ctor", Params(c), t, Decl(c));
-            }
-            foreach (var m in t.GetMethods(inst).Concat(t.GetMethods(stat)).OrderBy(m => m.Name).ThenBy(m => m.ToString())) {
-                if (m.IsSpecialName || m.DeclaringType == typeof(object) || m.DeclaringType == typeof(ValueType)) continue;
-                if (m.IsGenericMethodDefinition && t.IsGenericTypeDefinition) {
-                    Console.WriteLine($"other\t{t.Name.Split('`')[0]}.{m.Name}\tit's generic in a generic type");
-                    continue;
-                }
-                Func(m.Name, m.IsStatic ? "static" : "inst", Params(m), m.ReturnType, Decl(m), m.IsGenericMethodDefinition ? m.GetGenericArguments() : null);
-            }
-            foreach (var p in t.GetProperties(inst).Concat(t.GetProperties(stat)).OrderBy(p => p.Name)) {
-                if (p.GetIndexParameters().Length > 0) continue;
-                var g = p.GetGetMethod();
-                var s = p.GetSetMethod();
-                var st = (g ?? s).IsStatic;
-                if (g != null) Func(p.Name, st ? "sget" : "get", new (string, string)[0], p.PropertyType);
-                if (s != null) Func(p.Name, st ? "sset" : "set", One("value", p.PropertyType), typeof(void));
-            }
-            foreach (var f in t.GetFields(inst).Concat(t.GetFields(stat)).OrderBy(f => f.Name)) {
-                Func(f.Name, f.IsStatic ? "sget" : "get", new (string, string)[0], f.FieldType);
-                if (!f.IsInitOnly && !f.IsLiteral) Func(f.Name, f.IsStatic ? "sset" : "set", One("value", f.FieldType), typeof(void));
-            }
-            foreach (var s in supers) Func(s.FullName, "cast", new (string, string)[0], s);
-            Console.WriteLine("end");
+            Console.SetOut(console);
+            Console.Write(text);
         }
     }
 }
@@ -534,25 +595,14 @@ fn read(desc: &str) -> (Model, Dotnet) {
     let rows: Vec<Vec<&str>> = desc.lines().map(|l| l.split('\t').collect()).collect();
     let mut m = Model::default();
     let mut lang = Dotnet::default();
-    // the types, by full name; two with one Volt name: neither
+    // the types, by full name
     let fulls: Vec<&str> = rows.iter().filter(|f| f.len() == 3 && f[0] == "type").map(|f| f[1]).collect();
     // (a generic one's arity, Box`1, isn't in its Volt name: a plain type of that name keeps it)
-    let generic = |f: &str| f.contains('`');
-    let mut count: BTreeMap<(String, bool), usize> = BTreeMap::new();
-    for f in &fulls {
-        *count.entry((volt_type(f), generic(f))).or_default() += 1;
-    }
-    let mut names = BTreeMap::new();
-    for f in &fulls {
-        let v = volt_type(f);
-        let plain_too = generic(f) && count.contains_key(&(v.clone(), false));
-        if count[&(v.clone(), generic(f))] > 1 || plain_too || v == "dotnet_shim" {
-            m.left_out.push(format!("{f} (another type is called {v})"));
-        } else {
-            lang.full.insert(v.clone(), f.to_string());
-            names.insert(f.to_string(), v);
-        }
-    }
+    let plain: BTreeSet<String> = fulls.iter().filter(|f| !f.contains('`')).map(|f| volt_type(f)).collect();
+    let (fulls, twins): (Vec<&str>, Vec<&str>) = fulls.iter().partition(|f| !f.contains('`') || !plain.contains(&volt_type(f)));
+    m.left_out.extend(twins.iter().map(|f| format!("{f} (another type is called {})", volt_type(f))));
+    let names = super::type_names(&fulls, '.', volt_type, &["dotnet_shim"]);
+    lang.full = names.iter().map(|(f, v)| (v.clone(), f.clone())).collect();
     let mut i = 0;
     let mut cur: Option<(String, String)> = None; // the type's Volt name and kind
     let mut def: Option<TypeDef> = None;
@@ -656,7 +706,7 @@ fn read(desc: &str) -> (Model, Dotnet) {
                     }
                     _ => {}
                 }
-                m.methods.entry(tv).or_default().push(Sig { name, recv, params, ret, skip: None, src: f.get(3).unwrap_or(&"").to_string(), generics, thread_bounds: Vec::new(), call: None });
+                m.methods.entry(tv).or_default().push(Sig { name, recv, params, ret, skip: None, src: f.get(3).unwrap_or(&"").to_string(), generics, thread_bounds: Vec::new(), field: false, call: None });
             }
             "end" => {
                 m.types.extend(def.take());
@@ -765,10 +815,26 @@ impl Dotnet {
 
     fn path(&self, def: &TypeDef) -> String {
         if let Some(n) = &def.rust_name {
-            return format!("global::{n}");
+            return n.clone();
         }
-        format!("global::{}", self.full.get(&def.name).map_or(def.name.as_str(), String::as_str).replace('+', "."))
+        global(self.full.get(&def.name).unwrap_or(&def.name))
     }
+}
+
+/// a name as C# writes it: @event for a keyword
+fn cs_name(n: &str) -> String {
+    const KEYWORDS: &[&str] = &[
+        "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event",
+        "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null",
+        "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct",
+        "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while",
+    ];
+    if KEYWORDS.contains(&n) { format!("@{n}") } else { n.to_string() }
+}
+
+/// a type's full name (Geo.Outer+Inner) as C# spells it from anywhere
+fn global(full: &str) -> String {
+    format!("global::{}", full.split(['.', '+']).map(cs_name).collect::<Vec<_>>().join("."))
 }
 
 /// a Volt number's C# type, and what a parameter of it is in the shim (a bool comes as a byte)
@@ -801,6 +867,10 @@ impl Lang for Dotnet {
 
     fn by_value_moves(&self, _ti: &TypeInfo) -> bool {
         false
+    }
+
+    fn nulls(&self) -> bool {
+        true
     }
 
     fn param(&self, g: &Gen, t: &Ty, a: &str) -> Option<ShimParam> {
@@ -983,18 +1053,18 @@ impl Lang for Dotnet {
         let ty = self_ty.map(|t| t.def.name.clone()).unwrap_or_default();
         let target = recv.map_or_else(|| self_ty.map_or(String::new(), |t| self.path(&t.def)), str::to_string);
         if let Some(b) = self.casts.get(&(ty.clone(), s.name.clone())) {
-            return format!("(global::{}){target}", b.replace('+', "."));
+            return format!("({}){target}", global(b));
         }
         if let Some(p) = self.props.get(&(ty.clone(), s.name.clone())) {
             return match args {
-                [v] if s.name.starts_with("set_") => format!("{target}.{p} = {v}"),
-                _ => format!("{target}.{p}"),
+                [v] if s.name.starts_with("set_") => format!("{target}.{} = {v}", cs_name(p)),
+                _ => format!("{target}.{}", cs_name(p)),
             };
         }
         if s.name == "new" && recv.is_none() {
             return format!("new {target}({})", args.join(", "));
         }
-        let call = format!("{target}.{}({})", s.call.as_deref().unwrap_or(&s.name), args.join(", "));
+        let call = format!("{target}.{}({})", s.call.clone().unwrap_or_else(|| cs_name(&s.name)), args.join(", "));
         // a void method whose out parameters are its results: the call is a statement, and v the
         // one out's local (several: the tuple's store reads each)
         let outs: Vec<&str> = s.params.iter().filter_map(|(_, t)| if let Some(Ty::Out(_, n)) = t { Some(n.as_str()) } else { None }).collect();
@@ -1048,6 +1118,7 @@ impl Lang for Dotnet {
             Kind::Plain => {
                 let (mut fields, mut from, mut to) = (String::new(), String::new(), String::new());
                 for (f, _, t) in ti.def.fields.clone().unwrap_or_default() {
+                    let f = cs_name(&f);
                     match t {
                         Some(Ty::Prim(x)) => {
                             let _ = writeln!(fields, "        public {} {f};", cs(x));
@@ -1376,7 +1447,7 @@ mod tests {
         assert_eq!(made, [None, Some("Box__i32".to_string())]);
         let max = m.methods["Gen"].iter().find(|s| s.name == "Max__i32").unwrap();
         assert_eq!((max.call.as_deref(), &max.params[0].1), (Some("Max<int>"), &Some(Ty::Prim("i32"))));
-        assert_eq!(m.types.iter().find(|t| t.name == "Box__i32").and_then(|t| t.rust_name.as_deref()), Some("Geo.Box<int>"));
+        assert_eq!(m.types.iter().find(|t| t.name == "Box__i32").and_then(|t| t.rust_name.as_deref()), Some("global::Geo.Box<int>"));
         assert_eq!(m.methods["Box__i32"][1].ret, Some(Ty::Prim("i32")));
         assert_eq!(lang.props.get(&("Box__i32".to_string(), "Value".to_string())).map(String::as_str), Some("Value"));
         // a Volt type of the program's own isn't a type argument .NET has

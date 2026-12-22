@@ -15,14 +15,14 @@ async functions into state machines, and comptime code evaluated.
 Nodes live in one arena, and a node is a `u32`. Every node has a type (a checker type id). A pure
 value may be shared by several parents.
 
-**Values and places:** `INT`, `FLOAT`, `BOOL`, `STR`, `CSTR`, `NULLPTR`, `ZERO`; `LOCAL` and
-`GLOBAL` (places); `FIELD`, `DEREF`, `ADDR` and `INDEX`; `FN` (a function as a pointer) and `RT` (a
-runtime function by name).
+**Values and places:** `INT`, `FLOAT`, `QUAD` (an `f128` constant), `BOOL`, `STR`, `CSTR`,
+`NULLPTR`, `ZERO`; `LOCAL` and `GLOBAL` (places); `FIELD`, `DEREF`, `ADDR` and `INDEX`; `FN` (a
+function as a pointer) and `RT` (a runtime function by name).
 
-**Operations:** `UNARY`, `BINARY` (integers wrap, division truncates), `CHECKED` (add, subtract or
-multiply that panics on overflow, with its source location), `CONV` and `BITCAST`, `CALL`, `AGG` (a
-struct or other aggregate, fields by number), `ARRAY_LIT`, `COND`, `SEQ` (statements, then a value),
-`SIZEOF`, `ALIGNOF`, `OFFSETOF`, `VLOAD` (a volatile load).
+**Operations:** `UNARY`, `BINARY` (integers wrap, division truncates, `AND` and `OR` short-circuit),
+`CHECKED` (add, subtract or multiply that panics on overflow, with its source location), `CONV` and
+`BITCAST`, `CALL`, `AGG` (a struct or other aggregate, fields by number), `ARRAY_LIT`, `COND`, `SEQ`
+(statements, then a value), `SIZEOF`, `ALIGNOF`, `OFFSETOF`, `VLOAD` (a volatile load).
 
 **Statements:** `DECL`, `ASSIGN`, `VSTORE` (a volatile store), `IF`, `LOOP`, `LABEL` and `GOTO`,
 `SWITCH` (no fallthrough), `RETURN`, `BLOCK`, `UNREACHABLE`, `TRAP` (one trap instruction), `AT`
@@ -37,7 +37,7 @@ with numbered fields, so the backends need one lowering for all of them:
 | --- | --- |
 | struct, tuple | field or element `i` |
 | closure | capture `i` |
-| optional (not a pointer) | 0 the value, 1 whether there is one |
+| optional | 0 the value, 1 whether there is one. (An optional pointer, reference or owning pointer is the pointer itself, null for none) |
 | slice, `str` | 0 pointer, 1 length |
 | range | 0 low, 1 high |
 | error union | 0 the error code, 1 the value |

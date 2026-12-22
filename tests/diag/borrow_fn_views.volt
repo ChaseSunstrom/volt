@@ -1,6 +1,6 @@
 // the borrow warnings follow views a fn gives out of a reference parameter: str_views(&names) has a
-// loan on names, so a view held past the block that deletes names warns (T-0382's cppimport class()
-// shape), and so does one held across a change; names outliving the views, a fn giving back owned
+// loan on names, so a view held past the block that deletes names warns (a shape the
+// compiler's own C++ import had), and so does one held across a change; names outliving the views, a fn giving back owned
 // strings, and a fn giving back its generic T (a value, whatever it holds) don't
 use std::io;
 fn str_views(xs: std::vec<std::string>&) -> std::vec<str> {

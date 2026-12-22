@@ -128,12 +128,8 @@ namespace json {
         if (word(t, at, "null")) {
             return value<A>::NULL;
         }
-        // a number: the characters one can have, then its exact value (trailing junk is an error)
         val start = *at;
-        while (*at < t.len && ((t[*at] >= '0' && t[*at] <= '9') || t[*at] == '.' || t[*at] == 'e' || t[*at] == 'E' || t[*at] == '+' || t[*at] == '-')) {
-            *at += 1;
-        }
-        if (t[start] == '+') {
+        if (!number(t, at)) {
             return json_error::SYNTAX;
         }
         val x = std::decimal_to_f64(t[start..*at]) ?? return json_error::SYNTAX;
@@ -146,6 +142,43 @@ namespace json {
             return true;
         }
         return false;
+    }
+
+    // moves at past a number as JSON writes one: an optional -, then 0 or digits that don't start with
+    // one, then a fraction and an exponent with a digit in each (std::text's parse_float takes 01, .5,
+    // 5. and +1 as well)
+    fn number(t: str, at: usize&) -> bool {
+        if (*at < t.len && t[*at] == '-') {
+            *at += 1;
+        }
+        if (*at < t.len && t[*at] == '0') {
+            *at += 1;
+        } else if (!digits(t, at)) {
+            return false;
+        }
+        if (*at < t.len && t[*at] == '.') {
+            *at += 1;
+            if (!digits(t, at)) {
+                return false;
+            }
+        }
+        if (*at < t.len && (t[*at] == 'e' || t[*at] == 'E')) {
+            *at += 1;
+            if (*at < t.len && (t[*at] == '+' || t[*at] == '-')) {
+                *at += 1;
+            }
+            return digits(t, at);
+        }
+        return true;
+    }
+
+    // moves at past a run of digits; false when there's none
+    fn digits(t: str, at: usize&) -> bool {
+        val start = *at;
+        while (*at < t.len && t[*at] >= '0' && t[*at] <= '9') {
+            *at += 1;
+        }
+        return *at > start;
     }
 
     fn hex_digit(c: u8) -> u32? {
@@ -173,26 +206,6 @@ namespace json {
             i += 1;
         }
         return v;
-    }
-
-    // the code point cp as UTF-8
-    <A: std::mem::allocator>
-    fn put_utf8(out: std::string<A>&, cp: u32) -> void {
-        if (cp < 0x80) {
-            out.push(@cast<u8>(cp));
-        } else if (cp < 0x800) {
-            out.push(@cast<u8>(0xC0 | (cp >> 6)));
-            out.push(@cast<u8>(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push(@cast<u8>(0xE0 | (cp >> 12)));
-            out.push(@cast<u8>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push(@cast<u8>(0x80 | (cp & 0x3F)));
-        } else {
-            out.push(@cast<u8>(0xF0 | (cp >> 18)));
-            out.push(@cast<u8>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push(@cast<u8>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push(@cast<u8>(0x80 | (cp & 0x3F)));
-        }
     }
 
     // a string literal at t[at] (the opening quote), unescaped
@@ -242,7 +255,7 @@ namespace json {
                         *at += 6;
                     }
                 }
-                put_utf8(&out, cp);
+                out.push_char(cp); // (half a pair isn't a character: U+FFFD)
             } else {
                 return json_error::SYNTAX;
             }
@@ -299,9 +312,13 @@ namespace json {
         }
     }
 
-    // a whole number exactly, anything else with 17 significant digits
+    // a whole number exactly, anything else in the fewest digits that read back the same
     <B: std::mem::allocator>
     fn write_num(out: std::string<B>&, x: f64) -> void {
+        if (x == 0.0 && (@bitcast<u64>(x) >> 63) != 0) {
+            out.append("-0"); // -0.0, which an i64 has no way to say
+            return;
+        }
         if (x == x && x >= -9007199254740992.0 && x <= 9007199254740992.0 && @cast<f64>(@cast<i64>(x)) == x) {
             out.append_int(@cast<i64>(x));
             return;
@@ -311,7 +328,7 @@ namespace json {
             return;
         }
         var buf: u8[32];
-        val n = std::fmt::shortest(&buf[0], x, false); // reads back as the same double
+        val n = std::fmt::shortest(&buf[0], x, 64); // reads back as the same double
         out.append(@cast<str>(@slice(&buf[0], n)));
     }
 
@@ -344,8 +361,9 @@ namespace json {
     // ---------- looking inside ----------
 
     // what get and at give for a member or element that isn't there: null, so lookups chain,
-    // v.get("a").get("b").as_str() ?? "none". One buffer serves every value<A> (a null has no
+    // v.get("a").get("b").as_str() ?? "none". One buffer a thread serves every value<A> (a null has no
     // payload); it's made null again on each use, so assigning through it changes nothing
+    @attributes([@thread_local])
     var missing_bytes: u64[32];
 
     <A: std::mem::allocator>
@@ -358,14 +376,17 @@ namespace json {
         return @cast<value<A>&>(p);
     }
 
-    // an object's member called key (null when there's none)
+    // an object's member called key (null when there's none; the last one when the text it was parsed
+    // from names it twice, as most JSON readers have it, and as set replaces)
     <A: std::mem::allocator>
     public attach fn get(this: value<A>&, key: str) -> value<A>& {
         match (*this) {
             .OBJ(ms&) => {
-                for (m&) in ms.items() {
-                    if (m.name.as_str() == key) {
-                        return &m.item;
+                var i = ms.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (ms[i].name.as_str() == key) {
+                        return &ms[i].item;
                     }
                 }
             },

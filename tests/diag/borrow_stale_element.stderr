@@ -1,0 +1,34 @@
+warning: 'p' looks into 's.all', whose items may have moved or been freed since: get 'p' again after the change
+   ┌─ tests/diag/borrow_stale_element.volt:18:12
+   │
+17 │     s.all.push({ x: 2, near: n });
+   │     ----------------------------- s.all.push may move or free them here
+18 │     return p.x;
+   │            ^
+
+warning: 'p' looks into 'xs', whose items may have moved or been freed since: get 'p' again after the change
+   ┌─ tests/diag/borrow_stale_element.volt:32:24
+   │
+30 │     xs.push({ x: 2, near: &n });
+   │     --------------------------- xs.push may move or free them here
+   ·
+32 │     std::println("{}", p.x);
+   │                        ^
+
+warning: 'x' looks into 'xs', whose items may have moved or been freed since: get 'x' again after the change
+   ┌─ tests/diag/borrow_stale_element.volt:33:24
+   │
+30 │     xs.push({ x: 2, near: &n });
+   │     --------------------------- xs.push may move or free them here
+   ·
+33 │     std::println("{}", x);
+   │                        ^
+
+warning: 'y' looks into 'xs', whose items may have moved or been freed since: get 'y' again after the change
+   ┌─ tests/diag/borrow_stale_element.volt:34:24
+   │
+30 │     xs.push({ x: 2, near: &n });
+   │     --------------------------- xs.push may move or free them here
+   ·
+34 │     std::println("{}", y);
+   │                        ^

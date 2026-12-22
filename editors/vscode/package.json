@@ -12,7 +12,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/ChaseSunstrom/volt-bootstrap"
+    "url": "https://github.com/ChaseSunstrom/volt.git",
+    "directory": "editors/vscode"
+  },
+  "homepage": "https://chasesunstrom.github.io/volt/editors/vscode/",
+  "bugs": {
+    "url": "https://github.com/ChaseSunstrom/volt/issues"
   },
   "engines": {
     "vscode": "^1.91.0"
@@ -30,6 +35,21 @@
   "activationEvents": [
     "workspaceContains:**/bolt.toml"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Only highlighting and snippets: checking a program runs voltc and bolt on it, and comptime code.",
+      "restrictedConfigurations": [
+        "volt.serverPath",
+        "volt.stdPath",
+        "volt.boltPath"
+      ]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Only highlighting and snippets: voltc reads files from disk."
+    }
+  },
   "contributes": {
     "languages": [
       {
@@ -66,18 +86,21 @@
       "properties": {
         "volt.serverPath": {
           "type": "string",
+          "scope": "machine-overridable",
           "default": "voltc",
-          "description": "The voltc to run as the language server (`voltc lsp`): a path, or a name on PATH."
+          "markdownDescription": "The voltc to run as the language server (`voltc lsp`): a path, or a name on PATH."
         },
         "volt.stdPath": {
           "type": "string",
+          "scope": "machine-overridable",
           "default": "",
-          "description": "The std package to check against (voltc --std). Empty: voltc finds it ($VOLT_STD, or next to voltc)."
+          "markdownDescription": "The std package to check against (voltc --std). Empty: voltc finds it ($VOLT_STD, or next to voltc)."
         },
         "volt.boltPath": {
           "type": "string",
+          "scope": "machine-overridable",
           "default": "bolt",
-          "description": "The bolt that runs build, run, test and check tasks."
+          "markdownDescription": "The bolt that runs build, run, test and check tasks: a path, or a name on PATH."
         },
         "volt.inlayHints.types": {
           "type": "boolean",
@@ -99,17 +122,32 @@
     "commands": [
       {
         "command": "volt.restartServer",
-        "title": "Volt: Restart Language Server"
+        "category": "Volt",
+        "title": "Restart Language Server"
       },
       {
         "command": "volt.run",
-        "title": "Volt: Run This Program"
+        "category": "Volt",
+        "title": "Run This Program"
       },
       {
         "command": "volt.expand",
-        "title": "Volt: Expand Comptime"
+        "category": "Volt",
+        "title": "Expand Comptime"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "volt.run",
+          "when": "editorLangId == volt"
+        },
+        {
+          "command": "volt.expand",
+          "when": "editorLangId == volt"
+        }
+      ]
+    },
     "taskDefinitions": [
       {
         "type": "bolt",
@@ -159,19 +197,24 @@
     "vscode:prepublish": "tsc -p .",
     "build": "tsc -p .",
     "pretest": "tsc -p .",
-    "test": "vscode-tmgrammar-test 'tests/grammar/*.test.volt' && vscode-tmgrammar-snap 'tests/snap/*.volt' && node --test tests/*.test.js",
+    "test": "vscode-tmgrammar-test \"tests/grammar/*.test.volt\" && vscode-tmgrammar-snap \"tests/snap/*.volt\" && node --test tests/*.test.js",
     "install-extension": "vsce package -o volt.vsix && code --install-extension volt.vsix",
     "test:e2e": "node tests/e2e/run.js"
   },
   "dependencies": {
-    "vscode-languageclient": "^10.1.2"
+    "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/vscode": "~1.91.0",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^4.0.0",
+    "@vscode/vsce": "^4.1.1",
     "typescript": "^5.9.0",
     "vscode-tmgrammar-test": "^0.1.3"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "^11.0.9"
+    }
   }
 }

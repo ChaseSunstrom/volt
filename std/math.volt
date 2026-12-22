@@ -206,6 +206,10 @@ namespace math {
     public fn abs(x: f64) -> f64 { return libm::fabs(x); }
     // x without its sign (-0.0 gives 0.0)
     public fn abs(x: f32) -> f32 { return libm::fabsf(x); }
+    // x without its sign (-0.0 gives 0.0)
+    public fn abs(x: f16) -> f16 { return @bitcast<f16>(@bitcast<u16>(x) & 0x7FFF); }
+    // x without its sign (-0.0 gives 0.0)
+    public fn abs(x: f128) -> f128 { return @bitcast<f128>(@bitcast<u128>(x) & ~(@cast<u128>(1) << 127)); }
 
     // the smaller of a and b by < (a when neither is smaller)
     <T: type>
@@ -393,23 +397,32 @@ namespace math {
 
 // the largest value of integer type T: i32::max_value()
 <T: type>
-public attach fn max_value(static this: T) -> T {
+public attach comptime fn max_value(static this: T) -> T {
     val zero: T = 0;
-    val one: T = 1;
-    if (std::math::signed<T>()) {
-        // 2^(bits-2) twice, less one: 2^(bits-1) - 1 without shifting into the sign bit
-        val half = one << (@sizeof(T) * 8 - 2);
-        return half - one + half;
+    comptime match (@typeinfo(T).kind) {
+        .INT(k) => {
+            // (by the type's own width: an i7 is kept in 8 bits)
+            comptime if (k.0 && k.1 == 1) {
+                return zero; // an i1 is 0 or -1
+            } else if (k.0) {
+                // 2^(bits-2) twice, less one: 2^(bits-1) - 1 without shifting into the sign bit
+                val one: T = 1;
+                val half = one << (k.1 - 2);
+                return half - one + half;
+            } else {
+                return zero -% 1;
+            }
+        },
+        default => { @compile_error("max_value is for integer types"); },
     }
-    return zero -% one;
 }
 
 // the smallest value of integer type T: i32::min_value()
 <T: type>
-public attach fn min_value(static this: T) -> T {
+public attach comptime fn min_value(static this: T) -> T {
     val zero: T = 0;
     if (std::math::signed<T>()) {
-        return zero - T::max_value() - 1;
+        return ~T::max_value(); // one below -max
     }
     return zero;
 }

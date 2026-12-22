@@ -27,7 +27,7 @@
 //   its constraints)
 //   exported constants of every type -> vals; package variables -> NAME() and set_NAME(v)
 //   a panic -> stops the program with its text; each function's try_ form gives it as an error
-use super::glue::{ident, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TraitDef, TypeDef, TypeInfo};
+use super::glue::{base, blame, ident, volt_ty, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TraitDef, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +61,13 @@ pub fn import(r: &Req) -> Result<(), String> {
         Some((root, _)) => {
             go_sources(root, true, &mut files);
             files.extend([root.join("go.mod"), root.join("go.sum")]);
+            // the modules it has next to it: their code can change too
+            for d in replaces(root).into_iter().filter_map(|(_, _, d)| d) {
+                go_sources(&d, true, &mut files);
+                files.push(d.join("go.mod"));
+            }
+            files.sort();
+            files.dedup();
         }
         None => go_sources(&dir, false, &mut files),
     }
@@ -92,14 +99,17 @@ pub fn import(r: &Req) -> Result<(), String> {
     let mut needs = String::new();
     if let Some((root, path)) = &module {
         let _ = write!(needs, "\nrequire {path} v0.0.0\n");
-        let _ = write!(gomod, "{needs}replace {path} => {}\n", root.display());
+        let _ = writeln!(gomod, "{needs}replace {path} => {}", mod_path(root));
+        for (what, to, dir) in replaces(root) {
+            let _ = writeln!(gomod, "replace {what} => {}", dir.map_or(to, |d| mod_path(&d)));
+        }
         if let Ok(sum) = std::fs::read_to_string(root.join("go.sum")) {
             crate::build::write_if_changed(&shim_dir.join("go.sum"), &sum)?;
         }
     }
     let path = match &module {
         Some((root, path)) if pkg != "main" => match dir.strip_prefix(root).ok().filter(|x| !x.as_os_str().is_empty()) {
-            Some(rel) => format!("{path}/{}", rel.display()),
+            Some(rel) => format!("{path}/{}", rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")),
             None => path.clone(),
         },
         _ => {
@@ -119,7 +129,7 @@ pub fn import(r: &Req) -> Result<(), String> {
                 }
             }
             std::fs::write(user.join("go.mod"), format!("module {user_mod}\n\ngo 1.21\n{needs}")).map_err(|e| format!("can't write go.mod: {e}"))?;
-            let _ = write!(gomod, "\nrequire {user_mod} v0.0.0\nreplace {user_mod} => {}\n", out.join("user").display());
+            let _ = write!(gomod, "\nrequire {user_mod} v0.0.0\nreplace {user_mod} => {}\n", mod_path(&out.join("user")));
             user_mod
         }
     };
@@ -127,18 +137,26 @@ pub fn import(r: &Req) -> Result<(), String> {
 
     // the shim, with the instances of generics asked for, built now (so an error in the Go code
     // shows at the use line; go-link's build reuses the work): its Volt side, or go's errors
-    let build = |lines: &[String], _skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
-        let (model, lang) = read(&desc, &r.alias, &path, &shim_pkg, lines);
-        let (mut shim, volt) = Gen::new(&model, &r.alias, &lang).write("the package");
+    let barred = RefCell::default();
+    let build = |lines: &[String], _skip: &BTreeMap<String, String>| super::build_glue(&barred, lines, |lines, barred| {
+        let (mut model, lang) = read(&desc, &r.alias, &path, &shim_pkg, lines);
+        model.barred = barred.clone();
+        let (mut shim, volt, parts) = Gen::new(&model, &r.alias, &lang).write("the package");
         // nothing of the package is called (m.X): imported for its init alone
         let uses = shim.lines().skip(1).any(|l| l.match_indices("m.").any(|(i, _)| i == 0 || !(l.as_bytes()[i - 1].is_ascii_alphanumeric() || l.as_bytes()[i - 1] == b'_')));
         if !uses {
             shim = shim.replacen("\tm \"", "\t_ \"", 1);
         }
-        crate::build::write_if_changed(&shim_dir.join("shim.go"), &shim)?;
-        let o = Command::new(&go).args(["build", "."]).current_dir(&shim_dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
-        if o.status.success() { Ok((volt, String::new())) } else { Err(go_errors(&String::from_utf8_lossy(&o.stderr))) }
-    };
+        let shim_file = shim_dir.join("shim.go");
+        crate::build::write_if_changed(&shim_file, &shim)?;
+        // (go stops at ten errors: once there are some, all of them are asked for)
+        let run = |args: &[&str]| Command::new(&go).args(args).current_dir(&shim_dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").env("GOWORK", "off").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"));
+        if run(&["build", "."])?.status.success() {
+            return Ok((volt, String::new()));
+        }
+        let errors = go_errors(&String::from_utf8_lossy(&run(&["build", "-gcflags=-e", "."])?.stderr));
+        Err(super::Rejected { parts: blame(&parts, &shim_file, &errors), errors })
+    });
     let methods = |l: &str, _skip: &BTreeMap<String, String>| -> Vec<String> {
         let (m, _) = read(&desc, &r.alias, &path, &shim_pkg, std::slice::from_ref(&l.to_string()));
         let inst = instance_name(l);
@@ -191,7 +209,7 @@ pub fn link(r: &Req) -> Result<(), String> {
         let d = PathBuf::from(d);
         let text = std::fs::read_to_string(d.join("go.mod")).map_err(|e| format!("use go: can't read {}: {e}", d.join("go.mod").display()))?;
         let module = text.lines().find_map(|l| l.strip_prefix("module ")).unwrap_or("").trim().to_string();
-        let _ = write!(gomod, "\nrequire {module} v0.0.0\nreplace {module} => {}\n", d.display());
+        let _ = write!(gomod, "\nrequire {module} v0.0.0\nreplace {module} => {}\n", mod_path(&d));
         // what the glue requires and replaces: replacements count in the main module alone
         for l in text.lines().filter(|l| l.starts_with("require ") || l.starts_with("replace ")) {
             if !gomod.lines().any(|x| x == l) {
@@ -223,12 +241,73 @@ pub fn link(r: &Req) -> Result<(), String> {
     let lib = lib_file.display().to_string();
     args.extend([lib.as_str(), "."]);
     build(&go, &main, &args, &main)?;
-    save(r, &Made { volt: String::new(), flags: vec![lib, "-lpthread".into()], deps: files }, &st)
+    let mut flags = vec![lib, "-lpthread".to_string()];
+    if cfg!(target_os = "macos") {
+        // what net and crypto/x509 call there
+        flags.extend(["-lresolv", "-framework", "CoreFoundation", "-framework", "Security"].map(String::from));
+    }
+    save(r, &Made { volt: String::new(), flags, deps: files }, &st)
+}
+
+/// the name a type of package pkg goes by here when another package's has its own already: geo::Point,
+/// still inv::geo::Point in Volt (an interface's, geo_Shape: it's part of longer names, dyn_geo_Shape)
+fn second_name(pkg: &str, t: &str, decl: &Decl) -> String {
+    if matches!(decl, Decl::Iface(_)) { format!("{pkg}_{t}") } else { format!("{pkg}::{t}") }
+}
+
+/// a directory as go.mod writes it: quoted (one with a space in it has to be; go.mod knows Go's "
+/// strings alone)
+fn mod_path(p: &Path) -> String {
+    format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// the replacements in root's go.mod, for the glue's (they count in the main module alone): what's
+/// replaced, what with, and for a directory the one it is from anywhere, spelled one way, as two
+/// modules can name the same one (go takes two replacements of a module only when they're equal)
+fn replaces(root: &Path) -> Vec<(String, String, Option<PathBuf>)> {
+    let text = std::fs::read_to_string(root.join("go.mod")).unwrap_or_default();
+    let (mut out, mut block) = (Vec::new(), false);
+    for l in text.lines() {
+        let l = l.split("//").next().unwrap_or("").trim();
+        let r = match l.strip_prefix("replace") {
+            _ if block && l == ")" => {
+                block = false;
+                continue;
+            }
+            _ if block => l,
+            Some(r) if r.trim() == "(" => {
+                block = true;
+                continue;
+            }
+            Some(r) if r.starts_with([' ', '\t']) => r,
+            _ => continue,
+        };
+        let Some((what, to)) = r.split_once("=>") else { continue };
+        let to = to.trim();
+        // (a \ is \\ in "", itself in `` and bare)
+        let dir = match to.strip_prefix('"') {
+            Some(d) => d.trim_end_matches('"').replace("\\\\", "\\"),
+            None => to.trim_matches('`').to_string(),
+        };
+        let dir = is_dir_path(&dir).then(|| {
+            let d = root.join(dir);
+            super::canonicalize(&d).unwrap_or(d)
+        });
+        out.push((what.trim().to_string(), to.to_string(), dir));
+    }
+    out
+}
+
+/// is a replacement a directory, not a module? As go tells them apart: by Windows' paths too, on
+/// any system
+fn is_dir_path(d: &str) -> bool {
+    let b = d.as_bytes();
+    [".", ".."].contains(&d) || ["./", "../", ".\\", "..\\", "/", "\\"].iter().any(|p| d.starts_with(p)) || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 /// go ARGS in dir (cgo on, go.mod and go.sum kept up to date); what went wrong, for the code in what
 fn build(go: &str, dir: &Path, args: &[&str], what: &Path) -> Result<(), String> {
-    let o = Command::new(go).args(args).current_dir(dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
+    let o = Command::new(go).args(args).current_dir(dir).env("CGO_ENABLED", "1").env("GOFLAGS", "-mod=mod").env("GOWORK", "off").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
     if !o.status.success() {
         return Err(format!("use go: go couldn't build the glue for {}:\n{}", what.display(), String::from_utf8_lossy(&o.stderr)));
     }
@@ -291,7 +370,7 @@ fn describe(r: &Req, go: &str, dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&d).map_err(|e| format!("can't make {}: {e}", d.display()))?;
     crate::build::write_if_changed(&d.join("go.mod"), "module volt_describe\n\ngo 1.21\n")?;
     crate::build::write_if_changed(&d.join("main.go"), DESCRIBE)?;
-    let o = Command::new(go).args(["run", "."]).arg(dir).current_dir(&d).env("GOFLAGS", "-mod=mod").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
+    let o = Command::new(go).args(["run", "."]).arg(dir).current_dir(&d).env("GOFLAGS", "-mod=mod").env("GOWORK", "off").output().map_err(|e| format!("use go: can't run {go}: {e} (set $GO to the go to use)"))?;
     if !o.status.success() {
         return Err(format!("use go: can't read the package in {}:\n{}", dir.display(), String::from_utf8_lossy(&o.stderr)));
     }
@@ -621,9 +700,7 @@ func describe(o *types.TypeName, full bool, enums map[*types.TypeName][]*types.C
 			sort.Slice(cs, func(i, j int) bool { return cs[i].Pos() < cs[j].Pos() })
 			emit("enum\t%s\n", name)
 			for _, c := range cs {
-				if v, exact := constant.Int64Val(c.Val()); exact {
-					emit("value\t%s\t%d\n", c.Name(), v)
-				}
+				emit("value\t%s\t%s\n", c.Name(), c.Val().ExactString())
 			}
 			emit("end\n")
 		} else {
@@ -673,6 +750,10 @@ func main() {
 		}
 		files = append(files, f)
 	}
+	// (its imports are its module's, found from its directory: with no flags, go list leaves the
+	// module's go.mod as it is)
+	build.Default.Dir = dir
+	os.Setenv("GOFLAGS", "")
 	// a package that doesn't check (an import go can't find) still says what it can
 	conf := types.Config{Importer: importer.ForCompiler(fset, "source", nil), FakeImportC: true, Error: func(error) {}}
 	pkg, _ = conf.Check(bp.Name, fset, files, nil)
@@ -989,12 +1070,14 @@ struct Reader<'a> {
     gen_gts: BTreeMap<String, GT>,
     /// the instances made (their names as a program spells them: Stack__isize: geom::Stack<isize>)
     inst_texts: BTreeMap<String, String>,
+    /// the named func types being read
+    funcs: Vec<String>,
 }
 
 /// DESCRIBE's output as the glue's model (with the instances of generics these lines ask for) and
 /// the shim's half
 fn read(desc: &str, alias: &str, path: &str, shim_pkg: &str, lines: &[String]) -> (Model, Go) {
-    let mut r = Reader { alias, m: Model::default(), decls: BTreeMap::new(), sigs: Vec::new(), anons: BTreeMap::new(), pkgs: BTreeMap::new(), exprs: BTreeMap::new(), synth: BTreeMap::new(), tps: BTreeMap::new(), variadic: BTreeSet::new(), traits: BTreeSet::new(), impls: BTreeMap::new(), gen_gts: BTreeMap::new(), inst_texts: BTreeMap::new() };
+    let mut r = Reader { alias, m: Model::default(), decls: BTreeMap::new(), sigs: Vec::new(), anons: BTreeMap::new(), pkgs: BTreeMap::new(), exprs: BTreeMap::new(), synth: BTreeMap::new(), tps: BTreeMap::new(), variadic: BTreeSet::new(), traits: BTreeSet::new(), impls: BTreeMap::new(), gen_gts: BTreeMap::new(), inst_texts: BTreeMap::new(), funcs: Vec::new() };
     r.read(desc);
     for l in lines {
         r.instance(l);
@@ -1093,7 +1176,7 @@ impl Reader<'_> {
                 let ms: Vec<GoSig> = self.sigs.iter().filter(|s| s.kind == "iface" && s.recv == *n).cloned().collect();
                 let methods: Vec<Result<Sig, String>> = ms.iter().map(|gs| self.sig(gs, true)).collect();
                 if pass == 0 {
-                    if matches!(d.decl, Decl::Iface("open")) && !methods.is_empty() && methods.iter().all(|s| s.as_ref().is_ok_and(|s| self.bridgeable(s))) {
+                    if matches!(d.decl, Decl::Iface("open")) && !methods.is_empty() && ms.iter().zip(&methods).all(|(gs, s)| s.as_ref().is_ok_and(|s| self.bridgeable(gs, s))) {
                         self.traits.insert(n.clone());
                     }
                     continue;
@@ -1155,7 +1238,7 @@ impl Reader<'_> {
                     if let Some(ie) = self.exprs.get(&format!("dyn_{iv}")).cloned() {
                         // Go's value of the interface (for a call, a slice or a map taking one): as_I()
                         let r = if f[3] == "ptr" { "&$r" } else { "$r" };
-                        let s = Sig { name: format!("as_{iv}"), recv: Recv::Ref, params: Vec::new(), ret: Some(Ty::Named(format!("dyn_{iv}"))), skip: None, src: format!("{ie}({r})"), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("=({ie})({r})")) };
+                        let s = Sig { name: format!("as_{iv}"), recv: Recv::Ref, params: Vec::new(), ret: Some(Ty::Named(format!("dyn_{iv}"))), skip: None, src: format!("{ie}({r})"), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("=({ie})({r})")) };
                         self.m.methods.entry(tv).or_default().push(s);
                     }
                 }
@@ -1171,7 +1254,12 @@ impl Reader<'_> {
         let mut ok = Vec::new();
         for (gs, s) in ms.iter().zip(methods) {
             match s {
-                Ok(s) => ok.push(s),
+                Ok(s) => {
+                    if gs.variadic {
+                        self.variadic.insert(format!("dyn_{}.{}", d.vname, s.name));
+                    }
+                    ok.push(s);
+                }
                 Err(why) => self.m.left_out.push(format!("{n}'s {} ({why})", gs.name)),
             }
         }
@@ -1180,7 +1268,7 @@ impl Reader<'_> {
         } else {
             let why = match d.decl {
                 Decl::Iface("sealed") => Some("it has unexported methods, so in Go only its own package's types have it"),
-                Decl::Iface("open") if !ms.is_empty() => Some("a method takes or gives a type a Volt method can't (a slice of slices or of arrays, say)"),
+                Decl::Iface("open") if !ms.is_empty() => Some("a method takes or gives a type a Volt method can't (a slice of slices, a one-way channel or any number of arguments, say)"),
                 _ => None,
             };
             if let Some(why) = why {
@@ -1210,10 +1298,19 @@ impl Reader<'_> {
         let (vname, module) = match n.split_once('.') {
             Some((a, t)) => {
                 let pkg = self.pkgs.get(a).cloned().unwrap_or_else(|| a.to_string());
-                let taken = self.decls.values().any(|d| d.vname == t);
-                (if taken { format!("{pkg}_{t}") } else { t.to_string() }, vec![pkg])
+                let mut vname = t.to_string();
+                while self.decls.values().any(|d| d.vname == vname) {
+                    vname = if vname == t { second_name(&pkg, t, &decl) } else { format!("{vname}_") };
+                }
+                (vname, vec![pkg])
             }
-            None => (n.to_string(), Vec::new()),
+            None => {
+                // (the package's own type has its name, whichever Go listed first)
+                if let Some(d) = self.decls.values_mut().find(|d| d.vname == n) {
+                    d.vname = second_name(&d.module.concat(), n, &d.decl);
+                }
+                (n.to_string(), Vec::new())
+            }
         };
         self.decls.insert(n.to_string(), DeclInfo { decl, tparams, vname, module });
     }
@@ -1223,7 +1320,7 @@ impl Reader<'_> {
         let module = self.m.types.iter().find(|t| t.name == vn).map(|t| t.module.clone()).unwrap_or_default();
         let mut p = vec![self.alias.to_string()];
         p.extend(module);
-        p.push(vn.to_string());
+        p.push(base(vn).to_string());
         p.join("::")
     }
 
@@ -1249,8 +1346,8 @@ impl Reader<'_> {
                         let r = (|| -> Result<(Ty, Ty), String> { Ok((self.ty(g, Pos::Out)?, self.ty(g, Pos::In)?)) })();
                         match r {
                             Ok((o, i)) => {
-                                let get = Sig { name: f.clone(), recv: Recv::Ref, params: Vec::new(), ret: Some(o), skip: None, src: format!("field {f} {}", self.go_expr(g)), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("=$r.{f}")) };
-                                let set = Sig { name: format!("set_{f}"), recv: Recv::Ref, params: vec![("value".into(), Some(i))], ret: Some(Ty::Unit), skip: None, src: format!("field {f} {}", self.go_expr(g)), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("=$r.{f} = $0")) };
+                                let get = Sig { name: f.clone(), recv: Recv::Ref, params: Vec::new(), ret: Some(o), skip: None, src: format!("field {f} {}", self.go_expr(g)), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("=$r.{f}")) };
+                                let set = Sig { name: format!("set_{f}"), recv: Recv::Ref, params: vec![("value".into(), Some(i))], ret: Some(Ty::Unit), skip: None, src: format!("field {f} {}", self.go_expr(g)), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("=$r.{f} = $0")) };
                                 self.m.methods.entry(vn.to_string()).or_default().extend([get, set]);
                             }
                             Err(why) => self.m.left_out.push(format!("{vn}'s field {f} ({why})")),
@@ -1274,7 +1371,7 @@ impl Reader<'_> {
                 if self.traits.contains(n) {
                     self.m.impls.push((dyn_n.clone(), vn.to_string()));
                     // and a Volt value of a type attaching it, as Go's value of it
-                    let s = Sig { name: "new".into(), recv: Recv::None, params: vec![("value".into(), Some(Ty::Dyn(vn.to_string(), FnPass::Value)))], ret: Some(Ty::Named(dyn_n.clone())), skip: None, src: format!("{expr}(value)"), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("=({expr})($0)")) };
+                    let s = Sig { name: "new".into(), recv: Recv::None, params: vec![("value".into(), Some(Ty::Dyn(vn.to_string(), FnPass::Value)))], ret: Some(Ty::Named(dyn_n.clone())), skip: None, src: format!("{expr}(value)"), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("=({expr})($0)")) };
                     self.m.methods.entry(dyn_n).or_default().push(s);
                 }
             }
@@ -1316,7 +1413,7 @@ impl Reader<'_> {
     fn underlying(&mut self, vn: &str, expr: &str, u: &GT, mut def: TypeDef) -> Result<(), String> {
         def.rust_name = Some(expr.to_string());
         self.exprs.insert(vn.to_string(), expr.to_string());
-        let m = |name: &str, params: Vec<(&str, Ty)>, ret: Ty, call: String| Sig { name: name.into(), recv: Recv::Ref, params: params.into_iter().map(|(n, t)| (n.to_string(), Some(t))).collect(), ret: Some(ret), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("={call}")) };
+        let m = |name: &str, params: Vec<(&str, Ty)>, ret: Ty, call: String| Sig { name: name.into(), recv: Recv::Ref, params: params.into_iter().map(|(n, t)| (n.to_string(), Some(t))).collect(), ret: Some(ret), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("={call}")) };
         let mut ms: Vec<Sig> = Vec::new();
         match u {
             GT::Name(b, a) if a.is_empty() && (basic(b).is_some() || b == "uintptr") => {
@@ -1398,7 +1495,11 @@ impl Reader<'_> {
 
     /// whether a Volt type can have a method of this signature (glue's cb_in and cb_out, with the
     /// shim's: numbers, bools, text, slices of numbers in, and the package's types)
-    fn bridgeable(&self, s: &Sig) -> bool {
+    fn bridgeable(&self, gs: &GoSig, s: &Sig) -> bool {
+        // its types are written in the shim as Volt has them, and Go wants the very same ones
+        if gs.variadic || !gs.params.iter().chain(&gs.results).all(|(_, g)| self.same_in_go(g)) {
+            return false;
+        }
         let arg = |t: &Ty| match t {
             Ty::Prim(_) | Ty::Str | Ty::String | Ty::Named(_) | Ty::Fn(..) => true,
             Ty::Ref(x, _) => matches!(&**x, Ty::Named(_) | Ty::Prim(_)),
@@ -1425,6 +1526,18 @@ impl Reader<'_> {
             t => ret(t),
         };
         s.params.iter().all(|(_, t)| t.as_ref().is_some_and(arg)) && s.ret.as_ref().is_some_and(ret)
+    }
+
+    /// whether g written from its Volt type is g: not a one-way channel, nor a named func type
+    fn same_in_go(&self, g: &GT) -> bool {
+        match g {
+            GT::Chan(d, e) => *d == Dir::Both && self.same_in_go(e),
+            GT::Ptr(e) | GT::Slice(e) | GT::Array(_, e) => self.same_in_go(e),
+            GT::Map(k, v) => self.same_in_go(k) && self.same_in_go(v),
+            GT::Func(ps, rs, _) => ps.iter().chain(rs).all(|g| self.same_in_go(g)),
+            GT::Name(n, args) => !matches!(self.decls.get(n).map(|d| &d.decl), Some(Decl::Named(GT::Func(..)))) && args.iter().all(|g| self.same_in_go(g)),
+            GT::Empty | GT::Anon(_) => true,
+        }
     }
 
     /// whether struct n is one Volt holds by value (glue's rule: every field exported and a number,
@@ -1454,7 +1567,7 @@ impl Reader<'_> {
     /// static methods of type vn the shim makes: name, parameters, the Go expression (template)
     fn statics(&mut self, vn: &str, fs: &[(&str, Vec<(&str, Ty)>, String)]) {
         for (name, ps, call) in fs {
-            let s = Sig { name: name.to_string(), recv: Recv::None, params: ps.iter().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect(), ret: Some(Ty::Named(vn.to_string())), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("={call}")) };
+            let s = Sig { name: name.to_string(), recv: Recv::None, params: ps.iter().map(|(n, t)| (n.to_string(), Some(t.clone()))).collect(), ret: Some(Ty::Named(vn.to_string())), skip: None, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("={call}")) };
             self.m.methods.entry(vn.to_string()).or_default().push(s);
         }
     }
@@ -1571,7 +1684,7 @@ impl Reader<'_> {
                 if let Some(Some((text, _, _))) = self.tps.get(n) {
                     return ident(text);
                 }
-                let mut s = self.vname(n).replace('.', "_");
+                let mut s = self.vname(n).replace("::", "_").replace('.', "_");
                 for x in a {
                     s = format!("{s}_{}", self.mangle(x));
                 }
@@ -1663,7 +1776,16 @@ impl Reader<'_> {
                     return self.instance_ty(n, &d, args);
                 }
                 match &d.decl {
-                    Decl::Named(f @ GT::Func(..)) => self.ty(f, pos),
+                    Decl::Named(f @ GT::Func(..)) => {
+                        // type F func() F
+                        if self.funcs.contains(n) {
+                            return Err(format!("its type {n} is a func that takes or gives itself"));
+                        }
+                        self.funcs.push(n.clone());
+                        let t = self.ty(f, pos);
+                        self.funcs.pop();
+                        t
+                    }
                     Decl::Iface(_) if self.traits.contains(n) && pos != Pos::Elem => Ok(Ty::Dyn(d.vname.clone(), FnPass::Value)),
                     Decl::Iface(_) => Ok(Ty::Named(format!("dyn_{}", d.vname))),
                     _ => Ok(Ty::Named(d.vname.clone())),
@@ -1816,7 +1938,7 @@ impl Reader<'_> {
             self.exprs.insert(vn.into(), "error".into());
             self.m.types.push(TypeDef { module: Vec::new(), name: vn.into(), generic: false, fields: None, variants: None, is_enum: false, clone: true, opaque: false, params: Vec::new(), rust_name: Some("error".into()) });
             self.statics(vn, &[("new", vec![("text", Ty::Str)], "errNew($0)".into())]);
-            let s = Sig { name: "Error".into(), recv: Recv::Ref, params: Vec::new(), ret: Some(Ty::Str), skip: None, src: "func (error) Error() string".into(), generics: Vec::new(), thread_bounds: Vec::new(), call: None };
+            let s = Sig { name: "Error".into(), recv: Recv::Ref, params: Vec::new(), ret: Some(Ty::Str), skip: None, src: "func (error) Error() string".into(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None };
             self.m.methods.entry(vn.into()).or_default().push(s);
         }
         Ok(Ty::Named(vn.into()))
@@ -2086,7 +2208,7 @@ impl Reader<'_> {
         };
         // a trait method's interface values: their handles (dyn_I), whichever way they go
         let (params, ret) = if in_trait { (params.into_iter().map(|(n, t)| (n, t.map(dyn_handle))).collect(), dyn_handle(ret)) } else { (params, ret) };
-        Ok(Sig { name: gs.name.clone(), recv, params, ret: Some(ret), skip: None, src: gs.src.clone(), generics: Vec::new(), thread_bounds: Vec::new(), call: None })
+        Ok(Sig { name: gs.name.clone(), recv, params, ret: Some(ret), skip: None, src: gs.src.clone(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: None })
     }
 
     /// an exported constant: a val of its type (a named basic type's: { value: V })
@@ -2121,8 +2243,8 @@ impl Reader<'_> {
         match r {
             Ok((o, i)) => {
                 let src = format!("var {name} {}", self.go_expr(&g));
-                self.m.fns.push((Vec::new(), Sig { name: name.into(), recv: Recv::None, params: Vec::new(), ret: Some(o), skip: None, src: src.clone(), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("=m.{name}")) }));
-                self.m.fns.push((Vec::new(), Sig { name: format!("set_{name}"), recv: Recv::None, params: vec![("value".into(), Some(i))], ret: Some(Ty::Unit), skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), call: Some(format!("=m.{name} = $0")) }));
+                self.m.fns.push((Vec::new(), Sig { name: name.into(), recv: Recv::None, params: Vec::new(), ret: Some(o), skip: None, src: src.clone(), generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("=m.{name}")) }));
+                self.m.fns.push((Vec::new(), Sig { name: format!("set_{name}"), recv: Recv::None, params: vec![("value".into(), Some(i))], ret: Some(Ty::Unit), skip: None, src, generics: Vec::new(), thread_bounds: Vec::new(), field: false, call: Some(format!("=m.{name} = $0")) }));
             }
             Err(why) => self.m.left_out.push(format!("{name} ({why})")),
         }
@@ -2513,6 +2635,10 @@ impl Lang for Go {
     }
 
     fn cb_types(&self) -> bool {
+        true
+    }
+
+    fn nulls(&self) -> bool {
         true
     }
 

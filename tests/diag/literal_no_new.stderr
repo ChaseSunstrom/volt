@@ -1,0 +1,15 @@
+error: missing field 'y' (it has no default)
+   ┌─ tests/diag/literal_no_new.volt:19:20
+   │
+19 │     val p: plain = { x: 1 };
+   │                    ^^^^^^^^
+
+error: missing field 'x' (it has no default)
+   ┌─ tests/diag/literal_no_new.volt:23:19
+   │
+23 │     val m: made = {};
+   │                   ^^
+   │
+   = help: make one with made::new(...)
+
+error: aborting due to 2 errors

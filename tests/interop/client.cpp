@@ -37,6 +37,12 @@ int main() {
     } catch (const mathlib::error &e) {
         std::printf("error %s\n", e.code == mathlib::math_error::NEGATIVE ? "negative" : "?");
     }
+    std::printf("word %d %lld ", (int)mathlib::mathlib_ml_word(mathlib::ml_word::None), (long long)mathlib::mathlib_ml_word(mathlib::ml_word::HUGE_));
+    try {
+        mathlib::mathlib_ml_word(mathlib::ml_word::self);
+    } catch (const mathlib::error &e) {
+        std::printf("%s\n", e.code == mathlib::ml_odd::class_ ? "class" : "?");
+    }
     std::printf("greet %s\n", mathlib::ml_greet("volt").c_str());
     std::printf("repeat %s\n", mathlib::ml_repeat("ab", 2).c_str());
     try {

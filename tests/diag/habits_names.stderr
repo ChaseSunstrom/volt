@@ -1,0 +1,73 @@
+error: unknown type 'int'
+  ┌─ tests/diag/habits_names.volt:2:15
+  │
+2 │ fn c_types(a: int, b: float) -> void {
+  │               ^^^
+  │
+  = help: Volt's is i32
+
+error: unknown name 'printf'
+  ┌─ tests/diag/habits_names.volt:6:5
+  │
+6 │     printf("%d\n", 1);
+  │     ^^^^^^
+  │
+  = help: to print: use std::io; then std::println("{} {}", a, b);
+
+error: unknown name 'NULL'
+   ┌─ tests/diag/habits_names.volt:10:19
+   │
+10 │     val p: i32* = NULL;
+   │                   ^^^^
+   │
+   = help: Volt's is null
+
+error: unknown name 'i32'
+   ┌─ tests/diag/habits_names.volt:14:13
+   │
+14 │     val b = i32(a);
+   │             ^^^
+   │
+   = help: a cast is x as i32, or @cast<i32>(x)
+
+error: unknown type 'T'
+   ┌─ tests/diag/habits_names.volt:17:18
+   │
+17 │ fn undeclared(x: T) -> void {
+   │                  ^
+   │
+   = help: a type parameter is declared in front of the fn or struct: <T: type> fn ...
+
+error: unknown name 'CIRCLE'
+   ┌─ tests/diag/habits_names.volt:26:20
+   │
+26 │     val x: shape = CIRCLE(1.0);
+   │                    ^^^^^^
+   │
+   = help: shape::CIRCLE names the variant; where that enum is wanted, .CIRCLE does too
+
+error: str has no method 'length'
+   ┌─ tests/diag/habits_names.volt:30:13
+   │
+30 │     val n = s.length();
+   │             ^^^^^^^^^^
+   │
+   = help: how many it holds is a field: x.len
+
+error: list has no field 'length'
+   ┌─ tests/diag/habits_names.volt:38:12
+   │
+38 │     return x.length;
+   │            ^^^^^^^^
+   │
+   = help: did you mean 'len'?
+
+error: i32? has no method 'unwrap'
+   ┌─ tests/diag/habits_names.volt:42:13
+   │
+42 │     val n = x.unwrap();
+   │             ^^^^^^^^^^
+   │
+   = help: it may be null: if (x) { ... } has its value inside, and x ?? y is y for null
+
+error: aborting due to 9 errors

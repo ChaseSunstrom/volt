@@ -36,6 +36,9 @@ fn main() -> void {
 Inside a namespace, its own names (and those of the namespaces around it) are reachable without a
 prefix.
 
+A namespace can have the name of a type beside it. Its `val`s are then the type's constants:
+`ring::SIZE`, with a `struct ring` and a `namespace ring { val SIZE: i32 = 4; }`.
+
 ## use
 
 `use a::b::c;` makes `c`'s members reachable through the first namespace of the path, `a`: so
@@ -64,15 +67,16 @@ by path: std attaches `min` to slices, and after `use std::math;`, `std::min(a, 
 function.
 
 `use { "header.h" } as c;` is different: it imports a C header into namespace `c`. See
-[C interop](/volt-bootstrap/interop/c/).
+[C interop](/volt/interop/c/).
 
 ## Globals
 
 `val` and `var` work at the top level and in namespaces. A global's value must be known at compile
 time: arithmetic and bit operations over constants and other `val` globals work (`1 << 13`,
-`FLAG | 0x10`), and so do calls to `comptime` functions. The result must fit the global's type. A
-literal of constants works too (an array, a struct, an enum variant with its payload, an
-optional), and so does another global's address (`val at: i32* = &hits;`).
+`FLAG | 0x10`), `@cast` and `@bitcast` between numbers too, and so do calls to `comptime` functions.
+The result must fit the global's type. A literal of constants works too (an array, a struct, an enum
+variant with its payload, an optional), and so does another global's address
+(`val at: i32* = &hits;`).
 
 ```volt
 use std::io;
@@ -94,7 +98,7 @@ fn main() -> void {
 
 A `static` local keeps its value between calls: `static var calls: i32 = 0;` inside a function.
 `@attributes([@thread_local])` on a global `var` gives each thread its own copy (see
-[Attributes](/volt-bootstrap/guide/comptime/#attributes)).
+[Attributes](/volt/guide/comptime/#attributes)).
 
 ## Visibility
 
@@ -109,11 +113,16 @@ fn helper() -> i32 { return 1; }                // its own
 ```
 
 A program's own files never need `public`: everything they declare is visible, to std's templates
-too (`internal` still keeps a declaration to the program). A struct's fields and an enum's variants
-go with their type (`internal` on a field hides it outside its package: naming it in source there, to read, write or set it in a literal, is the error, while reflection and `@derive` see every field), an `export fn` is
-public, and so are the functions in an `attach some_trait -> T { }` block, which are the trait's.
-Templates are fine: a std template that calls one of std's own helpers still works when your
-program instantiates it.
+too (`internal` still keeps a declaration to the program). Some declarations go with another:
+
+- A struct's fields and an enum's variants are as visible as their type. `internal` on a field hides
+  it outside its package, where naming it (to read, write or set it in a literal) is an error;
+  reflection and `@derive` still see every field.
+- An `export fn` is public, and so are the functions in an `attach some_trait -> T { }` block, which
+  are the trait's.
+
+Templates are fine: a std template that calls one of std's own helpers still works when your program
+instantiates it.
 
 ## Packages
 
@@ -121,4 +130,4 @@ A program's own files (every file on the command line) share one top level, so e
 others declare. A package is a directory of `.volt` files, and each of its files is wrapped in
 `namespace NAME`. That's all std is: every std file is inside `namespace std`. You give voltc
 packages with `--pkg NAME=DIR` (bolt does it for dependencies), and the program reaches them as
-`NAME::...`. See [Packages and std](/volt-bootstrap/voltc/packages/).
+`NAME::...`. See [Packages and std](/volt/voltc/packages/).

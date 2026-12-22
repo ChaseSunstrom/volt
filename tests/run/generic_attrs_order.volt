@@ -1,4 +1,4 @@
-// attributes and generic parameters in either order (T-0173)
+// attributes and generic parameters in either order
 use std::io;
 
 <T: type>

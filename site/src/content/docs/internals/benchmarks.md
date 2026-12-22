@@ -76,21 +76,25 @@ cargo test --release --test bench -- --ignored --nocapture
 The harness builds each program eight ways. C is built with clang `-O2` and with gcc `-O2`, C++
 with clang++ `-O2 -std=c++20`, Rust with `rustc --edition 2024 -C opt-level=3`, and Zig with
 `zig build-exe -O ReleaseFast` (which builds for the host CPU, Zig's default). Zig is found on
-`PATH` or in `~/.local/bin`; without it the Zig column shows "—". Volt is built with `--release`
-through both of voltc's backends: C, compiled by clang and by gcc, and LLVM. Each build runs best of
-three, and every build has to print the same output.
-`BENCH_ONLY=nbody,sort` runs only some of the programs, and `BENCH_RUNS=5` takes the best of five.
-`BENCH_MAX_RATIO=1.25` fails when a Volt build takes more than 1.25 times as long as C (clang). A
-full run rewrites the table below.
+`PATH` or in `~/.local/bin`; without it the Zig column shows "—". The others have to be installed.
+Volt is built with `--release` through both of voltc's backends: C, compiled by clang and by gcc, and
+LLVM. Each build runs best of three, and every build has to print the same output. A run of every
+program rewrites the table below; run it on a machine doing nothing else.
 
-To see where one of them spends its time, run it under [`bolt hot`](/volt-bootstrap/bolt/commands/#finding-the-hot-spots):
+| Variable | |
+| --- | --- |
+| `BENCH_ONLY=nbody,sort` | only these programs (and the table stays as it is) |
+| `BENCH_RUNS=5` | the best of five |
+| `BENCH_MAX_RATIO=1.25` | fail when a Volt build takes more than 1.25 times as long as C (clang) |
+
+To see where one of them spends its time, run it under [`bolt hot`](/volt/bolt/commands/#finding-the-hot-spots):
 `bolt hot bench/binary_trees/main.volt -- 18`.
 
 ## Results
 
 A full run writes what follows: the machine and toolchain it ran on, then the times. Each time is
 the best of the runs, and each one after C (clang) also shows its ratio to it (below 1.00x is
-faster); "—" marks a compiler that wasn't installed. Times move a few percent between runs;
+faster); "—" means Zig wasn't installed. Times move a few percent between runs;
 differences that small are noise.
 
 <!-- bench:start -->
@@ -162,7 +166,7 @@ Measured 2026-10-09 on:
   backend hands clang C that does what the C program does, and the LLVM backend emits the same IR
   clang would.
 - **Release builds check bounds.** Indexing and slicing stay checked in `--release`, as one
-  compare and a trap instruction ([safety](/volt-bootstrap/guide/safety/#release-builds)). Most
+  compare and a trap instruction ([safety](/volt/guide/safety/#release-builds)). Most
   rows don't notice: the compiler drops a check it can prove, and a loop over `0..xs.len` proves
   its own. The rows that index with values only known at run time pay: `vm_interp` (its stack
   pointer, local slots and program counter) is 1.05x where it was 0.62x unchecked, and `lz77`
@@ -194,7 +198,7 @@ Measured 2026-10-09 on:
   `memset` the C program calls. (Filling with `push` was 14% slower: each push stores the length
   back, and a byte store may alias it, so the loop can't be turned into a memset.)
 - **`binary_trees`: free lists beat `malloc`.** In a `--release` build std's default allocator
-  takes small blocks from per-thread free lists ([allocators](/volt-bootstrap/std/allocators/)), so
+  takes small blocks from per-thread free lists ([allocators](/volt/std/allocators/)), so
   a `box` costs a load and a store, and a `box<node>?` is a pointer, so a node is 16 bytes like
   C's. The C and C++ programs call `malloc` and `new` for every node (before the free lists, Volt
   was 1.14x to 1.18x). A C program with its own pool would match it:

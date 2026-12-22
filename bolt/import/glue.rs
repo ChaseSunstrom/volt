@@ -79,6 +79,9 @@ pub enum Ty {
     Map(Box<Ty>, Box<Ty>),
     /// a set (Rust's HashSet and BTreeSet): a Volt std::set<T>, copied each way
     Set(Box<Ty>),
+    /// a number, char or String behind a reference (Rust's &i32, &String): the value itself in Volt,
+    /// which the shim lends going in and reads through coming out
+    Lent(Box<Ty>),
     /// a boxed value (Rust's Box<T> of a type that isn't a trait): the T itself, which the shim
     /// boxes going in and unboxes coming out
     Boxed(Box<Ty>),
@@ -110,6 +113,17 @@ pub enum FnPass {
     Ref,
     MutRef,
     Boxed,
+}
+
+/// a type's or trait's own name: Point, of the model's Point or geo::Point
+pub fn base(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// what the model calls module's type (or trait) `name`: the name, or its path when `taken` says
+/// another module's has the name already
+pub fn key_of(module: &[String], name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) { name.to_string() } else { format!("{}::{name}", module.join("::")) }
 }
 
 pub const PRIMS: &[&str] = &["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize", "f32", "f64", "bool"];
@@ -178,13 +192,26 @@ pub struct Sig {
     pub generics: Vec<String>,
     /// type parameters' Send and Sync bounds (Rust's), as Volt's: ("T", "send + sync")
     pub thread_bounds: Vec<(String, String)>,
-    /// an instance's callee in its own language (largest::<i32>), in place of name
+    /// a handle's field read or written (Model::fields), which can't panic: no try_ form. (Go's
+    /// can, through a nil pointer: its fields are methods like its others)
+    pub field: bool,
+    /// an instance's callee in its own language (largest::<i32>), in place of name; a field's read
+    /// or write is the whole expression ($r its receiver, $a its value: $r.title = $a)
     pub call: Option<String>,
+}
+
+impl Sig {
+    /// what one of the language's std traits gave the type (Rust's Display: to_string)
+    fn std_impl(&self) -> bool {
+        self.src.strip_prefix(&self.name).is_some_and(|r| r.starts_with(" (impl "))
+    }
 }
 
 #[derive(Clone)]
 pub struct TypeDef {
     pub module: Vec<String>,
+    /// what Ty::Named and the model's maps call it: its name, after its module's (geo::Point) when
+    /// another module has a type of that name (base() is the name alone)
     pub name: String,
     pub generic: bool,
     /// a struct's fields (name, visible from outside, type), None for one without named fields
@@ -206,6 +233,7 @@ pub struct TypeDef {
 #[derive(Clone)]
 pub struct TraitDef {
     pub module: Vec<String>,
+    /// its name, or its path, as a TypeDef's
     pub name: String,
     /// its methods, each with whether it has a body there (a Volt type may leave those out)
     pub methods: Vec<(Sig, bool)>,
@@ -240,6 +268,9 @@ pub struct Model {
     pub consts: Vec<(Vec<String>, String, String, String)>,
     /// methods by type name
     pub methods: BTreeMap<String, Vec<Sig>>,
+    /// a type's fields by its name, as x() and set_x(v), for when it's a handle (a plain struct has
+    /// them as they are); a method of its own of the name wins
+    pub fields: BTreeMap<String, Vec<Sig>>,
     pub traits: Vec<TraitDef>,
     /// (type, trait): the types implementing the traits
     pub impls: Vec<(String, String)>,
@@ -252,6 +283,60 @@ pub struct Model {
     pub externs: Vec<(Vec<String>, String)>,
     /// type aliases (module, name, the type it names): Volt's `type name = T;`
     pub aliases: Vec<(Vec<String>, String, Ty)>,
+    /// the glue the compiler rejected (as Part names it), and why: what it's for is left out
+    pub barred: BTreeMap<String, String>,
+}
+
+/// a part of a shim that can be left out: what it's for (a function's symbol, type T, trait T or a
+/// closure's type), and its lines in the shim (from 1)
+pub struct Part {
+    pub key: String,
+    pub lines: std::ops::Range<usize>,
+}
+
+/// the parts of `shim` a compiler's errors are about, and what it says of each: an error's own
+/// place, else the first the lines after it name (a call that led there). Code that isn't even
+/// syntax confuses what comes after it, so then only the first part is to blame
+pub fn blame(parts: &[Part], shim: &std::path::Path, errors: &str) -> Vec<(String, String)> {
+    let name = |p: Option<&std::ffi::OsStr>| p.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (file, dir) = (name(shim.file_name()), name(shim.parent().and_then(|d| d.file_name())));
+    // the shim's lines a line of the errors names: FILE:12 or FILE(12, with the shim's directory
+    // before it, or none (another file can have its name)
+    let places = |l: &str| -> Vec<usize> {
+        let ours = |i: usize| {
+            let before = l[..i].rsplit(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+            matches!(before, "" | "./" | ".\\") || before.strip_suffix(['/', '\\']).is_some_and(|d| d.rsplit(['/', '\\']).next() == Some(&dir))
+        };
+        let at = |i: usize| l[i + file.len()..].strip_prefix([':', '(']).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+        l.match_indices(&file).filter(|(i, _)| ours(*i)).filter_map(|(i, _)| at(i)).collect()
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut first: Option<(usize, (String, String))> = None;
+    let mut why: Option<String> = None;
+    for l in errors.lines() {
+        // rustc's error[E0308]: what, and FILE:1:2: error: what (error CS0246: what)
+        let t = l.trim_start();
+        let what = if t.starts_with("error") { Some(t) } else { l.find(": error").map(|i| &l[i + 2..]) };
+        if let Some(w) = what {
+            why = w.split_once(": ").map(|x| x.1.trim().to_string());
+        }
+        let Some(w) = &why else { continue };
+        if let Some(p) = places(l).into_iter().find_map(|n| parts.iter().find(|p| p.lines.contains(&n))) {
+            if syntax(w) && first.as_ref().is_none_or(|f| p.lines.start < f.0) {
+                first = Some((p.lines.start, (p.key.clone(), w.clone())));
+            }
+            if !out.iter().any(|o| o.0 == p.key) {
+                out.push((p.key.clone(), w.clone()));
+            }
+            why = None;
+        }
+    }
+    first.map_or(out, |f| vec![f.1])
+}
+
+/// is a compiler's error (C#'s, Go's) about syntax?
+fn syntax(e: &str) -> bool {
+    e.starts_with("syntax error") || matches!(e.split(':').next(), Some("CS1001" | "CS1002" | "CS1003" | "CS1026" | "CS1031" | "CS1056" | "CS1513" | "CS1514" | "CS1519" | "CS1525"))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -302,6 +387,11 @@ pub trait Lang {
     /// import's types too (a plain struct's copy, a handle the function owns, an enum) and slices
     /// of numbers, and takes them back as results; else numbers, bools, chars and text alone
     fn cb_types(&self) -> bool {
+        false
+    }
+    /// whether the language's null is a value of every handle's type (Go's nil, .NET's null), so
+    /// Volt can ask (is_null())
+    fn nulls(&self) -> bool {
         false
     }
     /// whether its shim hands t to a Volt function it calls (a closure's or a trait method's
@@ -430,6 +520,8 @@ pub struct Gen<'a> {
     helpers: String,
     modules: BTreeMap<Vec<String>, String>,
     left_out: Vec<String>,
+    /// the parts of `shim` that can be left out: each one's key, and where it is
+    parts: Vec<(String, std::ops::Range<usize>)>,
     /// the shim's symbols so far (overloads get one each), and the Volt signatures
     syms: BTreeSet<String>,
     sigs: BTreeSet<String>,
@@ -462,22 +554,65 @@ pub fn zero(p: &str) -> &'static str {
     }
 }
 
+/// a fieldless enum's value as it crosses, an i64: one past an i64's (a u64's) as its bits
+pub fn tag(x: i128) -> i64 {
+    x as i64
+}
+
+/// the i-th of a tuple's elements' `name: `, or nothing for one without a name, or whose name
+/// another before it has in Volt (match and match_)
+fn elem_name(es: &[(String, Ty)], i: usize) -> String {
+    let name = |i: usize| volt_name(&es[i].0);
+    if matches!(es[i].0.as_str(), "" | "_") || (0..i).any(|j| name(j) == name(i)) { String::new() } else { format!("{}: ", name(i)) }
+}
+
+/// has an enum values, and does an i64, or else a u64, hold each?
+fn one_width(vs: &[(String, i128)]) -> bool {
+    let all = |least: i128, most: i128| vs.iter().all(|v| (least..=most).contains(&v.1));
+    !vs.is_empty() && (all(i64::MIN.into(), i64::MAX.into()) || all(0, u64::MAX.into()))
+}
+
 impl<'a> Gen<'a> {
     pub fn new(m: &'a Model, alias: &str, lang: &'a dyn Lang) -> Gen<'a> {
         let mut types: BTreeMap<String, TypeInfo> = BTreeMap::new();
+        let mut left_out = Vec::new();
         let mut dup = BTreeSet::new();
+        // the types' Volt names, each one type's or trait's (match and match_ are one there)
+        // (the import's own come first)
+        let own = |what: &str| ((vec![], format!("{}_{what}", lang.short())), String::new());
+        let mut names: BTreeMap<(Vec<String>, String), String> = BTreeMap::from([own("error"), own("shim")]);
+        let mut clash = |module: &[String], name: &str| {
+            let key = (module.iter().map(|m| volt_name(m)).collect(), volt_name(base(name)));
+            *names.entry(key).or_insert_with(|| name.to_string()) != name
+        };
         for d in &m.types {
-            if d.generic {
+            if d.generic || m.barred.contains_key(&format!("type {}", d.name)) {
+                continue;
+            }
+            if clash(&d.module, &d.name) {
+                left_out.push(format!("{} (another declaration has its Volt name)", d.name));
                 continue;
             }
             if types.contains_key(&d.name) {
                 dup.insert(d.name.clone());
             }
-            let kind = if d.is_enum && d.variants.is_some() { Kind::Enum } else { Kind::Handle };
-            types.insert(d.name.clone(), TypeInfo { def: d.clone(), kind });
+            let kind = if d.is_enum && d.variants.as_ref().is_some_and(|vs| one_width(vs)) { Kind::Enum } else { Kind::Handle };
+            let mut def = d.clone();
+            // (Volt's has one name a value: C#'s Default = None, say, is another name for None)
+            if let Some(vs) = def.variants.as_mut().filter(|_| kind == Kind::Enum) {
+                let mut values = BTreeSet::new();
+                vs.retain(|(n, x)| {
+                    let first = values.insert(*x);
+                    if !first {
+                        left_out.push(format!("{}::{n} (another name of a value it has)", d.name));
+                    }
+                    first
+                });
+            }
+            types.insert(d.name.clone(), TypeInfo { def, kind });
         }
         for n in dup {
-            types.remove(&n); // two types of one name in different modules: neither is used
+            types.remove(&n); // two types a language's reader gave one name: neither is used
         }
         // plain structs: every field visible and plain, until nothing changes
         loop {
@@ -489,7 +624,10 @@ impl<'a> Gen<'a> {
                     continue;
                 }
                 let Some(fields) = &ti.def.fields else { continue };
+                // (two fields that are one in Volt, match and match_, can't both be there)
+                let names: BTreeSet<String> = fields.iter().map(|(f, ..)| volt_name(f)).collect();
                 let plain = !fields.is_empty()
+                    && names.len() == fields.len()
                     && fields.iter().all(|(_, public, t)| {
                         *public
                             && match t {
@@ -510,8 +648,28 @@ impl<'a> Gen<'a> {
         let mut traits: BTreeMap<String, TraitDef> = BTreeMap::new();
         let mut dup = BTreeSet::new();
         for t in &m.traits {
-            if traits.insert(t.name.clone(), t.clone()).is_some() {
-                dup.insert(t.name.clone());
+            if clash(&t.module, &t.name) {
+                left_out.push(format!("trait {} (another declaration has its Volt name)", t.name));
+                continue;
+            }
+            let mut t = t.clone();
+            // (of two methods that are one in Volt, the second is left out; a type has to have it
+            // when it has no body, so then no Volt type can be one)
+            let mut seen = BTreeSet::new();
+            t.methods.retain(|(s, provided)| {
+                let first = seen.insert(volt_name(&s.name));
+                if !first {
+                    let why = format!("another of its methods has {}'s Volt name", s.name);
+                    if *provided {
+                        left_out.push(format!("trait {}'s {} ({why})", t.name, s.name));
+                    } else if t.skip.is_none() {
+                        t.skip = Some(why);
+                    }
+                }
+                first
+            });
+            if let Some(same) = traits.insert(t.name.clone(), t) {
+                dup.insert(same.name);
             }
         }
         for n in dup {
@@ -524,13 +682,13 @@ impl<'a> Gen<'a> {
                 continue;
             }
             if value_use(m, &e) {
-                err_sets.insert(e.clone(), format!("{e}_error"));
+                err_sets.insert(e.clone(), format!("{}_error", volt_name(base(&e))));
             } else {
                 types.remove(&e);
-                err_sets.insert(e.clone(), e.clone());
+                err_sets.insert(e.clone(), volt_name(base(&e)));
             }
         }
-        Gen { colls: false, m, alias: alias.to_string(), lang, types, vec_elems: BTreeSet::new(), elem_types: BTreeSet::new(), keyed: BTreeSet::new(), strs: false, errors: false, shim: String::new(), ext: String::new(), helpers: String::new(), modules: BTreeMap::new(), left_out: Vec::new(), syms: BTreeSet::new(), sigs: BTreeSet::new(), tramps: Vec::new(), fn_handles: Vec::new(), fn_tys: Vec::new(), traits, made_traits: BTreeSet::new(), made_foreign: BTreeSet::new(), block: None, put_string: false, pushes: BTreeMap::new(), err_sets }
+        Gen { colls: false, m, alias: alias.to_string(), lang, types, vec_elems: BTreeSet::new(), elem_types: BTreeSet::new(), keyed: BTreeSet::new(), strs: false, errors: false, shim: String::new(), ext: String::new(), helpers: String::new(), modules: BTreeMap::new(), left_out, parts: Vec::new(), syms: BTreeSet::new(), sigs: BTreeSet::new(), tramps: Vec::new(), fn_handles: Vec::new(), fn_tys: Vec::new(), traits, made_traits: BTreeSet::new(), made_foreign: BTreeSet::new(), block: None, put_string: false, pushes: BTreeMap::new(), err_sets }
     }
 
     /// the Volt declaration of shim function sym (params: "name: type"): an extern "C" fn, or for
@@ -561,15 +719,17 @@ impl<'a> Gen<'a> {
     pub fn volt_path(&self, def: &TypeDef) -> String {
         let mut p = vec![self.alias.clone()];
         p.extend(def.module.iter().map(|m| volt_name(m)));
-        p.push(def.name.clone());
+        p.push(volt_name(base(&def.name)));
         p.join("::")
     }
 
     /// a name for the glue's helpers of a type (a__b__T: `__` keeps module a_b's T apart)
     pub fn mangle(def: &TypeDef) -> String {
-        let mut p = def.module.clone();
-        p.push(def.name.clone());
-        p.join("__")
+        Self::mangle_path(&def.module, &def.name)
+    }
+
+    fn mangle_path(module: &[String], name: &str) -> String {
+        module.iter().map(String::as_str).chain([base(name)]).map(volt_name).collect::<Vec<_>>().join("__")
     }
 
     /// a parameter's Volt name, kept apart from the glue's own locals (o, e, a0...)
@@ -577,6 +737,39 @@ impl<'a> Gen<'a> {
         let v = volt_name(n);
         let glue = matches!(v.as_str(), "o" | "o_n" | "o_has" | "e" | "e_n" | "a_this" | "this") || (v.len() > 1 && (v.starts_with('a') || v.starts_with('o')) && v[1..].chars().all(|c| c.is_ascii_digit()));
         if glue { format!("{v}_") } else { v }
+    }
+
+    /// a function's parameters' Volt names, each its own (match and match_ are one there: the
+    /// second is match__)
+    fn param_names(ps: &[(String, Option<Ty>)]) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        ps.iter()
+            .map(|(n, _)| {
+                let mut n = Self::param_name(n);
+                while !seen.insert(n.clone()) {
+                    n.push('_');
+                }
+                n
+            })
+            .collect()
+    }
+
+    /// is there a try_NAME already where s is (a crate has get and try_get)? It keeps its name, and
+    /// s has no try_ form
+    fn has_try(&mut self, module: &[String], s: &Sig, self_ty: Option<&str>) -> bool {
+        let name = volt_name(&format!("try_{}", s.name));
+        let same = |o: &Sig| volt_name(&o.name) == name && o.params.len() == s.params.len() && (o.recv == Recv::None) == (s.recv == Recv::None);
+        let has = match self_ty {
+            None => self.m.fns.iter().any(|(m, o)| m == module && same(o)),
+            Some(t) => {
+                let of = self.m.impls.iter().filter(|(ty, _)| ty == t).map(|(_, tr)| tr);
+                self.m.methods.get(t).is_some_and(|ms| ms.iter().any(same)) || of.filter_map(|tr| self.traits.get(tr)).any(|tr| tr.methods.iter().any(|(o, _)| same(o)))
+            }
+        };
+        if has {
+            self.left_out.push(format!("{}{}'s try_ form ({name} is another's name)", self_ty.map_or(String::new(), |t| format!("{t}::")), s.name));
+        }
+        has
     }
 
     /// Volt code that stops the program when handle `h` (an expression) is empty
@@ -644,7 +837,7 @@ impl<'a> Gen<'a> {
         };
         match t {
             // the boxed value itself (the other side boxes it)
-            Ty::Boxed(x) | Ty::Shared(x, _) => return self.volt_param_at(name, x, &a, i),
+            Ty::Boxed(x) | Ty::Shared(x, _) | Ty::Lent(x) => return self.volt_param_at(name, x, &a, i),
             Ty::Cow(x) => return self.volt_param_at(name, x, &a, i),
             // a map or set the call may change (Rust's &mut HashMap): passed as a lent one is, its
             // keys and values (elements) coming back in out lists that replace Volt's when the call
@@ -995,7 +1188,11 @@ impl<'a> Gen<'a> {
         let ns = self.shim_ns();
         Some(match t {
             // the boxed value itself (the other side unboxes it)
-            Ty::Boxed(x) | Ty::Shared(x, _) => return self.volt_out(x, o),
+            Ty::Boxed(x) | Ty::Shared(x, _) | Ty::Lent(x) => return self.volt_out(x, o),
+            Ty::Opt(x) if matches!(**x, Ty::Lent(_)) => {
+                let Ty::Lent(x) = &**x else { return None };
+                return self.volt_out(&Ty::Opt(x.clone()), o);
+            }
             // (a reference to a Vec: as a slice of it)
             Ty::Ref(l, false) if matches!(**l, Ty::Vec(_)) => {
                 let Ty::Vec(e) = &**l else { return None };
@@ -1112,7 +1309,7 @@ impl<'a> Gen<'a> {
             Ty::Tuple(es) => {
                 let mut t = VoltOut { ext: Vec::new(), locals: Vec::new(), args: Vec::new(), value: String::new(), ty: String::new() };
                 let (mut vals, mut tys) = (Vec::new(), Vec::new());
-                for (i, (n, et)) in es.iter().enumerate() {
+                for (i, (_, et)) in es.iter().enumerate() {
                     let x = self.volt_out(et, &format!("{o}{i}"))?;
                     // (an optional's value needs its has check: not an expression)
                     if x.ty.ends_with('?') {
@@ -1122,7 +1319,7 @@ impl<'a> Gen<'a> {
                     t.locals.extend(x.locals);
                     t.args.extend(x.args);
                     vals.push(x.value);
-                    tys.push(if n.is_empty() || n == "_" { x.ty } else { format!("{}: {}", volt_name(n), x.ty) });
+                    tys.push(elem_name(es, i) + &x.ty);
                 }
                 t.value = format!("({})", vals.join(", "));
                 t.ty = format!("({})", tys.join(", "));
@@ -1172,7 +1369,7 @@ impl<'a> Gen<'a> {
         }
         let mut path: Vec<&str> = module.iter().map(String::as_str).collect();
         if let Some(t) = self_ty {
-            path.push(t);
+            path.push(base(t));
         }
         if let Some(tr) = &block {
             path.push(tr);
@@ -1180,12 +1377,16 @@ impl<'a> Gen<'a> {
         path.push(&s.name);
         // an overload gets a symbol of its own
         let mut sym = self.sym(&path);
-        let base = sym.clone();
+        let first = sym.clone();
         for n in 2.. {
             if !self.syms.contains(&sym) {
                 break;
             }
-            sym = format!("{base}_{n}");
+            sym = format!("{first}_{n}");
+        }
+        if let Some(why) = self.barred(&sym) {
+            self.syms.insert(sym);
+            return Err(format!("{what} ({why})"));
         }
         let ns = self.shim_ns();
 
@@ -1227,6 +1428,7 @@ impl<'a> Gen<'a> {
         // the parameters (an allocator is the shim's alone)
         let mut params: Vec<(ShimParam, Option<VoltParam>)> = Vec::new();
         let mut owned = false;
+        let names = Self::param_names(&s.params);
         for (i, (n, t)) in s.params.iter().enumerate() {
             let t = t.clone().map(|t| self.resolve(t, self_ty)).ok_or(format!("{what} (parameter {n}'s type)"))?;
             let a = format!("a{i}");
@@ -1236,14 +1438,15 @@ impl<'a> Gen<'a> {
                 params.push((shim, None));
                 continue;
             }
-            let v = self.volt_param(n, &t, i).ok_or(format!("{what} (parameter {n}'s type)"))?;
+            let v = self.volt_param(&names[i], &t, i).ok_or(format!("{what} (parameter {n}'s type)"))?;
             params.push((shim, Some(v)));
         }
         // two overloads Volt can't tell apart (their parameters are the same Volt types)
         let types: Vec<&str> = params.iter().filter_map(|p| p.1.as_ref()).map(|v| v.param.split_once(": ").map_or(v.param.as_str(), |x| x.1)).collect();
         // (in its module: two modules' fns of one name are different fns)
         // (an attach fn and a free fn of the same types are both Volt's: x.f() and f(x))
-        let key = format!("{}::{what} {} {} ({})", module.join("::"), self_ty.is_some() && s.recv == Recv::None, self_ty.is_none() && self.lang.attach_first(s), types.join(", "));
+        // (two names Volt spells the same, match and match_, are one there too)
+        let key = format!("{}::{} {} {} {} {} ({})", module.join("::"), self_ty.unwrap_or(""), block.as_deref().unwrap_or(""), volt_name(&s.name), self_ty.is_some() && s.recv == Recv::None, self_ty.is_none() && self.lang.attach_first(s), types.join(", "));
         if self.sigs.contains(&key) {
             return Err(format!("{what} (an overload Volt sees as the same as another)"));
         }
@@ -1309,7 +1512,7 @@ impl<'a> Gen<'a> {
             }
             None => lang.function(&sym, &sp, &pre, &call, &post, shim_out.as_ref().map(|o| o.store.as_str()), res),
         };
-        self.shim.push_str(&text);
+        self.add_part(sym.clone(), &text);
 
         // the Volt extern declaration
         let volts: Vec<&VoltParam> = recv.iter().map(|r| &r.1).chain(params.iter().filter_map(|p| p.1.as_ref())).collect();
@@ -1449,6 +1652,7 @@ impl<'a> Gen<'a> {
             (Some(_), _) => format!("attach fn {}({}) -> {ret_ty}", volt_name(&s.name), vps.join(", ")),
             (None, _) => format!("{}fn {}({}) -> {ret_ty}", if ext { "attach " } else { "" }, volt_name(&s.name), vps.join(", ")),
         };
+        let with_try = catches && block.is_none() && !s.field && !self.has_try(module, s, self_ty);
         let mut f = String::new();
         let tps: Vec<String> = volts.iter().filter_map(|p| p.generic.clone()).collect();
         let mut write_fn = |head: &str, lines: &[String], note: &str| {
@@ -1470,9 +1674,9 @@ impl<'a> Gen<'a> {
         let head = if asynk { format!("async {head}") } else { head };
         write_fn(&head, &lines, "");
         // try_NAME: a panic as an error (not in an attach block: a trait says its fns)
-        if catches && block.is_none() {
+        if with_try {
             let vt_err = if vt.ends_with('?') { format!("({vt})") } else { vt.clone() };
-            let named = head.replacen(&format!("fn {}(", volt_name(&s.name)), &format!("fn try_{}(", s.name), 1);
+            let named = head.replacen(&format!("fn {}(", volt_name(&s.name)), &format!("fn {}(", volt_name(&format!("try_{}", s.name))), 1);
             // an enum error's try_ form gives its variants or PANIC: whichever comes (!T)
             let try_set = if fails.is_some() { String::new() } else { err.clone() };
             let try_head = format!("{}-> {try_set}!{vt_err}", named.strip_suffix(&format!("-> {ret_ty}")).unwrap_or(&named));
@@ -1486,7 +1690,7 @@ impl<'a> Gen<'a> {
         let ti = &self.types[name];
         let (vp, mg, kind, def) = (self.volt_path(&ti.def), Self::mangle(&ti.def), ti.kind, ti.def.clone());
         let glue = self.lang.type_glue(self, ti);
-        self.shim.push_str(&glue);
+        self.add_part(format!("type {name}"), &glue);
         let ns = self.shim_ns();
         let mut v = String::new();
         match kind {
@@ -1517,15 +1721,18 @@ impl<'a> Gen<'a> {
                 if self.keyed.contains(name) {
                     v.push_str("@attributes([@derive(eq, hash)])\n");
                 }
-                let _ = write!(v, "struct {} {{\n{fields}}}\n", def.name);
+                let _ = write!(v, "struct {} {{\n{fields}}}\n", volt_name(base(&def.name)));
             }
             Kind::Handle => {
                 let drop = self.sym(&[&mg, "drop"]);
                 let n = self.lang.name();
                 v.push_str(&self.thread_attrs(&def));
-                let _ = write!(v, "// a {n} {} (owned: deleting it frees it; lent: a reference into {n}'s value, never freed here)\nstruct {} {{\n    h: void* = null;\n    lent: bool = false;\n}}\n\nattach fn delete(this: {vp}&) -> void {{\n    if (this.h != null && !this.lent) {{\n        {ns}::{drop}(this.h);\n    }}\n    this.h = null;\n}}\n", def.name, def.name);
+                let _ = write!(v, "// a {n} {} (owned: deleting it frees it; lent: a reference into {n}'s value, never freed here)\nstruct {} {{\n    h: void* = null;\n    lent: bool = false;\n}}\n\nattach fn delete(this: {vp}&) -> void {{\n    if (this.h != null && !this.lent) {{\n        {ns}::{drop}(this.h);\n    }}\n    this.h = null;\n}}\n", base(&def.name), volt_name(base(&def.name)));
                 let decl = self.ext_fn(&drop, &["h: void*".to_string()], "void");
                 self.ext.push_str(&decl);
+                // (a method of its own named drop or clone gets another symbol)
+                self.syms.insert(drop.clone());
+                self.syms.insert(self.sym(&[&mg, "clone"]));
                 if def.clone {
                     let cl = self.sym(&[&mg, "clone"]);
                     let _ = write!(v, "\nattach fn copy(this: {vp}&) -> {vp} {{\n    if (this.h == null) {{\n        return {{}};\n    }}\n    return {{ h: {ns}::{cl}(this.h) }};\n}}\n");
@@ -1533,29 +1740,43 @@ impl<'a> Gen<'a> {
                     self.ext.push_str(&decl);
                 }
                 let _ = write!(self.helpers, "    fn own_{mg}(h: void*) -> {vp} {{\n        return {{ h: h }};\n    }}\n\n    fn lend_{mg}(h: void*) -> {vp} {{\n        return {{ h: h, lent: true }};\n    }}\n");
+                let own = |n: &str| self.m.methods.get(name).is_some_and(|ms| ms.iter().any(|s| volt_name(&s.name) == n));
+                if self.lang.nulls() && !own("is_null") {
+                    let _ = write!(v, "\nattach fn is_null(this: {vp}&) -> bool {{\n    return this.h == null;\n}}\n");
+                }
                 // the other side's values of one of its traits: passed where it takes one as they are
-                if self.lang.cb_types() && def.name.starts_with("dyn_") {
-                    let _ = write!(v, "\n// {n}'s own value, where {n} takes a {}\nattach fn foreign_value(this: {vp}&) -> void* {{\n    return this.h;\n}}\n", &def.name["dyn_".len()..]);
+                if self.lang.cb_types() && base(&def.name).starts_with("dyn_") {
+                    let _ = write!(v, "\n// {n}'s own value, where {n} takes a {}\nattach fn foreign_value(this: {vp}&) -> void* {{\n    return this.h;\n}}\n", &base(&def.name)["dyn_".len()..]);
                 }
             }
             Kind::Enum => {
-                let vs = def.variants.clone().unwrap_or_default();
+                let mut vs = def.variants.clone().unwrap_or_default();
+                // (match and match_ are one in Volt: the second is match__)
+                let mut names = BTreeSet::new();
+                for (n, _) in &mut vs {
+                    *n = volt_name(n);
+                    while !names.insert(n.clone()) {
+                        n.push('_');
+                    }
+                }
                 let mut body = String::new();
                 for (n, x) in &vs {
-                    let _ = writeln!(body, "    {} = {x},", volt_name(n));
+                    let _ = writeln!(body, "    {n} = {x},");
                 }
                 if self.keyed.contains(name) {
                     v.push_str("@attributes([@derive(eq, hash)])\n");
                 }
-                let _ = write!(v, "enum {}: i64 {{\n{body}}}\n", def.name);
+                let wide = vs.iter().any(|v| v.1 > i64::MAX.into());
+                let _ = write!(v, "enum {}: {} {{\n{body}}}\n", volt_name(base(&def.name)), if wide { "u64" } else { "i64" });
                 let mut tag = format!("    fn tag_{mg}(x: {vp}) -> i64 {{\n        match (x) {{\n");
                 let mut of = format!("    fn of_{mg}(x: i64) -> {vp} {{\n");
                 for (n, x) in &vs {
-                    let _ = writeln!(tag, "            .{} => {{ return {x}; }},", volt_name(n));
-                    let _ = writeln!(of, "        if (x == {x}) {{\n            return {vp}::{};\n        }}", volt_name(n));
+                    let x = self::tag(*x);
+                    let _ = writeln!(tag, "            .{n} => {{ return {x}; }},");
+                    let _ = writeln!(of, "        if (x == {x}) {{\n            return {vp}::{n};\n        }}");
                 }
                 tag.push_str("        }\n    }\n");
-                let first = vs.first().map_or(String::new(), |x| volt_name(&x.0));
+                let first = vs.first().map_or("", |x| &x.0);
                 let _ = write!(of, "        return {vp}::{first};\n    }}\n");
                 self.helpers.push_str(&tag);
                 self.helpers.push_str(&of);
@@ -1597,12 +1818,30 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// an enum error's variants' Volt names, each its own (match and match_ are one there), then the
+    /// name of one this build of the crate doesn't show: Other, unless it has an Other itself
+    fn err_names(vs: &[Variant]) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        vs.iter()
+            .map(|v| v.name.as_str())
+            .chain(["Other"])
+            .map(|n| {
+                let mut n = volt_name(n);
+                while !seen.insert(n.clone()) {
+                    n.push('_');
+                }
+                n
+            })
+            .collect()
+    }
+
     /// an enum error's Volt side: the outs (k, then each variant's fields: x{v}_{f}, or x{v} and
     /// x{v}_n for a variant carried as text), and in `value`, the lines returning its variant
     fn err_volt(&self, e: &str) -> Option<VoltOut> {
         let (vs, open) = self.m.enums.get(e)?;
         let ns = self.shim_ns();
         let set = self.err_set_path(e);
+        let names = Self::err_names(vs);
         let mut o = VoltOut { ext: vec!["k: u32*".into()], locals: vec!["var k: u32 = 0;".into()], args: vec!["&k".into()], value: String::new(), ty: set.clone() };
         for (vi, v) in vs.iter().enumerate() {
             let mut payload = Vec::new();
@@ -1634,15 +1873,15 @@ impl<'a> Gen<'a> {
                 payload.push(format!("{ns}::take({x}, {x}_n)"));
             }
             let val = match payload.len() {
-                0 => format!("{set}::{}", volt_name(&v.name)),
-                1 => format!("{set}::{}({})", volt_name(&v.name), payload[0]),
-                _ => format!("{set}::{}(({}))", volt_name(&v.name), payload.join(", ")),
+                0 => format!("{set}::{}", names[vi]),
+                1 => format!("{set}::{}({})", names[vi], payload[0]),
+                _ => format!("{set}::{}(({}))", names[vi], payload.join(", ")),
             };
             let _ = writeln!(o.value, "        if (k == {vi}) {{\n            return {val};\n        }}");
         }
         // a variant this build of the crate doesn't show: its text
         if *open {
-            let _ = writeln!(o.value, "        return {set}::Other({ns}::take(e, e_n));");
+            let _ = writeln!(o.value, "        return {set}::{}({ns}::take(e, e_n));", names[vs.len()]);
         } else {
             let _ = writeln!(o.value, "        @panic(\"{e}: a variant Volt doesn't know\");");
         }
@@ -1653,7 +1892,8 @@ impl<'a> Gen<'a> {
     fn err_decl(&self, e: &str) -> Option<String> {
         let (vs, open) = self.m.enums.get(e)?;
         let mut d = format!("// {}'s {e}, as an error\nerror {} {{\n", self.lang.name(), self.err_sets[e]);
-        for v in vs {
+        let names = Self::err_names(vs);
+        for (v, n) in vs.iter().zip(&names) {
             let fs: Option<Vec<String>> = v.fields.iter().map(|(_, t)| Self::err_field(t)).collect();
             let payload = match fs {
                 Some(fs) if fs.is_empty() => String::new(),
@@ -1661,10 +1901,10 @@ impl<'a> Gen<'a> {
                 Some(fs) => format!(": ({})", fs.join(", ")),
                 None => ": std::string".into(),
             };
-            let _ = writeln!(d, "    {}{payload},", volt_name(&v.name));
+            let _ = writeln!(d, "    {n}{payload},");
         }
         if *open {
-            d.push_str("    // a variant this build of the crate doesn't show, as its text\n    Other: std::string,\n");
+            let _ = write!(d, "    // a variant this build of the crate doesn't show, as its text\n    {}: std::string,\n", names[vs.len()]);
         }
         d.push_str("}\n");
         Some(d)
@@ -1674,15 +1914,13 @@ impl<'a> Gen<'a> {
     pub fn trait_path(&self, t: &TraitDef) -> String {
         let mut p = vec![self.alias.clone()];
         p.extend(t.module.iter().map(|m| volt_name(m)));
-        p.push(t.name.clone());
+        p.push(volt_name(base(&t.name)));
         p.join("::")
     }
 
     /// a name for the glue's helpers of a trait
     pub fn trait_mangle(t: &TraitDef) -> String {
-        let mut p = t.module.clone();
-        p.push(t.name.clone());
-        p.join("__")
+        Self::mangle_path(&t.module, &t.name)
     }
 
     /// a trait method's result, as Volt's trait spells it: numbers, bool, char as u32, text as
@@ -1793,9 +2031,8 @@ impl<'a> Gen<'a> {
             Ty::Fn(ps, r, _, _) => self.fn_volt_ty(ps, r)?,
             Ty::Tuple(es) => {
                 let mut a = Vec::new();
-                for (n, t) in es {
-                    let x = self.cb_out_ty(t)?;
-                    a.push(if n.is_empty() || n == "_" { x } else { format!("{}: {x}", volt_name(n)) });
+                for (i, (_, t)) in es.iter().enumerate() {
+                    a.push(elem_name(es, i) + &self.cb_out_ty(t)?);
                 }
                 format!("({})", a.join(", "))
             }
@@ -1951,7 +2188,7 @@ impl<'a> Gen<'a> {
     /// it on a T, give_T<T> moving a value to the heap and drop_T<T> freeing it
     fn trait_decl(&mut self, name: &str) -> Result<String, String> {
         let td = self.traits[name].clone();
-        if let Some(why) = &td.skip {
+        if let Some(why) = td.skip.clone().or_else(|| self.barred(&format!("trait {name}"))) {
             return Err(format!("trait {name} ({why})"));
         }
         // (the other side's closures its methods take: their handle types, made first)
@@ -1970,8 +2207,8 @@ impl<'a> Gen<'a> {
         }
         let (vt, mg) = (self.trait_path(&td), Self::trait_mangle(&td));
         let glue = self.lang.trait_glue(self, &td, &ms).ok_or_else(|| format!("trait {name}"))?;
-        self.shim.push_str(&glue);
-        let mut decl = format!("// {} trait {}: Volt's types attaching it pass where {} takes one\ntrait {name} {{\n", self.lang.name(), td.name, self.lang.name());
+        self.add_part(format!("trait {name}"), &glue);
+        let mut decl = format!("// {} trait {}: Volt's types attaching it pass where {} takes one\ntrait {} {{\n", self.lang.name(), base(name), self.lang.name(), volt_name(base(name)));
         let mut fields = "        drop: void* = null;\n".to_string();
         let mut fill = String::new();
         let mut h = String::new();
@@ -1980,9 +2217,10 @@ impl<'a> Gen<'a> {
             let mut ps = vec!["this".to_string()];
             let mut tps = vec!["env: void*".to_string()];
             let (mut pre, mut args) = (Vec::new(), Vec::new());
-            for (i, (n, t)) in s.params.iter().enumerate() {
+            let names = Self::param_names(&s.params);
+            for (i, (_, t)) in s.params.iter().enumerate() {
                 let (vt, ext, before, arg) = self.cb_in(t.as_ref().unwrap(), i).unwrap();
-                ps.push(format!("{}: {vt}", Self::param_name(n)));
+                ps.push(format!("{}: {vt}", names[i]));
                 tps.extend(ext);
                 pre.extend(before);
                 args.push(arg);
@@ -2016,9 +2254,9 @@ impl<'a> Gen<'a> {
                 tmpl.replace("$c", &call)
             };
             let body: String = pre.iter().map(|l| format!("{l}\n        ")).collect::<String>() + &body;
-            let _ = write!(h, "\n    <T: {vt}>\n    extern \"C\" fn t_{mg}_{}({}) -> {rt} {{\n        {body}\n    }}\n", s.name, tps.join(", "));
-            let _ = writeln!(fields, "        m_{}: void* = null;", s.name);
-            let set = format!("t.m_{} = @cast<void*>(t_{mg}_{}<T>);", s.name, s.name);
+            let _ = write!(h, "\n    <T: {vt}>\n    extern \"C\" fn t_{mg}_{vn}({}) -> {rt} {{\n        {body}\n    }}\n", tps.join(", "));
+            let _ = writeln!(fields, "        m_{vn}: void* = null;");
+            let set = format!("t.m_{vn} = @cast<void*>(t_{mg}_{vn}<T>);");
             if *provided {
                 // (a trait union's entry is always there: it asks the member it holds)
                 let _ = writeln!(fill, "        comptime match (@typeinfo(T).kind) {{\n            .TRAIT_UNION(u) => {{\n                {set}\n            }},\n            default => {{\n                comptime if (@has_method(T, \"{vn}\")) {{\n                    {set}\n                }}\n            }},\n        }}");
@@ -2043,7 +2281,7 @@ impl<'a> Gen<'a> {
             return Err(format!("trait {name} ({why})"));
         }
         let tps = if td.params.is_empty() { String::new() } else { format!("<{}>\n", td.params.iter().map(|p| format!("{p}: type")).collect::<Vec<_>>().join(", ")) };
-        let mut decl = format!("// {} trait {}: the {}'s types attach it\n{tps}trait {name} {{\n", self.lang.name(), td.name, self.lang.name());
+        let mut decl = format!("// {} trait {}: the {}'s types attach it\n{tps}trait {} {{\n", self.lang.name(), base(name), self.lang.name(), volt_name(base(name)));
         for (s, provided) in &td.methods {
             let callable = s.skip.is_none() && s.generics.is_empty() && matches!(s.recv, Recv::Ref | Recv::Mut);
             // (a parameter of a type parameter: text there is str, not the instance's std::string)
@@ -2052,9 +2290,9 @@ impl<'a> Gen<'a> {
             // (one taking a type parameter's value is optional: an instance whose argument is text
             // leaves it out, rust.rs inst)
             let mut ok = callable;
-            for (n, t) in &s.params {
+            for ((_, t), n) in s.params.iter().zip(Self::param_names(&s.params)) {
                 match t.as_ref().and_then(|t| self.generic_ty(t, false)) {
-                    Some(v) if ok => ps.push(format!("{}: {v}", Self::param_name(n))),
+                    Some(v) if ok => ps.push(format!("{n}: {v}")),
                     _ => ok = false,
                 }
             }
@@ -2141,7 +2379,6 @@ impl<'a> Gen<'a> {
         if let Some(k) = self.tramps.iter().position(|x| *x == ft) {
             return Some(k);
         }
-        let k = self.tramps.len();
         let mut params = vec!["env: void*".to_string()];
         let (mut pre, mut args) = (Vec::new(), Vec::new());
         for (i, p) in ps.iter().enumerate() {
@@ -2158,6 +2395,8 @@ impl<'a> Gen<'a> {
         let (ext, rt, body) = self.cb_out(r, false, "o")?;
         params.extend(ext);
         let body = body.replace("$c", &call);
+        // (after those: a closure it gives back got one of its own)
+        let k = self.tramps.len();
         let body: String = pre.iter().map(|l| format!("{l}\n        ")).collect::<String>() + &body;
         let _ = write!(self.helpers, "\n    // calls a Volt {ft} for the shim (the closure is its data)\n    extern \"C\" fn tramp_{k}({}) -> {rt} {{\n        val f = @cast<({ft})*>(env);\n        {body}\n    }}\n", params.join(", "));
         let _ = write!(self.helpers, "\n    // a {ft} moved to the heap, for the shim to keep (drop_tramp_{k} frees it)\n    fn give_tramp_{k}(f: {ft}) -> void* {{\n        val a: std::mem::default_allocator = {{}};\n        val p: ({ft})* = a.malloc<({ft})>() catch @panic(\"out of memory\");\n        @write(p, move f);\n        return @cast<void*>(p);\n    }}\n\n    extern \"C\" fn drop_tramp_{k}(env: void*) -> void {{\n        val p = @cast<({ft})*>(env);\n        val f = @read(p);\n        val a: std::mem::default_allocator = {{}};\n        a.free<({ft})>(p);\n    }}\n");
@@ -2221,6 +2460,9 @@ impl<'a> Gen<'a> {
         if let Some(k) = self.fn_handles.iter().position(|x| *x == ft) {
             return Some(k);
         }
+        if self.m.barred.contains_key(&ft) {
+            return None;
+        }
         let k = self.fn_handles.len();
         let sym = format!("volt_{}_{}_fn{k}", self.lang.short(), self.alias);
         let glue = self.lang.fn_glue(self, &sym, ps, r, once)?;
@@ -2258,7 +2500,7 @@ impl<'a> Gen<'a> {
             let try_rt = if res { rt.clone() } else { format!("{err}!{rt}") };
             let _ = write!(self.helpers, "\n    // call, with a panic as {err}::PANIC\n    attach fn try_call(this: fn_{k}&, {}) -> {try_rt} {{\n{empty}{try_lines}    }}\n", vps.join(", "));
         }
-        self.shim.push_str(&glue);
+        self.add_part(ft.clone(), &glue);
         self.fn_handles.push(ft);
         self.fn_tys.push((ps.to_vec(), r.clone(), vps.iter().map(|p| p.split_once(": ").map_or(p.clone(), |x| x.1.to_string())).collect(), rt.clone()));
         Some(k)
@@ -2270,8 +2512,9 @@ impl<'a> Gen<'a> {
         let mut a = Vec::new();
         // (an instance of a generic type, Stack<i32>, as its type is: its items are numbers, strings
         // and the crate's own types)
-        let base = def.rust_name.as_deref().and_then(|r| r.split('<').next()).unwrap_or(&def.name);
-        if let Some(&[send, sync]) = self.m.threads.get(&def.name).or_else(|| self.m.threads.get(base)) {
+        let own = def.rust_name.as_deref().and_then(|r| r.split('<').next()).unwrap_or(base(&def.name));
+        let generic = def.name.replacen(base(&def.name), own, 1);
+        if let Some(&[send, sync]) = self.m.threads.get(&def.name).or_else(|| self.m.threads.get(&generic)) {
             for (has, yes, no) in [(send, "@send", "@not_send"), (sync, "@sync", "@not_sync")] {
                 match has {
                     Some(true) => a.push(yes),
@@ -2297,18 +2540,18 @@ impl<'a> Gen<'a> {
                 _ => ps.push(format!("this: {vp}&")),
             }
         }
-        for (n, t) in &s.params {
+        for ((_, t), n) in s.params.iter().zip(Self::param_names(&s.params)) {
             let t = t.clone().map(|t| self.resolve(t, self_ty)).ok_or_else(unnamed)?;
             if matches!(t, Ty::Alloc | Ty::Comptime(_) | Ty::Out(..)) {
                 continue;
             }
-            ps.push(format!("{}: {}", Self::param_name(n), self.generic_ty(&t, false).ok_or_else(unnamed)?));
+            ps.push(format!("{n}: {}", self.generic_ty(&t, false).ok_or_else(unnamed)?));
         }
         let ret = s.ret.clone().map(|t| self.resolve(t, self_ty)).ok_or_else(unnamed)?;
         let rt = self.generic_ty(&ret, true).ok_or_else(unnamed)?;
         let mut path: Vec<String> = module.to_vec();
         if let Some(t) = self_ty {
-            path.push(t.to_string());
+            path.push(base(t).to_string());
         }
         path.push(s.name.clone());
         let path = path.join("::");
@@ -2323,12 +2566,12 @@ impl<'a> Gen<'a> {
         }
         f.push_str(&format!("<{}>\n@attributes([@rust_generic(\"{path}\")])\n{kw} {}({}) -> {rt} {{\n", tps.join(", "), volt_name(&s.name), ps.join(", ")));
         f.push_str(&format!("    @panic(\"{}'s instance for these types isn't built\");\n}}\n", path));
-        if self.lang.catches() {
+        if self.lang.catches() && !self.has_try(module, s, self_ty) {
             // its try_ form (each instance has one)
             self.errors = true;
             let err = format!("{}::{}_error", self.alias, self.lang.short());
             let rt_err = if rt.starts_with(&err) { rt.clone() } else { format!("{err}!{}", if rt.ends_with('?') { format!("({rt})") } else { rt.clone() }) };
-            f.push_str(&format!("\n<{}>\n@attributes([@rust_generic(\"{path}\")])\n{kw} try_{}({}) -> {rt_err} {{\n", tps.join(", "), s.name, ps.join(", ")));
+            f.push_str(&format!("\n<{}>\n@attributes([@rust_generic(\"{path}\")])\n{kw} {}({}) -> {rt_err} {{\n", tps.join(", "), volt_name(&format!("try_{}", s.name)), ps.join(", ")));
             f.push_str(&format!("    @panic(\"{}'s instance for these types isn't built\");\n}}\n", path));
         }
         Ok(f)
@@ -2368,9 +2611,8 @@ impl<'a> Gen<'a> {
             }
             Ty::Tuple(es) if out => {
                 let mut a = Vec::new();
-                for (n, t) in es {
-                    let x = self.generic_ty(t, true)?;
-                    a.push(if n.is_empty() || n == "_" { x } else { format!("{}: {x}", volt_name(n)) });
+                for (i, (_, t)) in es.iter().enumerate() {
+                    a.push(elem_name(es, i) + &self.generic_ty(t, true)?);
                 }
                 format!("({})", a.join(", "))
             }
@@ -2386,9 +2628,20 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// the shim's source and the Volt source
-    pub fn write(mut self, what: &str) -> (String, String) {
-        let sigs = self.m.fns.iter().map(|(_, s)| s).chain(self.m.methods.values().flatten());
+    /// why the part named `key` stays out, when the compiler rejected it
+    fn barred(&self, key: &str) -> Option<String> {
+        self.m.barred.get(key).map(|why| format!("{} rejects its glue: {why}", self.lang.name()))
+    }
+
+    fn add_part(&mut self, key: String, glue: &str) {
+        let at = self.shim.len();
+        self.shim.push_str(glue);
+        self.parts.push((key, at..self.shim.len()));
+    }
+
+    /// the shim's source, Volt's side and the shim's parts
+    pub fn write(mut self, what: &str) -> (String, String, Vec<Part>) {
+        let sigs = self.m.fns.iter().map(|(_, s)| s).chain(self.m.methods.values().flatten()).chain(self.m.fields.values().flatten());
         let tys: Vec<Ty> = sigs.flat_map(|s| s.params.iter().filter_map(|p| p.1.clone()).chain(s.ret.clone())).collect();
         for t in &tys {
             self.find_keys(t);
@@ -2436,14 +2689,35 @@ impl<'a> Gen<'a> {
         }
         for n in &names {
             let module = self.types[n].def.module.clone();
-            for s in self.m.methods.get(n).cloned().unwrap_or_default() {
+            let mut methods = self.m.methods.get(n).cloned().unwrap_or_default();
+            if self.types[n].kind == Kind::Handle {
+                let mut have: BTreeSet<String> = methods.iter().map(|s| s.name.clone()).collect();
+                let mine = self.m.impls.iter().filter(|(ty, _)| ty == n).map(|(_, tr)| tr);
+                have.extend(mine.chain(self.m.trait_insts.iter().filter(|i| i.ty == *n).map(|i| &i.tr)).filter_map(|tr| self.traits.get(tr)).flat_map(|t| &t.methods).map(|(s, _)| s.name.clone()));
+                methods.extend(self.m.fields.get(n).iter().flat_map(|fs| fs.iter()).filter(|s| !have.contains(&s.name)).cloned());
+            }
+            for s in methods {
                 match self.function(&module, &s, Some(n)) {
                     Ok(f) => self.modules.entry(module.clone()).or_default().push_str(&format!("\n{f}")),
                     Err(why) => self.left_out.push(why),
                 }
             }
         }
+        // a type and a function (Kotlin's Shape and Shape()), or a constant, can't share a name in
+        // Volt as they can there: the type has it
+        let place = |module: &[String], name: &str| (module.iter().map(|m| volt_name(m)).collect::<Vec<_>>(), volt_name(base(name)));
+        let mut taken: BTreeSet<(Vec<String>, String)> = self.types.values().map(|t| place(&t.def.module, &t.def.name)).collect();
+        taken.extend(self.m.types.iter().filter(|t| t.generic).map(|t| place(&t.module, &t.name)));
+        taken.extend(self.made_traits.iter().chain(&self.made_foreign).filter_map(|n| self.traits.get(n)).map(|t| place(&t.module, &t.name)));
+        taken.extend(self.err_sets.iter().filter_map(|(e, set)| self.m.types.iter().find(|t| t.name == *e).map(|t| place(&t.module, set))));
+        taken.extend(["error", "shim"].map(|what| (vec![], format!("{}_{what}", self.lang.short()))));
+        let mut fns = BTreeSet::new();
         for (module, s) in self.m.fns.clone() {
+            if taken.contains(&place(&module, &s.name)) {
+                self.left_out.push(format!("{} (another declaration has its Volt name)", s.name));
+                continue;
+            }
+            fns.insert(place(&module, &s.name));
             match self.function(&module, &s, None) {
                 Ok(f) => self.modules.entry(module.clone()).or_default().push_str(&format!("\n{f}")),
                 Err(why) => self.left_out.push(why),
@@ -2458,10 +2732,19 @@ impl<'a> Gen<'a> {
         for (module, d) in self.m.externs.clone() {
             self.modules.entry(module).or_default().push_str(&format!("\n{d}"));
         }
+        taken.extend(fns);
         for (module, name, ty, lit) in self.m.consts.clone() {
+            if !taken.insert(place(&module, &name)) {
+                self.left_out.push(format!("{name} (another declaration has its Volt name)"));
+                continue;
+            }
             self.modules.entry(module).or_default().push_str(&format!("\nval {}: {ty} = {lit};\n", volt_name(&name)));
         }
         for (module, name, t) in self.m.aliases.clone() {
+            if !taken.insert(place(&module, &name)) {
+                self.left_out.push(format!("{name} (another declaration has its Volt name)"));
+                continue;
+            }
             match self.generic_ty(&t, false) {
                 Some(v) => self.modules.entry(module).or_default().push_str(&format!("\n// {}: an alias\ntype {} = {v};\n", self.lang.name(), volt_name(&name))),
                 None => self.left_out.push(format!("{name} (an alias of a type Volt can't name)")),
@@ -2473,17 +2756,28 @@ impl<'a> Gen<'a> {
             } else if t.generic {
                 // a type per instance a program names (TYPE__ARGS, made as voltc asks for it)
                 let mut path = t.module.clone();
-                path.push(t.name.clone());
+                path.push(base(&t.name).to_string());
                 let tps: Vec<String> = t.params.iter().map(|g| generic_param(g)).collect();
-                let d = format!("// {}: {} (generic: a type per instance a program names)\n<{}>\n@attributes([@rust_generic(\"{}\")])\nstruct {} {{\n}}\n", self.lang.name(), t.name, tps.join(", "), path.join("::"), volt_name(&t.name));
+                let d = format!("// {}: {} (generic: a type per instance a program names)\n<{}>\n@attributes([@rust_generic(\"{}\")])\nstruct {} {{\n}}\n", self.lang.name(), base(&t.name), tps.join(", "), path.join("::"), volt_name(base(&t.name)));
                 self.modules.entry(t.module.clone()).or_default().push_str(&format!("\n{d}"));
             }
         }
         self.left_out.extend(self.m.left_out.iter().cloned());
+        for t in self.m.types.iter().filter(|t| !t.generic) {
+            if let Some(why) = self.barred(&format!("type {}", t.name)) {
+                self.left_out.push(format!("{} ({why})", t.name));
+            }
+        }
 
         // the shim: its prelude (helpers, free functions), then the types' and functions' glue
         let mut shim = self.lang.prelude(&self);
+        let (start, line) = (shim.len(), |s: &str| s.matches('\n').count());
         shim.push_str(&self.shim);
+        let parts = self.parts.iter().map(|(key, r)| {
+            let from = line(&shim[..start + r.start]) + 1;
+            Part { key: key.clone(), lines: from..from + line(&shim[start + r.start..start + r.end]) + 1 }
+        });
+        let parts: Vec<Part> = parts.collect();
 
         // the Volt helpers that take what the shim hands over (and free it through the shim)
         let free = |what: &str| format!("volt_{}_{}_free_{what}", self.lang.short(), self.alias);
@@ -2545,13 +2839,26 @@ impl<'a> Gen<'a> {
                 let _ = writeln!(volt, "//   {l}");
             }
         }
-        (shim, volt)
+        (shim, volt, parts)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_blame() {
+        let part = |key: &str, lines| Part { key: key.into(), lines };
+        let parts = [part("a", 1..4), part("b", 4..9), part("type C", 9..12)];
+        let shim = std::path::Path::new("out/shim/Shim.cs");
+        let keys = |e: &str| blame(&parts, shim, e).into_iter().map(|b| b.0).collect::<Vec<_>>();
+        assert_eq!(keys("/x/shim/Shim.cs(10,5): error: CS0619: 'C' is obsolete\n/x/shim/Shim.cs(2,1): error: CS0246: no A\n"), ["type C", "a"]);
+        // another file of that name isn't the shim
+        assert_eq!(keys("/x/other/Shim.cs(10,5): error: CS0619: 'C' is obsolete\n"), [""; 0]);
+        // what follows a syntax error is confused by it
+        assert_eq!(keys("/x/shim/Shim.cs(10,5): error: CS0106: not valid\n/x/shim/Shim.cs(5,1): error: CS1001: Identifier expected\n/x/shim/Shim.cs(2,1): error: CS0106: not valid\n"), ["b"]);
+    }
 
     #[test]
     fn import_number_literals() {
@@ -2619,8 +2926,8 @@ pub fn volt_ty(v: &str, alias: &str, types: &BTreeMap<String, Vec<String>>) -> O
     let local = v.strip_prefix(alias)?.strip_prefix("::")?;
     let segs: Vec<&str> = local.split("::").collect();
     let (name, module) = segs.split_last()?;
-    let tm = types.get(*name)?;
-    (tm.iter().map(|m| volt_name(m)).collect::<Vec<_>>() == module.iter().map(|m| m.to_string()).collect::<Vec<_>>()).then(|| Ty::Named(name.to_string()))
+    let is = |(key, tm): &(&String, &Vec<String>)| volt_name(base(key)) == *name && tm.iter().map(|m| volt_name(m)).eq(module.iter().map(|m| m.to_string()));
+    types.iter().find(is).map(|(key, _)| Ty::Named(key.clone()))
 }
 
 /// t with its type parameters replaced (and a generic type, "type NAME", by its instance)
@@ -2661,10 +2968,10 @@ pub fn substitute(t: &Ty, s: &BTreeMap<String, Ty>) -> Ty {
     }
 }
 
-/// the enums a function's Result has as its error
+/// the enums a function's (or a field's) Result has as its error
 fn fails_of(m: &Model) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let sigs = m.fns.iter().map(|(_, s)| s).chain(m.methods.values().flatten());
+    let sigs = m.fns.iter().map(|(_, s)| s).chain(m.methods.values().flatten()).chain(m.fields.values().flatten());
     for s in sigs {
         match &s.ret {
             Some(Ty::Fails(_, e)) => {
@@ -2708,7 +3015,8 @@ fn value_use(m: &Model, name: &str) -> bool {
             _ => false,
         }
     }
-    if m.methods.get(name).is_some_and(|ms| !ms.is_empty()) {
+    // (what a std impl gave it doesn't count: every error has Display's to_string)
+    if m.methods.get(name).is_some_and(|ms| ms.iter().any(|s| !s.std_impl())) {
         return true;
     }
     let sigs = m.fns.iter().map(|(_, s)| s).chain(m.methods.values().flatten()).chain(m.traits.iter().flat_map(|t| t.methods.iter().map(|(s, _)| s)));

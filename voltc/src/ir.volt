@@ -16,7 +16,8 @@ enum unop_ir {
 }
 
 enum binop_ir {
-    ADD, SUB, MUL, DIV, REM, // ints wrap (two's complement); DIV/REM truncate; floats IEEE, REM is fmod
+    ADD, SUB, MUL, DIV, REM, // ints wrap (two's complement; MIN / -1 is MIN); DIV/REM truncate; floats
+                             // IEEE, each rounded to its type, REM is fmod
     BITAND, BITOR, BITXOR,
     SHL, SHR,                // amount already checked < bits; SHR is arithmetic for signed
     EQ, NE, LT, GT, LE, GE,  // result bool; ints compare by signedness
@@ -56,7 +57,8 @@ enum ir_kind {
     UNARY: (unop_ir, u32),
     BINARY: (binop_ir, u32, u32),
     CHECKED: (binop_ir, u32, u32, str), // ADD/SUB/MUL that panic with "integer overflow" at loc
-    CONV: u32,       // convert to the node type: int/float/bool/pointer/enum-tag conversions
+    CONV: u32,       // convert to the node type: int/float/bool/pointer/enum-tag conversions (a float
+                     // past an int's range gives the end of the range it's past, a NaN 0)
     BITCAST: u32,    // the same bits as the node type (sizes match)
     CALL: (u32, std::vec<u32>), // callee (a fn pointer value), args
     AGG: std::vec<field_init>,  // an aggregate of the node type; fields not given are zero
@@ -86,6 +88,7 @@ enum ir_kind {
 struct ir_node {
     kind: ir_kind;
     ty: u32;
+    taken: bool = false; // a LOCAL whose address (or a part's) is taken: a call can change it
 }
 
 struct ir_local {
@@ -297,6 +300,18 @@ attach fn deref(this: ir_prog&, p: u32, t: u32) -> u32 {
 }
 
 attach fn addr(this: ir_prog&, place: u32, t: u32) -> u32 {
+    var root = place;
+    while (true) {
+        match (this.at(root).kind) {
+            .FIELD(b, i) => { root = b; },
+            .INDEX(b, i) => { root = b; },
+            .LOCAL(l) => {
+                this.at(root).taken = true;
+                break;
+            },
+            default => { break; },
+        }
+    }
     return this.node(ir_kind::ADDR(place), t);
 }
 
@@ -384,6 +399,61 @@ attach fn panic(this: ir_prog&, msg: str, loc: str) -> u32 {
     put(&args, this.node(ir_kind::CSTR(msg), CSTR));
     put(&args, this.node(ir_kind::CSTR(loc), CSTR));
     return this.rt_call("volt_panic", move args, NEVER);
+}
+
+// a float's value, by its binary128 bits, as an int of kind k: what CONV gives. Toward zero; past k's
+// range the end it's past, and 0 for a NaN
+fn sat_int(b: u128, k: int_ty) -> i128 {
+    if ((b << 1) > (@cast<u128>(32767) << 113)) {
+        return 0; // a NaN
+    }
+    if (k.signed()) {
+        return std::softfloat::f128_to_signed(b, @cast<i32>(k.bits()));
+    }
+    return @cast<i128>(std::softfloat::f128_to_unsigned(b, @cast<i32>(k.bits())));
+}
+
+// a value's binary128 q rounded to an f32 or an f16 (other float types leave it as it is): once, where
+// by way of an f64 it could land on the neighbour
+fn round_quad(q: u128, t: u32) -> u128 {
+    if (t == F32) {
+        return std::softfloat::f32_to_f128(std::softfloat::f128_to_f32(q));
+    }
+    if (t == F16) {
+        return std::softfloat::f16_to_f128(std::softfloat::f128_to_f16(q));
+    }
+    return q;
+}
+
+fn quad_f64(q: u128) -> f64 {
+    return @bitcast<f64>(std::softfloat::f128_to_f64(q));
+}
+
+// integer v (with big, a u128's bits) as the float of type t nearest it: its f64 and its binary128
+fn int_float(v: i128, big: bool, t: u32) -> (f64, u128) {
+    val neg = v < 0 && !big;
+    var m = @cast<u128>(v);
+    if (neg) {
+        m = 0 -% m;
+    }
+    if (t == F32 || t == F16) {
+        // past a binary128's 113 bits, the low ones as one that says whether they're 0: rounding to
+        // an f32 or f16 needs no more of them
+        if ((m >> 112) != 0) {
+            val low = m & 0xFFFF;
+            m -= low;
+            if (low != 0) {
+                m |= 0x10000;
+            }
+        }
+        val q = round_quad(std::softfloat::u128_to_f128(neg, m), t);
+        return (quad_f64(q), q);
+    }
+    var f = @cast<f64>(v);
+    if (big) {
+        f = @cast<f64>(m);
+    }
+    return (f, std::softfloat::u128_to_f128(neg, m));
 }
 
 // a list of nodes, built from up to three

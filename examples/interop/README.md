@@ -2,8 +2,8 @@
 
 Small programs, each runnable on its own with `sh run.sh`. The script holds the exact commands, and
 `expected.txt` holds what it prints. `cargo test --test interop interop_examples` runs every one,
-skipping those whose toolchain isn't installed. They're tested on Linux; elsewhere, point `VOLT_STD`
-at Volt's `std` directory.
+skipping those whose toolchain isn't installed, and CI does on Linux, macOS and Windows. They need
+`voltc` and `bolt` on `PATH` (or in `$VOLTC` and `$BOLT`), and the language's own compiler or runtime.
 
 ## Other languages call Volt
 
@@ -46,4 +46,4 @@ language it is.
 Go, Kotlin/Native, Python, JavaScript, Java and .NET are imported the same way, with no example
 here yet: `use { "gomath/" }`, `use { "shapes.kt" }`, `use { "stats.py" }`, `use { "stats.js" }`,
 `use { "Stats.java" }`, `use { "Stats.dll" }`. The
-[interop docs](https://chasesunstrom.github.io/volt-bootstrap/interop/other-languages/) show each.
+[interop docs](https://chasesunstrom.github.io/volt/interop/other-languages/) show each.

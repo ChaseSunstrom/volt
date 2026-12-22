@@ -17,7 +17,7 @@ public struct vm {
     env: jni::JNIEnv* = null;
 }
 
-// starts the JVM with this class path (directories and jars, joined with ':')
+// starts the JVM with this class path (directories and jars, joined with ':', on Windows with ';')
 public fn start(classpath: str) -> java_error!vm {
     var cp = std::string::from("-Djava.class.path=");
     cp.append(classpath);
@@ -109,14 +109,44 @@ public fn check(env: jni::JNIEnv*) -> java_error!void {
     return java_error::THROWN(move msg);
 }
 
-// a java.lang.String's text
+// a java.lang.String's text (half of a surrogate pair on its own is U+FFFD). It's read as UTF-16,
+// Java's own: JNI's UTF functions have a UTF-8 of their own, whose characters past U+FFFF, and
+// zeros, are other bytes
 public fn text(env: jni::JNIEnv*, s: jni::jobject) -> std::string {
+    var out = std::string::from("");
     val t = fns(env);
-    val chars = (t->GetStringUTFChars ?? @panic("JNI"))(env, s, null) ?? return std::string::from("");
-    val n = (t->GetStringUTFLength ?? @panic("JNI"))(env, s);
-    val out = std::string::from(@cast<str>(@slice(@cast<u8*>(chars), @cast<usize>(n))));
-    (t->ReleaseStringUTFChars ?? @panic("JNI"))(env, s, chars);
+    val n = @cast<usize>((t->GetStringLength ?? @panic("JNI"))(env, s));
+    val chars = (t->GetStringChars ?? @panic("JNI"))(env, s, null) ?? return out;
+    val units = @slice(@cast<u16*>(chars), n);
+    var i: usize = 0;
+    while (i < n) {
+        var c = @cast<u32>(units[i]);
+        i += 1;
+        if (c >= 0xD800 && c < 0xDC00 && i < n && units[i] >= 0xDC00 && units[i] < 0xE000) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (@cast<u32>(units[i]) - 0xDC00);
+            i += 1;
+        }
+        out.push_char(c);
+    }
+    (t->ReleaseStringChars ?? @panic("JNI"))(env, s, chars);
     return out;
+}
+
+// a new java.lang.String (a local reference)
+fn new_text(env: jni::JNIEnv*, s: str) -> jni::jobject {
+    var units: std::vec<u16> = {};
+    var i: usize = 0;
+    while (i < s.len) {
+        val c = s.char_at(i) ?? (0xFFFD, 1);
+        i += c.1;
+        if (c.0 >= 0x10000) {
+            units.push(@cast<u16>(0xD800 | ((c.0 - 0x10000) >> 10))) catch @panic("out of memory");
+            units.push(@cast<u16>(0xDC00 | ((c.0 - 0x10000) & 0x3FF))) catch @panic("out of memory");
+        } else {
+            units.push(@cast<u16>(c.0)) catch @panic("out of memory");
+        }
+    }
+    return (fns(env)->NewString ?? @panic("JNI"))(env, units.items().ptr, @cast<i32>(units.len));
 }
 
 // ---------- classes, strings ----------
@@ -129,8 +159,7 @@ public attach fn find_class(this: vm&, name: str) -> java_error!object {
 
 // a new java.lang.String
 public attach fn string(this: vm&, s: str) -> java_error!object {
-    var n = std::string::from(s);
-    return global(this.env, (fns(this.env)->NewStringUTF ?? @panic("JNI"))(this.env, n.c_str()));
+    return global(this.env, new_text(this.env, s));
 }
 
 // a Java String's text (String.valueOf for anything else, through toString)
@@ -179,8 +208,7 @@ public fn jarg<bool>(env: jni::JNIEnv*, x: bool&) -> jni::jvalue {
     return v;
 }
 public fn jarg<str>(env: jni::JNIEnv*, x: str&) -> jni::jvalue {
-    var n = std::string::from(*x);
-    var v: jni::jvalue = { l: (fns(env)->NewStringUTF ?? @panic("JNI"))(env, n.c_str()) };
+    var v: jni::jvalue = { l: new_text(env, *x) };
     return v;
 }
 public fn jarg<object>(env: jni::JNIEnv*, x: object&) -> jni::jvalue { var v: jni::jvalue = { l: x.ref }; return v; }

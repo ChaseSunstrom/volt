@@ -1,5 +1,6 @@
 // java's build file: JNI's headers and libjvm from the JDK at $JAVA_HOME, else the one whose java
-// is on PATH (its java.home). The program finds libjvm through an rpath to it.
+// is on PATH (its java.home). The program finds libjvm through an rpath to it; on Windows, which
+// has none, the JDK's bin\server has to be on PATH.
 use std::io;
 
 // the JDK's directory: $JAVA_HOME, or java.home as `java -XshowSettings:properties` reports it
@@ -29,10 +30,17 @@ fn main() -> void {
     var os = "linux";
     if (@cfg("os", "macos")) {
         os = "darwin";
+    } else if (@cfg("os", "windows")) {
+        os = "win32";
     }
     bolt::cc_arg(std::fmt::format("-I{}/include", h.as_str()).as_str());
     bolt::cc_arg(std::fmt::format("-I{}/include/{}", h.as_str(), os).as_str());
-    bolt::cc_arg(std::fmt::format("-L{}/lib/server", h.as_str()).as_str());
-    bolt::cc_arg(std::fmt::format("-Wl,-rpath,{}/lib/server", h.as_str()).as_str());
+    if (@cfg("os", "windows")) {
+        // jvm.lib, the library to link jvm.dll with
+        bolt::cc_arg(std::fmt::format("-L{}/lib", h.as_str()).as_str());
+    } else {
+        bolt::cc_arg(std::fmt::format("-L{}/lib/server", h.as_str()).as_str());
+        bolt::cc_arg(std::fmt::format("-Wl,-rpath,{}/lib/server", h.as_str()).as_str());
+    }
     bolt::link_c("jvm");
 }

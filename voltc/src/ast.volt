@@ -320,7 +320,7 @@ struct let_stmt {
     init: expr?;
     span: span;
     c_name: str?; // a global defined by an imported C header (extern FILE* stderr)
-    c_get: str? = null; // a C macro read as one (UCRT's stdout): the header fn made to read it
+    c_get: str? = null; // a C macro read as one (errno): how, and its name (l:errno, c_macro_read)
 }
 
 // SUSPEND/RESUME are the `suspend;` and `resume frame;` statements of async fns
@@ -393,6 +393,7 @@ struct field {
     fallback: expr?;
     vis: vis;
     span: span;
+    c_name: str? = null; // a C header's member: its C name, where Volt's is another (in_ for in)
     attrs: std::vec<expr> = {}; // a library's attributes (@typeinfo's field_info.attributes)
 }
 

@@ -33,6 +33,15 @@ catch (math_error e) when (e.Code == math_error.NEGATIVE)
 {
     Console.WriteLine("error negative");
 }
+Console.Write($"word {(int)Api.mathlib_ml_word(ml_word.None)} {(long)Api.mathlib_ml_word(ml_word.HUGE)} ");
+try
+{
+    Api.mathlib_ml_word(ml_word.self);
+}
+catch (ml_odd e) when (e.Code == ml_odd.@class)
+{
+    Console.WriteLine("class");
+}
 Console.WriteLine($"greet {Api.ml_greet("volt")}");
 Console.WriteLine($"repeat {Api.ml_repeat("ab", 2)}");
 try

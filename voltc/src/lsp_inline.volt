@@ -233,7 +233,7 @@ attach fn decl_kind(this: checker&, d: u32) -> u8 {
 // recorded is where it says. Null when the text has changed since (it doesn't parse yet)
 attach fn fresh_doc(this: lsp_server&, params: std::json::value&) -> lsp_doc* {
     val doc = this.checked_doc(params) ?? return null;
-    if (doc.chk.value.files.at(@cast<usize>(doc.file)).text != doc.text.as_str()) {
+    if (doc->chk->files.at(@cast<usize>(doc->file)).text != doc->text.as_str()) {
         return null;
     }
     return doc;
@@ -253,8 +253,8 @@ attach fn semantic_tokens(this: lsp_server&, params: std::json::value&) -> std::
     var r = std::json::object();
     r.set("data", std::json::array());
     val doc = this.fresh_doc(params) ?? return this.not_fresh(params, move r);
-    val c = &*doc.chk.value;
-    val src = &*doc.src.value;
+    val c = &*doc.chk;
+    val src = &*doc.src;
     val text = c.files.at(@cast<usize>(doc.file)).text;
     var is_std: std::vec<bool> = {};
     for (i) in 0..c.files.len {
@@ -391,9 +391,9 @@ fn typed_after(text: str, at: usize) -> bool {
     return i < text.len && text[i] == ':';
 }
 
-fn hint(text: str, at: usize, label: std::string, kind: f64, left: bool) -> std::json::value {
+fn hint(lines: lsp_text&, at: usize, label: std::string, kind: f64, left: bool) -> std::json::value {
     var h = std::json::object();
-    h.set("position", lsp_pos(text, at));
+    h.set("position", lines.position(at));
     h.set("label", std::json::string(label.as_str()));
     h.set("kind", std::json::number(kind));
     if (left) {
@@ -407,7 +407,9 @@ fn hint(text: str, at: usize, label: std::string, kind: f64, left: bool) -> std:
 // the end of each declaration whose block spans CLOSING_LINES lines or more: `fn main` after its }
 val CLOSING_LINES: usize = 25;
 
-fn closing_hints(text: str, items: std::vec<item>&, out: std::json::value&) -> void {
+// (the ones between offsets from and to)
+fn closing_hints(lines: lsp_text&, items: std::vec<item>&, from: usize, to: usize, out: std::json::value&) -> void {
+    val text = lines.text;
     for (it&) in items.items() {
         var label: std::string = {};
         var kids: std::vec<item>* = null;
@@ -434,42 +436,43 @@ fn closing_hints(text: str, items: std::vec<item>&, out: std::json::value&) -> v
             default => {},
         }
         val hi = @cast<usize>(it.span.hi);
-        if (label.len() > 0 && hi <= text.len && hi > 0 && text[hi - 1] == '}') {
-            var lines: usize = 0;
-            for (i) in @cast<usize>(it.span.lo)..hi {
-                if (text[i] == '\n') {
-                    lines += 1;
-                }
-            }
-            if (lines + 1 >= CLOSING_LINES) {
+        if (label.len() > 0 && hi >= from && hi <= to && hi > 0 && text[hi - 1] == '}') {
+            if (lines.line_at(hi) - lines.line_at(@cast<usize>(it.span.lo)) + 1 >= CLOSING_LINES) {
                 var h = std::json::object();
-                h.set("position", lsp_pos(text, hi));
+                h.set("position", lines.position(hi));
                 h.set("label", std::json::string(label.as_str()));
                 h.set("paddingLeft", std::json::value::BOOL(true));
                 out.add(move h);
             }
         }
         if (kids) {
-            closing_hints(text, kids, out);
+            closing_hints(lines, kids, from, to, out);
         }
     }
 }
 
 // inlayHint: a local's type where none is written (closure parameters included; not in a generic
 // fn's body, where it's one instance's), the parameter each argument is for (unless the argument
-// already says it), and what a long block closes
+// already says it), and what a long block closes; those in the range asked about
 attach fn inlay_hints(this: lsp_server&, params: std::json::value&) -> std::json::value {
     var out = std::json::array();
     val doc = this.fresh_doc(params) ?? return this.not_fresh(params, move out);
-    val c = &*doc.chk.value;
+    val c = &*doc.chk;
     val text = c.files.at(@cast<usize>(doc.file)).text;
+    val lines = lines_of(text);
+    var from: usize = 0;
+    var to = text.len;
+    if (params.has("range")) {
+        from = lines.offset(params.get("range").get("start"));
+        to = lines.offset(params.get("range").get("end"));
+    }
     if (this.hint_types) {
         // this file's locals: each declaration once (a type per place; two types: no hint)
         var types: std::map<u32, u32> = {};
         var order: std::vec<usize> = {};
         for (i) in 0..c.lsp_locals.len {
             val l = c.lsp_locals.at(i);
-            if (l.def.file != doc.file || l.generic || l.name == "this" || l.name == "_" || typed_after(text, @cast<usize>(l.def.hi))) {
+            if (l.def.file != doc.file || @cast<usize>(l.def.hi) < from || @cast<usize>(l.def.hi) > to || l.generic || l.name == "this" || l.name == "_" || typed_after(text, @cast<usize>(l.def.hi))) {
                 continue;
             }
             val have = types.get(l.def.lo);
@@ -488,7 +491,7 @@ attach fn inlay_hints(this: lsp_server&, params: std::json::value&) -> std::json
             if (t != NO_HINT) {
                 var label = S(": ");
                 label.append(hint_type(c, t).as_str());
-                out.add(hint(text, @cast<usize>(l.def.hi), move label, 1.0, false));
+                out.add(hint(&lines, @cast<usize>(l.def.hi), move label, 1.0, false));
             }
         }
     }
@@ -496,7 +499,7 @@ attach fn inlay_hints(this: lsp_server&, params: std::json::value&) -> std::json
         var seen: std::map<u32, bool> = {};
         for (a&) in c.lsp_args.items() {
             // one-letter names (a, b, x) say nothing the call doesn't
-            if (a.at.file != doc.file || a.name.len < 2 || seen.contains(a.at.lo)) {
+            if (a.at.file != doc.file || @cast<usize>(a.at.lo) < from || @cast<usize>(a.at.lo) > to || a.name.len < 2 || seen.contains(a.at.lo)) {
                 continue;
             }
             seen.put(a.at.lo, true);
@@ -508,11 +511,11 @@ attach fn inlay_hints(this: lsp_server&, params: std::json::value&) -> std::json
             }
             var label = S(a.name);
             label.push(':');
-            out.add(hint(text, @cast<usize>(a.at.lo), move label, 2.0, true));
+            out.add(hint(&lines, @cast<usize>(a.at.lo), move label, 2.0, true));
         }
     }
     if (this.hint_braces) {
-        closing_hints(text, doc.src.value.asts.at(@cast<usize>(doc.file)), &out);
+        closing_hints(&lines, doc.src->asts.at(@cast<usize>(doc.file)), from, to, &out);
     }
     return out;
 }
@@ -538,35 +541,36 @@ fn def_at(c: checker&, file: u32, at: usize) -> span? {
 // where def is used (each place once: a generic fn's instances record theirs again)
 fn uses_of(c: checker&, def: span) -> std::vec<span> {
     var out: std::vec<span> = {};
+    var seen: std::map<u64, bool> = {};
     for (x&) in c.lsp_refs.items() {
-        if (same_span(x.def, def) && !same_span(x.at, def)) {
-            var dup = false;
-            for (s&) in out.items() {
-                if (same_span(*s, x.at)) {
-                    dup = true;
-                }
-            }
-            if (!dup) {
-                put(&out, x.at);
-            }
+        if (same_span(x.def, def) && !same_span(x.at, def) && !seen.contains(place_key(x.at))) {
+            seen.put(place_key(x.at), true);
+            put(&out, x.at);
         }
     }
     return out;
 }
 
+// what tells a name's place from others': its file and where it starts
+fn place_key(s: span) -> u64 {
+    return @cast<u64>(s.file) << 32 | @cast<u64>(s.lo);
+}
+
 // documentHighlight: the name under the cursor, its declaration and uses in this document
 attach fn highlights(this: lsp_server&, params: std::json::value&) -> std::json::value {
     var out = std::json::array();
-    val doc = this.fresh_doc(params) ?? return out;
-    val c = &*doc.chk.value;
-    val def = def_at(c, doc.file, doc_offset(doc, params)) ?? return out;
-    val text = c.files.at(@cast<usize>(doc.file)).text;
-    var spans = uses_of(c, def);
-    put(&spans, def);
-    for (s&) in spans.items() {
-        if (s.file == doc.file) {
+    val s = this.spot(params) ?? return out;
+    val def = def_at(s.c, s.doc.file, s.at) ?? return out;
+    var spans = uses_of(s.c, def);
+    if (is_name(s.c, def)) {
+        put(&spans, def);
+    }
+    var places = this.places(s.c.files);
+    for (x&) in spans.items() {
+        if (x.file == s.doc.file) {
+            var r = places.range(*x) ?? continue;
             var h = std::json::object();
-            h.set("range", lsp_range(text, *s));
+            h.set("range", move r);
             out.add(move h);
         }
     }
@@ -598,11 +602,21 @@ attach fn renamable(this: lsp_server&, doc: lsp_doc&, c: checker&, at: usize, wh
             return null;
         }
     }
-    if (!this.in_std(uri_path(doc.uri.as_str()).as_str())) {
-        for (u&) in doc.src.value.units.items() {
+    // what a C header declares has its `use` as its place, what a comptime fn made has that fn's
+    val text = c.files.at(@cast<usize>(doc.file)).text;
+    val w = word_at(text, doc.file, at);
+    val name = text[@cast<usize>(w.lo)..@cast<usize>(w.hi)];
+    if (is_keyword(name)) {
+        return null;
+    }
+    if (!is_name(c, def)) {
+        *why = fmt("'{}' isn't declared in Volt source: there's no declaration to rename", S(name));
+        return null;
+    }
+    if (doc.key.as_str() != "std") {
+        for (u&) in doc.src->units.items() {
             if (u.file == def.file && u.pkg != null && (u.pkg ?? "") == "std") {
-                val w = word_at(c.files.at(@cast<usize>(doc.file)).text, doc.file, at);
-                *why = fmt("'{}' is declared in std, which a program's rename doesn't edit", S(c.files.at(@cast<usize>(doc.file)).text[@cast<usize>(w.lo)..@cast<usize>(w.hi)]));
+                *why = fmt("'{}' is declared in std, which a program's rename doesn't edit", S(name));
                 return null;
             }
         }
@@ -613,23 +627,55 @@ attach fn renamable(this: lsp_server&, doc: lsp_doc&, c: checker&, at: usize, wh
 // prepareRename: the name under the cursor, when it can be renamed
 attach fn prepare_rename(this: lsp_server&, params: std::json::value&) -> std::json::value {
     val doc = this.fresh_doc(params) ?? return std::json::value::NULL;
-    val c = &*doc.chk.value;
-    val at = doc_offset(doc, params);
+    val c = &*doc.chk;
+    val text = c.files.at(@cast<usize>(doc.file)).text;
+    val lines = lines_of(text);
+    val at = lines.offset(params.get("position"));
     var why = S("");
     this.renamable(doc, c, at, &why) ?? return lsp_error(-32602.0, move why);
-    val text = c.files.at(@cast<usize>(doc.file)).text;
     val w = word_at(text, doc.file, at);
     var r = std::json::object();
-    r.set("range", lsp_range(text, w));
+    r.set("range", lines.range(w));
     r.set("placeholder", std::json::string(text[@cast<usize>(w.lo)..@cast<usize>(w.hi)]));
     return r;
 }
 
+// a file of doc's check whose text isn't what was checked any more (the editor's, for an open one):
+// its name. Null when they all are
+attach fn outdated(this: lsp_server&, doc: lsp_doc&) -> std::string? {
+    for (f&) in doc.chk->files.items() {
+        if (this.in_std(f.name)) {
+            continue;
+        }
+        val d = this.doc_at(f.name);
+        if (d) {
+            if (d->text.as_str() != f.text) {
+                return S(f.name);
+            }
+        } else {
+            val now = std::fs::read_file(f.name) catch S("");
+            if (now.as_str() != f.text) {
+                return S(f.name);
+            }
+        }
+    }
+    return null;
+}
+
 // rename: the declaration and every use, in every file of the check
 attach fn rename(this: lsp_server&, params: std::json::value&) -> std::json::value {
-    // edits from an older check would land in the wrong places
+    // edits from an older check would land in the wrong places, or miss uses: one of the files as
+    // they are now
+    val i = this.doc_index(doc_uri(params)) ?? return lsp_error(-32602.0, S("the file isn't open"));
+    if (this.docs.at(i).chk != null && this.outdated(this.docs.at(i)) != null) {
+        this.check_program(i);
+    }
     val doc = this.fresh_doc(params) ?? return lsp_error(-32602.0, S("the file has errors that stop it parsing: fix them, then rename"));
-    val c = &*doc.chk.value;
+    val old_file = this.outdated(doc);
+    if (old_file) {
+        return lsp_error(-32602.0, fmt("{} has errors that stop it parsing: fix them, then rename", copy old_file));
+    }
+    val c = &*doc.chk;
     val name = params.get("newName").as_str() ?? "";
     var ok = name.len > 0 && !(name[0] >= '0' && name[0] <= '9') && !is_keyword(name);
     for (b) in name {
@@ -639,11 +685,12 @@ attach fn rename(this: lsp_server&, params: std::json::value&) -> std::json::val
         return lsp_error(-32602.0, fmt("'{}' isn't a name", S(name)));
     }
     var why = S("");
-    val def = this.renamable(doc, c, doc_offset(doc, params), &why) ?? return lsp_error(-32602.0, move why);
+    val at = lines_of(doc.text.as_str()).offset(params.get("position"));
+    val def = this.renamable(doc, c, at, &why) ?? return lsp_error(-32602.0, move why);
+    val old = c.files.at(@cast<usize>(def.file)).text[@cast<usize>(def.lo)..@cast<usize>(def.hi)];
     // a member's uses in generic bodies nothing instantiates aren't indexed (lsp_generic_bodies)
-    val r = ref_at(c, doc.file, doc_offset(doc, params));
+    val r = ref_at(c, doc.file, at);
     if (r) {
-        val old = c.files.at(@cast<usize>(def.file)).text[@cast<usize>(def.lo)..@cast<usize>(def.hi)];
         if ((r->kind == LK_PROPERTY || r->kind == LK_METHOD || r->kind == LK_ENUM_MEMBER) && c.lsp_member_names.get(old) != null) {
             var m = std::json::object();
             m.set("type", std::json::number(2.0));
@@ -653,30 +700,28 @@ attach fn rename(this: lsp_server&, params: std::json::value&) -> std::json::val
     }
     var spans = uses_of(c, def);
     put(&spans, def);
-    // per file: its URI and edits
+    // per file: its URI and edits. (A use by another name, `use a::x as y`'s y, keeps it)
+    var places = this.places(c.files);
     var changes = std::json::object();
     for (f) in 0..c.files.len {
-        var edits = std::json::array();
         val text = c.files.at(f).text;
+        var edits = std::json::array();
         for (s&) in spans.items() {
-            if (@cast<usize>(s.file) == f) {
-                var e = std::json::object();
-                e.set("range", lsp_range(text, *s));
-                e.set("newText", std::json::string(name));
-                edits.add(move e);
+            if (@cast<usize>(s.file) != f || text[@cast<usize>(s.lo)..@cast<usize>(s.hi)] != old) {
+                continue;
             }
+            var e = std::json::object();
+            e.set("range", places.of(s.file).lines.range(*s));
+            e.set("newText", std::json::string(name));
+            edits.add(move e);
         }
         if (edits.len() > 0) {
-            var uri = path_uri(c.files.at(f).name);
-            if (@cast<u32>(f) == doc.file) {
-                uri = copy doc.uri;
-            }
-            changes.set(uri.as_str(), move edits);
+            changes.set(places.of(@cast<u32>(f)).uri.as_str(), move edits);
         }
     }
-    var r = std::json::object();
-    r.set("changes", move changes);
-    return r;
+    var edit = std::json::object();
+    edit.set("changes", move changes);
+    return edit;
 }
 
 // an error response's body (inline_request sends it as the error)
@@ -690,33 +735,6 @@ fn lsp_error(code: f64, msg: std::string) -> std::json::value {
 }
 
 // ---------- folding ----------
-
-// where each line starts
-fn line_starts(text: str) -> std::vec<usize> {
-    var out: std::vec<usize> = {};
-    put(&out, 0);
-    for (i) in 0..text.len {
-        if (text[i] == '\n') {
-            put(&out, i + 1);
-        }
-    }
-    return out;
-}
-
-// the line offset at is on
-fn line_at(starts: std::vec<usize>&, at: usize) -> usize {
-    var lo: usize = 0;
-    var hi = starts.len;
-    while (hi - lo > 1) {
-        val mid = (lo + hi) / 2;
-        if (*starts.at(mid) <= at) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
 
 fn fold(out: std::json::value&, start: usize, end: usize, kind: str?) -> void {
     var f = std::json::object();
@@ -734,19 +752,17 @@ attach fn folding(this: lsp_server&, params: std::json::value&) -> std::json::va
     var out = std::json::array();
     val doc = this.find_doc(params) ?? return out;
     val text = doc.text.as_str();
-    val starts = line_starts(text);
-    val toks = lex(text, 0) catch |e| {
-        return out;
-    };
+    val lines = lines_of(text);
+    val typed = lex_typed(text);
     var open: std::vec<usize> = {};
-    for (t&) in toks.items() {
+    for (t&) in typed.toks.items() {
         match (t.tok) {
             .PUNCT(p) => {
                 if (p == "{") {
-                    put(&open, line_at(&starts, @cast<usize>(t.span.lo)));
+                    put(&open, lines.line_at(@cast<usize>(t.span.lo)));
                 } else if (p == "}" && open.len > 0) {
                     val from = open.pop() ?? 0;
-                    val to = line_at(&starts, @cast<usize>(t.span.lo));
+                    val to = lines.line_at(@cast<usize>(t.span.lo));
                     if (to > from + 1) {
                         fold(&out, from, to - 1, null); // the closing brace stays in view
                     }
@@ -758,10 +774,10 @@ attach fn folding(this: lsp_server&, params: std::json::value&) -> std::json::va
     // runs of lines that start with // or use
     var run_kind: str? = null;
     var run_start: usize = 0;
-    for (l) in 0..starts.len + 1 {
+    for (l) in 0..lines.starts.len + 1 {
         var kind: str? = null;
-        if (l < starts.len) {
-            var i = *starts.at(l);
+        if (l < lines.starts.len) {
+            var i = *lines.starts.at(l);
             while (i < text.len && (text[i] == ' ' || text[i] == '\t')) {
                 i += 1;
             }
@@ -1094,28 +1110,35 @@ attach fn type_hover(this: checker&, d: u32) -> std::string {
 
 // ---------- code lenses ----------
 
-// the declaration whose item is it (by where it is)
-fn decl_at(c: checker&, s: span) -> u32? {
-    for (i) in 0..c.decls.len {
-        if (same_span(c.decls.at(i).item.span, s)) {
-            return @cast<u32>(i);
-        }
-    }
-    return null;
+// what the lenses of one document need of its check, looked up once for all of them
+struct lsp_lenses {
+    doc: lsp_doc&;
+    c: checker&;
+    lines: lsp_text;
+    places: lsp_places;
+    decls: std::map<u64, u32> = {};             // the declarations in it, by where they start...
+    uses: std::map<u64, std::vec<span>> = {};   // ...and the uses of its names, likewise
+    attached: std::vec<u32> = {};               // every fn that takes a value of some type
+}
+
+// the declaration whose item is at s
+attach fn decl_at(this: lsp_lenses&, s: span) -> u32? {
+    val d = this.decls.get(place_key(s)) ?? return null;
+    return *d;
 }
 
 // a lens at name: title, and the command that shows locs (volt.showLocations: the extension's)
-fn lens(text: str, uri: str, name: span, title: std::string, locs: std::json::value) -> std::json::value {
+attach fn lens(this: lsp_lenses&, name: span, title: std::string, locs: std::json::value) -> std::json::value {
     var args = std::json::array();
-    args.add(std::json::string(uri));
-    args.add(lsp_pos(text, @cast<usize>(name.lo)));
+    args.add(std::json::string(this.doc.uri.as_str()));
+    args.add(this.lines.position(@cast<usize>(name.lo)));
     args.add(move locs);
     var cmd = std::json::object();
     cmd.set("title", std::json::string(title.as_str()));
     cmd.set("command", std::json::string("volt.showLocations"));
     cmd.set("arguments", move args);
     var l = std::json::object();
-    l.set("range", lsp_range(text, name));
+    l.set("range", this.lines.range(name));
     l.set("command", move cmd);
     return l;
 }
@@ -1129,63 +1152,69 @@ fn plural(n: usize, one: str, many: str) -> std::string {
 
 // the lenses for items: references above fns, what's attached above types (and the traits), the
 // types that attach a trait, and Run above main
-attach fn lenses(this: lsp_server&, doc: lsp_doc&, c: checker&, items: std::vec<item>&, in_attach: bool, out: std::json::value&) -> void {
-    val text = c.files.at(@cast<usize>(doc.file)).text;
+attach fn add(this: lsp_lenses&, items: std::vec<item>&, in_attach: bool, out: std::json::value&) -> void {
+    val text = this.lines.text;
     for (it&) in items.items() {
         match (it.kind) {
             .FN(f&) => {
                 val name = decl_name(text, it.span, "fn", f.name) ?? continue;
                 if (f.name == "main" && !in_attach) {
                     var args = std::json::array();
-                    args.add(std::json::string(doc.uri.as_str()));
+                    args.add(std::json::string(this.doc.uri.as_str()));
                     var cmd = std::json::object();
                     cmd.set("title", std::json::string("\u{25b6} Run"));
                     cmd.set("command", std::json::string("volt.run"));
                     cmd.set("arguments", move args);
                     var l = std::json::object();
-                    l.set("range", lsp_range(text, name));
+                    l.set("range", this.lines.range(name));
                     l.set("command", move cmd);
                     out.add(move l);
                     continue;
                 }
                 var locs = std::json::array();
-                val uses = uses_of(c, name);
-                for (u&) in uses.items() {
-                    locs.add(lsp_location(doc, c, *u));
+                var n: usize = 0;
+                val uses = this.uses.get(place_key(name));
+                if (uses) {
+                    n = uses.len;
+                    for (u&) in uses.items() {
+                        var at = this.places.location(*u) ?? continue;
+                        locs.add(move at);
+                    }
                 }
-                out.add(lens(text, doc.uri.as_str(), name, plural(uses.len, "reference", "references"), move locs));
+                out.add(this.lens(name, plural(n, "reference", "references"), move locs));
             },
-            .STRUCT(s&) => { this.type_lens(doc, c, it, decl_name(text, it.span, "struct", s.name), out); },
+            .STRUCT(s&) => { this.add_type(it, decl_name(text, it.span, "struct", s.name), out); },
             .ENUM(e&) => {
                 var kw = "enum";
                 if (e.is_error) {
                     kw = "error";
                 }
-                this.type_lens(doc, c, it, decl_name(text, it.span, kw, e.name), out);
+                this.add_type(it, decl_name(text, it.span, kw, e.name), out);
             },
             .TRAIT(n, fs&) => {
                 val name = decl_name(text, it.span, "trait", n) ?? continue;
-                val d = decl_at(c, it.span) ?? continue;
+                val d = this.decl_at(it.span) ?? continue;
                 var locs = std::json::array();
-                val bs = c.attachers(d);
+                val bs = this.c.attachers(d);
                 for (b&) in bs.items() {
-                    locs.add(lsp_location(doc, c, c.item_of(*b).span));
+                    var at = this.places.location(this.c.item_of(*b).span) ?? continue;
+                    locs.add(move at);
                 }
-                out.add(lens(text, doc.uri.as_str(), name, plural(bs.len, "type attaches it", "types attach it"), move locs));
+                out.add(this.lens(name, plural(bs.len, "type attaches it", "types attach it"), move locs));
             },
-            .ATTACH(a, b, fs&) => { this.lenses(doc, c, fs, true, out); },
-            .NAMESPACE(p, xs&) => { this.lenses(doc, c, xs, false, out); },
+            .ATTACH(a, b, fs&) => { this.add(fs, true, out); },
+            .NAMESPACE(p, xs&) => { this.add(xs, false, out); },
             default => {},
         }
     }
 }
 
 // above a type: how many fns are attached to it, and for which traits
-attach fn type_lens(this: lsp_server&, doc: lsp_doc&, c: checker&, it: item&, name: span?, out: std::json::value&) -> void {
+attach fn add_type(this: lsp_lenses&, it: item&, name: span?, out: std::json::value&) -> void {
+    val c = this.c;
     val at = name ?? return;
-    val d = decl_at(c, it.span) ?? return;
+    val d = this.decl_at(it.span) ?? return;
     val t = c.type_of_decl(d) ?? return;
-    val text = c.files.at(@cast<usize>(doc.file)).text;
     var locs = std::json::array();
     var traits: std::vec<std::string> = {};
     val fns = c.attached_to(t);
@@ -1196,7 +1225,10 @@ attach fn type_lens(this: lsp_server&, doc: lsp_doc&, c: checker&, it: item&, na
         if (f) {
             where_ = c.name_span(sp, f.name);
         }
-        locs.add(lsp_location(doc, c, where_));
+        val loc = this.places.location(where_);
+        if (loc) {
+            locs.add(copy loc);
+        }
         if (a.group.len() > 0) {
             var have = false;
             for (x&) in traits.items() {
@@ -1219,14 +1251,44 @@ attach fn type_lens(this: lsp_server&, doc: lsp_doc&, c: checker&, it: item&, na
             title.append(traits.at(i).as_str());
         }
     }
-    out.add(lens(text, doc.uri.as_str(), at, move title, move locs));
+    out.add(this.lens(at, move title, move locs));
 }
 
 attach fn code_lenses(this: lsp_server&, params: std::json::value&) -> std::json::value {
     var out = std::json::array();
     val doc = this.fresh_doc(params) ?? return this.not_fresh(params, move out);
-    val c = &*doc.chk.value;
-    this.lenses(doc, c, doc.src.value.asts.at(@cast<usize>(doc.file)), false, &out);
+    val c = &*doc.chk;
+    var l: lsp_lenses = { doc: &*doc, c: c, lines: lines_of(doc.text.as_str()), places: this.places(c.files) };
+    for (i) in 0..c.decls.len {
+        val s = c.decls.at(i).item.span;
+        if (s.file == doc.file && s.hi > s.lo) {
+            l.decls.put(place_key(s), @cast<u32>(i));
+        }
+    }
+    var seen: std::map<u64, std::map<u64, bool>> = {}; // each name's uses had so far
+    for (r&) in c.lsp_refs.items() {
+        if (r.def.file != doc.file || (r.kind != LK_FUNCTION && r.kind != LK_METHOD) || same_span(r.at, r.def)) {
+            continue;
+        }
+        val name = place_key(r.def);
+        if (!seen.contains(name)) {
+            seen.put(name, {});
+        }
+        val had = seen.get(name) ?? continue;
+        if (had->contains(place_key(r.at))) {
+            continue;
+        }
+        had->put(place_key(r.at), true);
+        val have = l.uses.get(name);
+        if (have) {
+            put(have, r.at);
+        } else {
+            var v: std::vec<span> = {};
+            put(&v, r.at);
+            l.uses.put(name, move v);
+        }
+    }
+    l.add(doc.src->asts.at(@cast<usize>(doc.file)), false, &out);
     return out;
 }
 
@@ -1239,6 +1301,20 @@ fn with_fix(e: compile_error, title: std::string, at: span, text: std::string) -
         .AT(d&) => { put(&d.fixes, { title: move title, span: at, text: move text }); },
     }
     return r;
+}
+
+// the local a name at offset at of file means: the last one declared before it in its fn
+attach fn lsp_local_named(this: checker&, file: u32, name: str, at: usize) -> lsp_local* {
+    val around = this.lsp_fn_around(file, at) ?? return null;
+    var best: lsp_local* = null;
+    for (l&) in this.lsp_locals.items() {
+        if (l.def.file == file && l.name == name && l.def.lo >= around.lo && l.def.hi <= around.hi && @cast<usize>(l.def.lo) <= at) {
+            if (best == null || l.def.lo >= best->def.lo) {
+                best = l;
+            }
+        }
+    }
+    return best;
 }
 
 // e about local name (named at at), with the fix that declares it var: its val becomes var, or a
@@ -1294,20 +1370,13 @@ attach fn op_fix(this: checker&, e: compile_error, e0: expr&) -> compile_error {
 }
 
 // a diagnostic's fixes, as the data publishDiagnostics carries (and codeAction gets back)
-fn fixes_json(doc: lsp_doc&, d: diag&) -> std::json::value {
+fn fixes_json(places: lsp_places&, d: diag&) -> std::json::value {
     var out = std::json::array();
-    if (doc.chk == null) {
-        return out;
-    }
-    val c = &*doc.chk.value;
     for (f&) in d.fixes.items() {
-        if (@cast<usize>(f.span.file) >= c.files.len) {
-            continue;
-        }
+        val loc = places.location(f.span) ?? continue;
         var o = std::json::object();
         o.set("title", std::json::string(f.title.as_str()));
         o.set("newText", std::json::string(f.text.as_str()));
-        val loc = lsp_location(doc, c, f.span);
         o.set("uri", copy *loc.get("uri"));
         o.set("range", copy *loc.get("range"));
         out.add(move o);
@@ -1379,7 +1448,7 @@ fn inline_reply(id: std::json::value&, r: std::json::value) -> void {
     }
     var m = std::json::object();
     m.set("jsonrpc", std::json::string("2.0"));
-    m.set("id", lsp_id(id));
+    m.set("id", copy *id);
     m.set("error", copy *e);
     lsp_send(&m);
 }
@@ -1387,37 +1456,30 @@ fn inline_reply(id: std::json::value&, r: std::json::value) -> void {
 // answer one of the requests this file serves; false when method isn't one
 attach fn inline_request(this: lsp_server&, method: str, id: std::json::value&, params: std::json::value&) -> bool {
     if (method == "textDocument/semanticTokens/full") {
-        this.flush();
         inline_reply(id, this.semantic_tokens(params));
         return true;
     }
     if (method == "textDocument/inlayHint") {
-        this.flush();
         inline_reply(id, this.inlay_hints(params));
         return true;
     }
     if (method == "textDocument/documentHighlight") {
-        this.flush();
         lsp_reply(id, this.highlights(params));
         return true;
     }
     if (method == "textDocument/prepareRename") {
-        this.flush();
         inline_reply(id, this.prepare_rename(params));
         return true;
     }
     if (method == "textDocument/rename") {
-        this.flush();
         inline_reply(id, this.rename(params));
         return true;
     }
     if (method == "textDocument/codeLens") {
-        this.flush();
         inline_reply(id, this.code_lenses(params));
         return true;
     }
     if (method == "textDocument/codeAction") {
-        this.flush();
         lsp_reply(id, this.code_actions(params));
         return true;
     }

@@ -1,7 +1,7 @@
 // f128 % is exact (C's fmod): x - trunc(x / y) * y, which is always a binary128 itself. The
 // expected bits come from Python's Fractions, independent of std::softfloat:
 //   x, y = exact rationals of the bits; r = x - trunc(x / y) * y; bits(r), -0 for a negative x
-// (the inputs are bits: an f128 literal is only an f64's precision until T-0477)
+// (the inputs are bits, so nothing here depends on how an f128 literal is read)
 use std::io;
 
 fn q(b: u128) -> f128 { return @bitcast<f128>(b); }
