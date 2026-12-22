@@ -93,12 +93,15 @@ See [Other languages](/volt/interop/other-languages/).
 
 ## Dependencies
 
+`[dependencies]` and `[dev-dependencies]` (for tests, examples and benchmarks) map each package's name
+to where it is:
+
 | Key | |
 | --- | --- |
 | `path` | a local package |
 | `git` | a git repository, with at most one of `rev`, `branch`, `tag` |
 | `version` | a requirement the dependency's version must meet: `0.2` (same as `^0.2`), `~1.4`, `=1.0.3`, `>=1.2, <2`, `1.*` |
-| `optional` | only included when a feature turns it on (`dep:NAME`) |
+| `optional` | only included when a feature turns it on (`dep:NAME`); not for dev-dependencies |
 | `features` | the dependency's features to turn on |
 | `default-features` | `false` to leave its default features off |
 
@@ -121,7 +124,8 @@ reads features with `@cfg("feature", "NAME")`.
 | `cc-flags` | extra flags for the C compiler |
 
 The built-in profiles are `dev` (target/debug), `release`, `test` (like dev) and `bench` (like
-release). In a workspace, only the root's profiles count.
+release). In a workspace, only the root's profiles count. See
+[Profiles](/volt/bolt/workspaces/#profiles).
 
 ## [std]
 
@@ -131,6 +135,8 @@ release). In a workspace, only the root's profiles count.
 | `none` | `true`: build without std |
 | `prebuilt` | `false`: compile std with the program instead of into its own `.a` |
 
+Packages built together have to agree on it.
+
 ## [build]
 
 `files` lists [build files](/volt/bolt/build-files/), run before building.
@@ -138,10 +144,11 @@ release). In a workspace, only the root's profiles count.
 ## [foreign]
 
 Each key names a library in another language, `{ rust = "crate dir" }`, `{ zig = "file.zig" }` or
-`{ go = "module dir" }`.
-bolt builds it into a static library, writes its C API to `NAME.h` and links it into the package's
-programs, and the code imports it with `use { "NAME.h" } as NAME;`. See
-[Rust, Zig and Go](/volt/interop/rust-and-zig/).
+`{ go = "module dir" }`. bolt builds it into a static library, writes its C API to `NAME.h` and links
+it into the package's programs, and the code imports it with `use { "NAME.h" } as NAME;`. It's for
+code that has a C API of its own; ordinary Rust, Zig and Go need no entry here, as `use { "../geom" }
+as geom;` imports them directly. See
+[Rust, Zig and Go](/volt/interop/rust-and-zig/#go-and-c-apis-you-write-yourself).
 
 ## [workspace]
 

@@ -86,9 +86,9 @@ are `std::fs::fs_error`: `NOT_FOUND`, `EXISTS`, `NOT_EMPTY`, `PERMISSION`, `NOT_
 `IO`, `BAD_PATH`, the same on every system.
 
 `std::fs` has code for Linux, macOS, FreeBSD and Windows (64-bit). On Windows, `std::path` takes
-`\` as a separator too and `C:\` as a root, `rename` replaces a file that's there as it does
-elsewhere, and paths go to the system in its "ANSI" code page: a path with non-ASCII characters
-works only where that code page is UTF-8.
+`\` as a separator too, and `C:\` and a share (`\\server\share\`) as roots; `rename` replaces a file
+that's there as it does elsewhere; and paths are UTF-8 as everywhere: any characters work, and so do
+paths longer than the usual limit of 260.
 
 ## Paths
 

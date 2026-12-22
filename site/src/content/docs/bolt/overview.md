@@ -56,11 +56,15 @@ bolt runs `$VOLTC` when set, otherwise a `voltc` next to itself or on `PATH`, th
 
 ## Other languages
 
-Both directions are a line in `bolt.toml`. `[lib] bindings = ["python", "node", ...]` writes the
-library's bindings for those languages, and builds the ones that need compiling (a Node addon, Lua
-and Ruby modules). `[foreign]` names a Rust crate, a Zig file or a Go module the package uses: bolt builds it,
-writes its C header and links it in. See the [bolt.toml reference](/volt/bolt/manifest/)
-and [Rust, Zig and Go](/volt/interop/rust-and-zig/).
+Code in another language needs nothing in `bolt.toml`: it's imported by its file, as a C header is
+(`use { "../geom" } as geom;` for a Rust crate, `use { "Geo.java" } as geo;`), and bolt builds it. See
+[Other languages](/volt/interop/other-languages/). A Rust, Zig or Go library with a C API of its own
+can be named under [`[foreign]`](/volt/interop/rust-and-zig/#go-and-c-apis-you-write-yourself)
+instead: bolt builds it, writes its header and links it in.
+
+The other way, `[lib] bindings = ["python", "node", ...]` writes your library's bindings for those
+languages, and builds the ones that need compiling (a Node addon, Lua and Ruby modules): see
+[the `[lib]` table](/volt/bolt/manifest/#lib).
 
 ## Next
 

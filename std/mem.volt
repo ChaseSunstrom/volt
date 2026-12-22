@@ -191,7 +191,7 @@ namespace mem {
                 if (is_small<T>(n)) {
                     return @cast<T*>(try small_alloc(class_of(n)));
                 }
-                val raw = c_malloc(n) ?? return mem_error::OUT_OF_MEMORY;
+                val raw = c_malloc(at_least_one(n)) ?? return mem_error::OUT_OF_MEMORY;
                 return @cast<T*>(raw);
             } else {
                 val raw = c_malloc(n + HEADER) ?? return mem_error::OUT_OF_MEMORY;
@@ -209,7 +209,7 @@ namespace mem {
                 if (is_small<T>(was) || is_small<T>(now)) {
                     return try small_realloc<T>(ptr, old, count);
                 }
-                val raw = c_realloc(ptr as void*, now) ?? return mem_error::OUT_OF_MEMORY;
+                val raw = c_realloc(ptr as void*, at_least_one(now)) ?? return mem_error::OUT_OF_MEMORY;
                 return @cast<T*>(raw);
             } else {
                 val h = checked_header(ptr as void*, was);
@@ -239,13 +239,20 @@ namespace mem {
         }
     }
 
-    // count T's in bytes, or OUT_OF_MEMORY when that doesn't fit in a usize
+    // count T's in bytes, or OUT_OF_MEMORY past half the address space (no block is that big, and what
+    // is added to a size below that, a header or an alignment, can't wrap around)
     <T: type>
     fn bytes(count: usize) -> mem_error!usize {
-        if (@sizeof(T) != 0 && count > (@cast<usize>(0) -% 1) / @sizeof(T)) {
+        if (@sizeof(T) != 0 && count > (@cast<usize>(0) -% 1) / 2 / @sizeof(T)) {
             return mem_error::OUT_OF_MEMORY;
         }
         return count * @sizeof(T);
+    }
+
+    // what to ask C for when n bytes are wanted: C may answer malloc(0) with null, and realloc(p, 0)
+    // may free p and give null, which both read as out of memory (n is 0 for a type that holds nothing)
+    fn at_least_one(n: usize) -> usize {
+        return if (n == 0) 1 else n;
     }
 
     // where a block of size bytes aligned to align starts, at or after offset end of the bytes at base

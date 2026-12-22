@@ -109,11 +109,16 @@ fn helper() -> i32 { return 1; }                // its own
 ```
 
 A program's own files never need `public`: everything they declare is visible, to std's templates
-too (`internal` still keeps a declaration to the program). A struct's fields and an enum's variants
-go with their type (`internal` on a field hides it outside its package: naming it in source there, to read, write or set it in a literal, is the error, while reflection and `@derive` see every field), an `export fn` is
-public, and so are the functions in an `attach some_trait -> T { }` block, which are the trait's.
-Templates are fine: a std template that calls one of std's own helpers still works when your
-program instantiates it.
+too (`internal` still keeps a declaration to the program). Some declarations go with another:
+
+- A struct's fields and an enum's variants are as visible as their type. `internal` on a field hides
+  it outside its package, where naming it (to read, write or set it in a literal) is an error;
+  reflection and `@derive` still see every field.
+- An `export fn` is public, and so are the functions in an `attach some_trait -> T { }` block, which
+  are the trait's.
+
+Templates are fine: a std template that calls one of std's own helpers still works when your program
+instantiates it.
 
 ## Packages
 

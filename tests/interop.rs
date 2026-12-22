@@ -1025,11 +1025,9 @@ fn dotnet_package() {
     copy_dir(&fx.join("src"), &app.join("src"));
     copy_dir(&fx.join("lib"), &e.dir.join("cs"));
     std::fs::write(app.join("bolt.toml"), format!("[package]\nname = \"dotnet_app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndotnet = {{ path = '{}' }}\n\n[std]\npath = '{}'\n", Path::new(ROOT).join("interop/dotnet").display(), Path::new(ROOT).join("std").display())).unwrap();
-    // the C# library, for the installed .NET
-    let v = String::from_utf8_lossy(&Command::new(&dotnet).arg("--version").output().unwrap().stdout).trim().to_string();
-    let framework = format!("-p:TargetFramework=net{}.0", v.split('.').next().unwrap_or("10"));
+    // the C# library, for the installed .NET (its project says so)
     let lib = e.dir.join("cs/bin");
-    let o = Command::new(&dotnet).args(["build", "-c", "Release", "--nologo", &framework, "-o"]).arg(&lib).current_dir(e.dir.join("cs")).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
+    let o = Command::new(&dotnet).args(["build", "-c", "Release", "--nologo", "-o"]).arg(&lib).current_dir(e.dir.join("cs")).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
     ok(o, "dotnet build");
     let want = "add 42\nmean 2.625\nhello, volt from .NET\njson {\"x\":3,\"y\":4}\napply 41\ndivide 0 3\ndivide by zero 1\nmissing true\n";
     for backend in ["c", "llvm"] {

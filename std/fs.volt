@@ -11,7 +11,7 @@ namespace fs {
         NOT_EMPTY,  // the directory still has entries
         NOT_A_DIR,  // a directory was needed
         IS_A_DIR,   // a file was needed
-        BAD_PATH,   // too long for the system, or a NUL byte in it
+        BAD_PATH,   // too long for the system, a NUL byte in it, or (Windows) characters no name can have
     }
 
     // text with a NUL after it, in buf, for C: no allocation (a path the system takes is under 4096
@@ -37,6 +37,7 @@ namespace fs {
     extern "C" fn fwrite(buf: void*, size: usize, n: usize, f: void*) -> usize;
     extern "C" fn fclose(f: void*) -> i32;
     extern "C" fn ferror(f: void*) -> i32;
+    extern "C" fn clearerr(f: void*) -> void;
     extern "C" fn fflush(f: void*) -> i32;
     extern "C" fn fseek(f: void*, offset: i64, whence: i32) -> i32;
     extern "C" fn ftell(f: void*) -> i64;
@@ -46,36 +47,41 @@ namespace fs {
     extern "C" fn mkdir(path: cstr, mode: u32) -> i32;
     extern "C" fn rmdir(path: cstr) -> i32;
     extern "C" fn unlink(path: cstr) -> i32;
+    extern "C" fn fileno(f: void*) -> i32;
+    extern "C" fn fchmod(fd: i32, mode: u32) -> i32;
     namespace sys {
         // apart from fs::rename, which a string literal would fit as well
         extern "C" fn rename(from: cstr, to: cstr) -> i32;
+        extern "C" fn stat(path: cstr, out: void*) -> i32;
+        extern "C" fn lstat(path: cstr, out: void*) -> i32; // a link itself, not what it points at
+        extern "C" fn fstat(fd: i32, out: void*) -> i32;
     }
     extern "C" fn opendir(path: cstr) -> void*;
     extern "C" fn readdir(dir: void*) -> u8*;
     extern "C" fn closedir(dir: void*) -> i32;
     extern "C" fn strlen(s: cstr) -> usize;
 
-    // Windows: the CRT's names for the POSIX calls above, and kernel32 for what the CRT doesn't have
-    // (64-bit only, where the system's calls are plain C ones).
-    // ponytail: paths cross as the "ANSI" code page, so a UTF-8 path with non-ASCII in it only works
-    // on a system set to UTF-8; the W calls with UTF-16 paths if that matters
+    // Windows: the CRT's names for C's FILE calls with UTF-16 paths and 64-bit offsets, and kernel32 for
+    // the rest (64-bit only, where the system's calls are plain C ones). Paths go to them through
+    // platform::wide_path
     namespace win {
-        extern "C" fn _access(path: cstr, mode: i32) -> i32;
-        extern "C" fn _mkdir(path: cstr) -> i32;
-        extern "C" fn _rmdir(path: cstr) -> i32;
-        extern "C" fn _unlink(path: cstr) -> i32;
+        extern "C" fn _wfopen(path: u16*, mode: u16*) -> void*;
         extern "C" fn _fseeki64(f: void*, offset: i64, whence: i32) -> i32; // C's long is 32 bits there
         extern "C" fn _ftelli64(f: void*) -> i64;
         extern "C" fn fgetc(f: void*) -> i32;
-        extern "C" fn FindFirstFileA(pattern: cstr, data: void*) -> isize; // -1 when it fails
-        extern "C" fn FindNextFileA(h: isize, data: void*) -> i32;
+        extern "C" fn CreateDirectoryW(path: u16*, security: void*) -> i32;
+        extern "C" fn RemoveDirectoryW(path: u16*) -> i32;
+        extern "C" fn DeleteFileW(path: u16*) -> i32;
+        extern "C" fn CopyFileW(from: u16*, to: u16*, keep: i32) -> i32;
+        extern "C" fn MoveFileExW(from: u16*, to: u16*, flags: u32) -> i32;
+        extern "C" fn FindFirstFileW(pattern: u16*, data: void*) -> isize; // -1 when it fails
+        extern "C" fn FindNextFileW(h: isize, data: void*) -> i32;
         extern "C" fn FindClose(h: isize) -> i32;
-        extern "C" fn GetFileAttributesA(path: cstr) -> u32;
-        extern "C" fn MoveFileExA(from: cstr, to: cstr, flags: u32) -> i32;
+        extern "C" fn GetFileAttributesW(path: u16*) -> u32;
         extern "C" fn GetLastError() -> u32;
     }
 
-    // GetFileAttributesA's answers
+    // GetFileAttributesW's answers
     fn no_attributes() -> u32 {
         return 0xffffffff;
     }
@@ -86,13 +92,20 @@ namespace fs {
         return 0x400; // a reparse point: a symbolic link or a junction
     }
 
+    // the attributes of what's at path, or no_attributes()
+    @attributes([@cfg("os", "windows")])
+    fn win_attributes(path: str) -> u32 {
+        var p = platform::wide_path(path) ?? return no_attributes();
+        return win::GetFileAttributesW(p.ptr);
+    }
+
     // the fs_error for a Windows call's GetLastError
     fn from_win(e: u32) -> fs_error {
         if (e == 2 || e == 3) {
             return fs_error::NOT_FOUND; // no such file, no such path
         }
-        if (e == 5 || e == 32) {
-            return fs_error::PERMISSION; // access denied, in use by another process
+        if (e == 5 || e == 19 || e == 32 || e == 33) {
+            return fs_error::PERMISSION; // access denied, a read-only disk, in use by another process
         }
         if (e == 80 || e == 183) {
             return fs_error::EXISTS;
@@ -115,8 +128,8 @@ namespace fs {
         if (e == 2) {
             return fs_error::NOT_FOUND;
         }
-        if (e == 1 || e == 13) {
-            return fs_error::PERMISSION;
+        if (e == 1 || e == 13 || e == 30) {
+            return fs_error::PERMISSION; // EPERM, EACCES, EROFS
         }
         if (e == 17) {
             return fs_error::EXISTS;
@@ -130,7 +143,145 @@ namespace fs {
         if (e == 21) {
             return fs_error::IS_A_DIR;
         }
+        if (e == platform::by_os(36, 63, 63, 38)) {
+            return fs_error::BAD_PATH; // ENAMETOOLONG
+        }
         return fs_error::IO;
+    }
+
+    // what stat says is at a path
+    struct file_info {
+        words: u64[32]; // the system's struct stat (224 bytes on FreeBSD, the largest)
+        dir: bool;      // a directory
+        plain: bool;    // a regular file
+        mode: u32;      // its permissions
+        size: u64;
+    }
+
+    // what's at path: where a link there leads, or the link itself with follow false (not on Windows,
+    // which has win_attributes)
+    fn look(path: str, follow: bool) -> fs_error!file_info {
+        comptime if (@cfg("os", "windows")) {
+            return fs_error::IO;
+        } else {
+            var pb: u8[4096];
+            val p = try c_text(path, pb[..]);
+            var st: file_info;
+            var rc = 0;
+            if (follow) {
+                rc = sys::stat(p, @cast<void*>(&st.words));
+            } else {
+                rc = sys::lstat(p, @cast<void*>(&st.words));
+            }
+            if (rc != 0) {
+                return from_errno();
+            }
+            st.read_words();
+            return st;
+        }
+    }
+
+    // the fields of a file_info, from its words
+    attach fn read_words(this: file_info&) -> void {
+        // where struct stat keeps st_mode and st_size: Linux on x86-64, and on the other 64-bit CPUs;
+        // macOS's (on x86-64, plain stat is the old one, with 32-bit inode numbers); FreeBSD 12's
+        var mode_at: usize = 24;
+        var size_at: usize = 6;
+        comptime if (@cfg("os", "macos") && @cfg("arch", "x86_64")) {
+            mode_at = 8;
+            size_at = 9;
+        } else if (@cfg("os", "macos")) {
+            mode_at = 4;
+            size_at = 12;
+        } else if (@cfg("os", "freebsd")) {
+            size_at = 14;
+        } else if (!@cfg("arch", "x86_64")) {
+            mode_at = 16;
+        }
+        val mode = @cast<u32>(this.words[mode_at / 8] >> @cast<u64>(mode_at % 8 * 8)) & 0xffff;
+        this.dir = (mode & 0xf000) == 0x4000;
+        this.plain = (mode & 0xf000) == 0x8000;
+        this.mode = mode & 0o777;
+        this.size = this.words[size_at];
+    }
+
+    // whether path is a directory itself, not a link to one
+    fn is_own_dir(path: str) -> fs_error!bool {
+        comptime if (@cfg("os", "windows")) {
+            val a = win_attributes(path);
+            if (a == no_attributes()) {
+                return from_win(win::GetLastError());
+            }
+            return (a & dir_attribute()) != 0 && (a & link_attribute()) == 0;
+        } else {
+            val st = try look(path, false);
+            return st.dir;
+        }
+    }
+
+    // fopen: mode is C's, with b. No program started from here inherits the file (e, close-on-exec;
+    // Windows' CRT spells it N)
+    fn c_open(path: str, mode: str) -> fs_error!(void*) {
+        var m: u8[8];
+        var n: usize = 0;
+        for (c) in mode {
+            m[n] = c;
+            n += 1;
+        }
+        comptime if (@cfg("os", "windows")) {
+            m[n] = 'N';
+            var p = platform::wide_path(path) ?? return fs_error::BAD_PATH;
+            var wm = platform::wide(@cast<str>(m[0..n + 1])) ?? return fs_error::IO;
+            val f = win::_wfopen(p.ptr, wm.ptr);
+            if (f == null) {
+                val e = from_errno();
+                if (platform::errno() == 22) {
+                    return fs_error::BAD_PATH; // EINVAL: characters a name can't have
+                }
+                if (e == fs_error::PERMISSION && is_dir(path)) {
+                    return fs_error::IS_A_DIR;
+                }
+                return e;
+            }
+            return f;
+        } else {
+            m[n] = 'e';
+            m[n + 1] = 0;
+            var pb: u8[4096];
+            val f = fopen(try c_text(path, pb[..]), @cast<cstr>(&m[0])) ?? return from_errno();
+            if (mode == "rb") {
+                // a directory opens for reading, and only a read says what it is (on FreeBSD before 13
+                // not even that: it gives the raw entries). Windows says so here too
+                var st: file_info;
+                if (sys::fstat(fileno(f), @cast<void*>(&st.words)) == 0) {
+                    st.read_words();
+                    if (st.dir) {
+                        fclose(f);
+                        return fs_error::IS_A_DIR;
+                    }
+                }
+            }
+            return f;
+        }
+    }
+
+    // fread into all of buf: how much, less than buf.len only at the end of the file
+    fn c_read(f: void*, buf: u8[..]) -> fs_error!usize {
+        var got: usize = 0;
+        while (got < buf.len) {
+            got += fread(@cast<void*>(buf.ptr + got), 1, buf.len - got, f);
+            if (got < buf.len) {
+                if (ferror(f) == 0) {
+                    break;
+                }
+                // a signal came while it waited (reading a pipe or a terminal): go on
+                if (!platform::interrupted()) {
+                    return from_errno();
+                }
+                clearerr(f);
+            }
+        }
+        return got;
     }
 
     // fseek and ftell with 64-bit offsets everywhere
@@ -153,29 +304,26 @@ namespace fs {
     // the whole file
     <A: std::mem::allocator = std::mem::default_allocator>
     public fn read_file(path: str, allocator: A = {}) -> fs_error!std::string<A> {
-        var pb: u8[4096];
-        val f = fopen(try c_text(path, pb[..]), "rb") ?? return from_errno();
+        val f = try c_open(path, "rb");
         var out = std::string::new_in(move allocator);
         var buf: u8[4096];
         loop {
-            val n = fread(&buf, 1, 4096, f);
-            out.append(@cast<str>(@slice(&buf[0], n)));
-            if (n < 4096) {
+            val n = c_read(f, buf[..]) catch |e| {
+                fclose(f);
+                return e;
+            };
+            out.append(@cast<str>(buf[0..n]));
+            if (n < buf.len) {
                 break;
             }
         }
-        val failed = ferror(f) != 0;
         fclose(f);
-        if (failed) {
-            return fs_error::IO;
-        }
         return out;
     }
 
     // data written to path through fopen mode m ("wb" replaces, "ab" appends)
-    fn put_file(path: str, data: str, m: cstr) -> fs_error!void {
-        var pb: u8[4096];
-        val f = fopen(try c_text(path, pb[..]), m) ?? return from_errno();
+    fn put_file(path: str, data: str, m: str) -> fs_error!void {
+        val f = try c_open(path, m);
         var written: usize = 0;
         if (data.len > 0) {
             written = fwrite(@cast<void*>(data.ptr), 1, data.len, f);
@@ -196,28 +344,25 @@ namespace fs {
         return put_file(path, data, "ab");
     }
 
-    // whether something is at path
+    // whether something is at path (a link that leads nowhere is nothing)
     public fn exists(path: str) -> bool {
-        var pb: u8[4096];
-        val p = c_text(path, pb[..]) catch return false;
         comptime if (@cfg("os", "windows")) {
-            return win::_access(p, 0) == 0;
+            return win_attributes(path) != no_attributes();
         } else {
+            var pb: u8[4096];
+            val p = c_text(path, pb[..]) catch return false;
             return access(p, 0) == 0;
         }
     }
 
     // whether path is a directory (or a link to one)
     public fn is_dir(path: str) -> bool {
-        var pb: u8[4096];
-        val p = c_text(path, pb[..]) catch return false;
         comptime if (@cfg("os", "windows")) {
-            val a = win::GetFileAttributesA(p);
+            val a = win_attributes(path);
             return a != no_attributes() && (a & dir_attribute()) != 0;
         } else {
-            val d = opendir(p) ?? return false;
-            closedir(d);
-            return true;
+            val st = look(path, true) catch return false;
+            return st.dir;
         }
     }
 
@@ -228,15 +373,23 @@ namespace fs {
 
     // the size of the file at path, in bytes
     public fn size(path: str) -> fs_error!u64 {
-        var pb: u8[4096];
-        val f = fopen(try c_text(path, pb[..]), "rb") ?? return from_errno();
-        val ok = c_seek(f, 0, 2) == 0;
-        val n = c_tell(f);
-        fclose(f);
-        if (!ok || n < 0) {
-            return fs_error::IO;
+        comptime if (@cfg("os", "windows")) {
+            // (its attributes would give a link's own size)
+            val f = try c_open(path, "rb");
+            val ok = c_seek(f, 0, 2) == 0;
+            val n = c_tell(f);
+            fclose(f);
+            if (!ok || n < 0) {
+                return fs_error::IO;
+            }
+            return @cast<u64>(n);
+        } else {
+            val st = try look(path, true);
+            if (st.dir) {
+                return fs_error::IS_A_DIR;
+            }
+            return st.size;
         }
-        return @cast<u64>(n);
     }
 
     // the entries of directory path (not "." or ".."), in the order the system gives them: names, and
@@ -269,7 +422,16 @@ namespace fs {
             name_at = 24;
         }
         loop {
-            val ent = readdir(d) ?? break;
+            platform::clear_errno(); // null is the end, or, with errno set, a failure
+            val ent = readdir(d);
+            if (ent == null) {
+                if (platform::errno() != 0) {
+                    val e = from_errno();
+                    closedir(d);
+                    return e;
+                }
+                break;
+            }
             val bytes = @slice(ent, name_at + 1);
             val cname = @cast<cstr>(&bytes[name_at]);
             val name = @cast<str>(@slice(@cast<u8*>(cname), strlen(cname)));
@@ -280,8 +442,7 @@ namespace fs {
             var dir = kind == 4; // DT_DIR
             if (kind == 0) {
                 // DT_UNKNOWN (a filesystem without types): ask
-                // ponytail: this one follows links, so a link loop on such a filesystem walks forever
-                dir = is_dir(std::path::join(path, name, copy names.allocator).as_str());
+                dir = is_own_dir(std::path::join(path, name, copy names.allocator).as_str()) catch false;
             }
             names.push(std::string::from(name, copy names.allocator)) catch @panic("out of memory");
             dirs.push(dir) catch @panic("out of memory");
@@ -289,19 +450,17 @@ namespace fs {
         closedir(d);
     }
 
-    // scan, through FindFirstFileA and FindNextFileA
+    // scan, through FindFirstFileW and FindNextFileW
     <A: std::mem::allocator>
     fn scan_windows(path: str, names: std::vec<std::string<A>, A>&, dirs: std::vec<bool, A>&) -> fs_error!void {
-        var pb: u8[4096];
-        var qb: u8[4096];
-        val p = try c_text(path, pb[..]);
         val pattern = std::path::join(path, "*", copy names.allocator);
-        // WIN32_FIND_DATAA: the attributes at byte 0, the name (NUL-ended) at 44
-        var data: u32[80];
-        val h = win::FindFirstFileA(try c_text(pattern.as_str(), qb[..]), @cast<void*>(&data[0]));
+        var p = platform::wide_path(pattern.as_str()) ?? return fs_error::BAD_PATH;
+        // WIN32_FIND_DATAW: the attributes at byte 0, the name (NUL-ended) at 44
+        var data: u32[148];
+        val h = win::FindFirstFileW(p.ptr, @cast<void*>(&data[0]));
         if (h == -1) {
             val e = win::GetLastError();
-            val a = win::GetFileAttributesA(p);
+            val a = win_attributes(path);
             if (a != no_attributes() && (a & dir_attribute()) == 0) {
                 return fs_error::NOT_A_DIR;
             }
@@ -311,19 +470,23 @@ namespace fs {
             return from_win(e);
         }
         loop {
-            val cname = @cast<cstr>(&@slice(@cast<u8*>(&data[0]), 320)[44]);
-            val name = @cast<str>(@slice(@cast<u8*>(cname), strlen(cname)));
-            if (name != "." && name != "..") {
+            val wname = @cast<u16*>(&data[11]);
+            val name = platform::narrow(wname, platform::wide_len(wname), copy names.allocator);
+            if (name.as_str() != "." && name.as_str() != "..") {
                 // a link to a directory isn't one here: walking and removing don't follow links
                 val a = data[0];
-                names.push(std::string::from(name, copy names.allocator)) catch @panic("out of memory");
+                names.push(move name) catch @panic("out of memory");
                 dirs.push((a & dir_attribute()) != 0 && (a & link_attribute()) == 0) catch @panic("out of memory");
             }
-            if (win::FindNextFileA(h, @cast<void*>(&data[0])) == 0) {
+            if (win::FindNextFileW(h, @cast<void*>(&data[0])) == 0) {
                 break;
             }
         }
+        val e = win::GetLastError();
         win::FindClose(h);
+        if (e != 18) { // ERROR_NO_MORE_FILES
+            return from_win(e);
+        }
     }
 
     // the names in directory path (not "." or ".."), sorted
@@ -363,14 +526,14 @@ namespace fs {
 
     // make directory path (its parent has to exist)
     public fn create_dir(path: str) -> fs_error!void {
-        var pb: u8[4096];
-        val p = try c_text(path, pb[..]);
         comptime if (@cfg("os", "windows")) {
-            if (win::_mkdir(p) != 0) {
-                return from_errno();
+            var p = platform::wide_path(path) ?? return fs_error::BAD_PATH;
+            if (win::CreateDirectoryW(p.ptr, @cast<void*>(0)) == 0) {
+                return from_win(win::GetLastError());
             }
         } else {
-            if (mkdir(p, 0o777) != 0) {
+            var pb: u8[4096];
+            if (mkdir(try c_text(path, pb[..]), 0o777) != 0) {
                 return from_errno();
             }
         }
@@ -393,103 +556,127 @@ namespace fs {
         };
     }
 
-    // C's unlink and rmdir: 0, or -1 with errno set
-    fn c_unlink(path: cstr) -> i32 {
-        comptime if (@cfg("os", "windows")) {
-            return win::_unlink(path);
-        } else {
-            return unlink(path);
-        }
-    }
-
-    fn c_rmdir(path: cstr) -> i32 {
-        comptime if (@cfg("os", "windows")) {
-            return win::_rmdir(path);
-        } else {
-            return rmdir(path);
-        }
-    }
-
     // remove the file (or link) at path
     public fn remove_file(path: str) -> fs_error!void {
-        var pb: u8[4096];
-        if (c_unlink(try c_text(path, pb[..])) != 0) {
-            return from_errno();
+        comptime if (@cfg("os", "windows")) {
+            var p = platform::wide_path(path) ?? return fs_error::BAD_PATH;
+            val a = win::GetFileAttributesW(p.ptr);
+            if (a != no_attributes() && (a & dir_attribute()) != 0) {
+                // a link to a directory is removed as a directory is
+                if ((a & link_attribute()) == 0) {
+                    return fs_error::IS_A_DIR;
+                }
+                if (win::RemoveDirectoryW(p.ptr) == 0) {
+                    return from_win(win::GetLastError());
+                }
+            } else if (win::DeleteFileW(p.ptr) == 0) {
+                return from_win(win::GetLastError());
+            }
+        } else {
+            var pb: u8[4096];
+            if (unlink(try c_text(path, pb[..])) != 0) {
+                val e = from_errno();
+                // macOS and FreeBSD call a directory EPERM
+                if (e == fs_error::PERMISSION && (is_own_dir(path) catch false)) {
+                    return fs_error::IS_A_DIR;
+                }
+                return e;
+            }
         }
     }
 
     // remove directory path, which has to be empty
     public fn remove_dir(path: str) -> fs_error!void {
-        var pb: u8[4096];
-        if (c_rmdir(try c_text(path, pb[..])) != 0) {
-            return from_errno();
-        }
-    }
-
-    // remove path: a file, or a directory with everything in it. A link is removed, not followed
-    public fn remove_all(path: str) -> fs_error!void {
-        var pb: u8[4096];
-        val p = try c_text(path, pb[..]);
         comptime if (@cfg("os", "windows")) {
-            // a link to a directory is removed as a directory is; listing it would list its target
-            val a = win::GetFileAttributesA(p);
-            if (a != no_attributes() && (a & dir_attribute()) != 0 && (a & link_attribute()) != 0) {
-                if (win::_rmdir(p) != 0) {
-                    return from_errno();
-                }
-                return;
-            }
-        }
-        if (c_unlink(p) == 0) {
-            return;
-        }
-        val e = from_errno();
-        if (e != fs_error::IS_A_DIR && e != fs_error::PERMISSION) {
-            return e;
-        }
-        var names: std::vec<std::string> = {};
-        var dirs: std::vec<bool> = {};
-        scan(path, &names, &dirs) catch |x| {
-            return e; // not a directory after all: unlink's error stands
-        };
-        for (n&) in names.items() {
-            try remove_all(std::path::join(path, n.as_str()).as_str());
-        }
-        try remove_dir(path);
-    }
-
-    // move (or rename) from to to, replacing a file at to
-    public fn rename(from: str, to: str) -> fs_error!void {
-        var fb: u8[4096];
-        var tb: u8[4096];
-        val f = try c_text(from, fb[..]);
-        val t = try c_text(to, tb[..]);
-        comptime if (@cfg("os", "windows")) {
-            // the CRT's rename won't replace a file: MOVEFILE_REPLACE_EXISTING, MOVEFILE_COPY_ALLOWED
-            // (to another drive)
-            if (win::MoveFileExA(f, t, 3) == 0) {
+            var p = platform::wide_path(path) ?? return fs_error::BAD_PATH;
+            if (win::RemoveDirectoryW(p.ptr) == 0) {
                 return from_win(win::GetLastError());
             }
         } else {
-            if (sys::rename(f, t) != 0) {
+            var pb: u8[4096];
+            if (rmdir(try c_text(path, pb[..])) != 0) {
                 return from_errno();
             }
         }
     }
 
-    // copy the file at from to to (replacing it)
-    public fn copy_file(from: str, to: str) -> fs_error!void {
-        var src = try open(from, "r");
-        var dst = try open(to, "w");
-        var buf: u8[65536];
-        loop {
-            val n = try src.read(buf[..]);
-            if (n == 0) {
-                break;
-            }
-            try dst.write(@cast<str>(buf[0..n]));
+    // remove path: a file, or a directory with everything in it. A link is removed, not followed
+    public fn remove_all(path: str) -> fs_error!void {
+        val p = std::path::trimmed(path); // ("link/" is what the link points at)
+        if (!(try is_own_dir(p))) {
+            return remove_file(p);
         }
-        try dst.flush();
+        var names: std::vec<std::string> = {};
+        var dirs: std::vec<bool> = {};
+        try scan(p, &names, &dirs);
+        for (n&) in names.items() {
+            try remove_all(std::path::join(p, n.as_str()).as_str());
+        }
+        return remove_dir(p);
+    }
+
+    // move (or rename) from to to, replacing a file at to
+    public fn rename(from: str, to: str) -> fs_error!void {
+        comptime if (@cfg("os", "windows")) {
+            var f = platform::wide_path(from) ?? return fs_error::BAD_PATH;
+            var t = platform::wide_path(to) ?? return fs_error::BAD_PATH;
+            // the CRT's rename won't replace a file: MOVEFILE_REPLACE_EXISTING, MOVEFILE_COPY_ALLOWED
+            // (to another drive)
+            if (win::MoveFileExW(f.ptr, t.ptr, 3) == 0) {
+                return from_win(win::GetLastError());
+            }
+        } else {
+            var fb: u8[4096];
+            var tb: u8[4096];
+            if (sys::rename(try c_text(from, fb[..]), try c_text(to, tb[..])) != 0) {
+                return from_errno();
+            }
+        }
+    }
+
+    // copy the file at from to to (replacing it), its permissions too. A file copied to itself stays as
+    // it is
+    public fn copy_file(from: str, to: str) -> fs_error!void {
+        comptime if (@cfg("os", "windows")) {
+            var f = platform::wide_path(from) ?? return fs_error::BAD_PATH;
+            var t = platform::wide_path(to) ?? return fs_error::BAD_PATH;
+            if (win::CopyFileW(f.ptr, t.ptr, 0) == 0) {
+                val e = win::GetLastError();
+                if (is_dir(from) || is_dir(to)) {
+                    return fs_error::IS_A_DIR;
+                }
+                return from_win(e);
+            }
+        } else {
+            // asked before to is opened, which empties it
+            val st = try look(from, true);
+            if (st.dir) {
+                return fs_error::IS_A_DIR;
+            }
+            var there: file_info;
+            there = look(to, true) catch there;
+            // the same device and inode: the first 16 bytes of struct stat hold them on every system
+            // (and nothing else that differs within one file)
+            if (there.words[0] == st.words[0] && there.words[1] == st.words[1]) {
+                return;
+            }
+            var src = try open(from, "r");
+            var dst = try open(to, "w");
+            // before there's anything in it that others mustn't read (a device stays as it is; and a
+            // filesystem without permissions has none to set)
+            if ((try look(to, true)).plain) {
+                fchmod(fileno(dst.handle), st.mode);
+            }
+            var buf: u8[65536];
+            loop {
+                val n = try src.read(buf[..]);
+                if (n == 0) {
+                    break;
+                }
+                try dst.write(@cast<str>(buf[0..n]));
+            }
+            try dst.flush();
+        }
     }
 
     // where seek counts from
@@ -505,19 +692,26 @@ namespace fs {
     public struct file {
         handle: void*;
         failed: bool = false; // a write through write_str (std::write) failed; flush reports it
+        turn: file_turn = file_turn::EITHER;
+    }
+
+    // what a file last did. C wants a seek between a read and a write of one FILE: without it glibc copes,
+    // but musl writes in the wrong place and Windows loses what's written
+    enum file_turn {
+        EITHER, // nothing since the last seek
+        READ,
+        WRITE,
     }
 
     // open the file at path. mode: "r" reads; "w" writes, creating or emptying it; "a" appends,
     // creating it; "r+" reads and writes; "w+" empties it, then both; "a+" reads and appends
     public fn open(path: str, mode: str = "r") -> fs_error!file {
-        var pb: u8[4096];
-        val f = fopen(try c_text(path, pb[..]), c_mode(mode)) ?? return from_errno();
-        return { handle: f };
+        return { handle: try c_open(path, c_mode(mode)) };
     }
 
     // open's mode for fopen, binary: "b" keeps Windows from turning "\n" into "\r\n" (elsewhere it
     // changes nothing)
-    fn c_mode(mode: str) -> cstr {
+    fn c_mode(mode: str) -> str {
         if (mode == "r") {
             return "rb";
         }
@@ -547,13 +741,21 @@ namespace fs {
     }
 }
 
+// about to read or write: a seek to where it is, if it last did the other
+attach fn take_turn(this: std::fs::file&, now: std::fs::file_turn) -> void {
+    if (this.turn == now) {
+        return; // (threads that all write to one file only read this)
+    }
+    if (this.turn != std::fs::file_turn::EITHER) {
+        std::fs::c_seek(this.handle, 0, 1); // (a pipe can't, and has no position to be wrong)
+    }
+    this.turn = now;
+}
+
 // read up to buf.len bytes into buf: how many (0 at the end of the file)
 public attach fn read(this: std::fs::file&, buf: u8[..]) -> std::fs::fs_error!usize {
-    val n = std::fs::fread(@cast<void*>(buf.ptr), 1, buf.len, this.handle);
-    if (n < buf.len && std::fs::ferror(this.handle) != 0) {
-        return std::fs::fs_error::IO;
-    }
-    return n;
+    this.take_turn(std::fs::file_turn::READ);
+    return std::fs::c_read(this.handle, buf);
 }
 
 // the rest of the file
@@ -574,6 +776,7 @@ public attach fn read_all(this: std::fs::file&, allocator: A = {}) -> std::fs::f
 <A: std::mem::allocator = std::mem::default_allocator>
 public attach fn read_line(this: std::fs::file&, allocator: A = {}) -> std::fs::fs_error!(std::string<A>?) {
     var out = std::string::new_in(move allocator);
+    this.take_turn(std::fs::file_turn::READ);
     comptime if (@cfg("os", "windows")) {
         // no getline: a byte at a time
         var any = false;
@@ -599,22 +802,30 @@ public attach fn read_line(this: std::fs::file&, allocator: A = {}) -> std::fs::
         // buffer, which C's malloc owns, so C's free gives it back
         var buf: u8* = @cast<u8*>(0);
         var cap: usize = 0;
-        val n = std::fs::getline(&buf, &cap, this.handle);
-        if (n < 0) {
-            std::fs::free(buf as void*);
-            if (std::fs::ferror(this.handle) != 0) {
-                return std::fs::fs_error::IO;
+        defer std::fs::free(buf as void*);
+        loop {
+            val n = std::fs::getline(&buf, &cap, this.handle);
+            if (n > 0) {
+                out.append(@cast<str>(@slice(buf, @cast<usize>(n))));
             }
+            if (out.as_str().ends_with("\n") || std::fs::ferror(this.handle) == 0) {
+                break; // a whole line, or the end of the file
+            }
+            // a signal came while it waited (reading a pipe or a terminal): go on
+            if (!platform::interrupted()) {
+                return std::fs::from_errno();
+            }
+            std::fs::clearerr(this.handle);
+        }
+        if (out.len() == 0) {
             return null;
         }
-        out.append(@cast<str>(@slice(buf, @cast<usize>(n))));
-        std::fs::free(buf as void*);
     }
     if (out.as_str().ends_with("\n")) {
         out.pop();
-    }
-    if (out.as_str().ends_with("\r")) {
-        out.pop();
+        if (out.as_str().ends_with("\r")) {
+            out.pop();
+        }
     }
     return out;
 }
@@ -633,6 +844,7 @@ public attach fn next(this: std::fs::file_lines<A>&) -> std::string<A>? {
 
 // write data at the current position
 public attach fn write(this: std::fs::file&, data: str) -> std::fs::fs_error!void {
+    this.take_turn(std::fs::file_turn::WRITE);
     if (data.len > 0 && std::fs::fwrite(@cast<void*>(data.ptr), 1, data.len, this.handle) != data.len) {
         return std::fs::fs_error::IO;
     }
@@ -656,6 +868,7 @@ public attach fn seek(this: std::fs::file&, offset: i64, from: std::fs::seek_fro
     if (std::fs::c_seek(this.handle, offset, whence) != 0) {
         return std::fs::from_errno();
     }
+    this.turn = std::fs::file_turn::EITHER;
     return this.position();
 }
 

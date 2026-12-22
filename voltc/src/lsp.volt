@@ -1,11 +1,12 @@
 // voltc lsp: the language server editors talk to (editors/vscode), over stdin and stdout: JSON-RPC
 // messages with Content-Length headers, the Language Server Protocol.
 //
-// Every change re-checks the document with std (and, in a bolt package, with the other files of its
-// src/ directory). While checking, the checker records each name it resolves (lsp_refs: where it's
+// Every change re-checks the document's program: std, the document and, in a bolt package, the other
+// files of its target and the libraries it can use (one check for all its open documents). While
+// checking, the checker records each name it resolves (lsp_refs: where it's
 // used, where it's declared, what hover shows) and each local; hover, go to definition and
 // references read those. Completion and signature help read the text before the cursor, against
-// the last version of the document that parsed.
+// the last version of the program that parsed.
 
 // ---------- what the checker records (opts.lsp) ----------
 
@@ -1297,231 +1298,6 @@ attach fn lsp_global_label(this: checker&, d: u32, name: str) -> std::string {
     return S(name);
 }
 
-// the local named `name` declared in file last before offset at (else the first declared)
-attach fn lsp_local_named(this: checker&, file: u32, name: str, at: usize) -> lsp_local* {
-    var best: lsp_local* = null;
-    for (l&) in this.lsp_locals.items() {
-        if (l.def.file == file && l.name == name) {
-            if (best == null || @cast<usize>(l.def.lo) <= at) {
-                best = l;
-            }
-        }
-    }
-    return best;
-}
-
-// completion items for a value of type t0: its fields and the methods that take it as this
-attach fn lsp_members(this: checker&, t0: u32, file: u32, out: std::json::value&) -> void {
-    val t = this.t.ref_inner(t0) ?? t0;
-    match (*this.t.get(t)) {
-        .STRUCT(sid) => {
-            val fs = this.struct_fields(sid, {}) catch |e| {
-                return;
-            };
-            for (f&) in fs.items() {
-                if (this.field_seen(sid, f, { file: file })) {
-                    out.add(lsp_item(f.name, 5.0, this.ty_name(f.ty).as_str()));
-                }
-            }
-        },
-        default => {},
-    }
-    var names: std::vec<str> = {};
-    map_keys(&this.attached, &names);
-    for (n) in names.items() {
-        if (is_operator_fn(n)) {
-            continue; // used as an operator, never called by name
-        }
-        for (d) in this.named(&this.attached, n).items() {
-            if (this.takes_this(d, t) && this.sees(d, file)) {
-                out.add(lsp_item(n, 2.0, this.lsp_decl_text(d).as_str()));
-                break;
-            }
-        }
-    }
-}
-
-// what path (a::b, from the root namespace) names
-attach fn lsp_find(this: checker&, path: str) -> found? {
-    var f: found? = null;
-    var i: usize = 0;
-    while (i < path.len) {
-        var j = i;
-        while (j < path.len && path[j] != ':') {
-            j += 1;
-        }
-        val seg = path[i..j];
-        if (i == 0) {
-            f = this.lookup(0, seg);
-        } else {
-            match (f ?? return null) {
-                .NS(n) => {
-                    val child = this.ns(n).children.get(seg);
-                    val l = this.ns(n).names.get(seg);
-                    if (child) {
-                        f = found::NS(*child);
-                    } else if (l) {
-                        f = found::DECLS(*l);
-                    } else {
-                        return null;
-                    }
-                },
-                default => { return null; },
-            }
-        }
-        i = j + 2;
-    }
-    return f;
-}
-
-// completion items for what path (a::b) names: a namespace's members (with those `use a::c;`
-// makes reachable as a::name), or an enum's variants
-attach fn lsp_path_members(this: checker&, path: str, file: u32, out: std::json::value&) -> void {
-    match (this.lsp_find(path) ?? return) {
-        .NS(n) => { this.lsp_ns_items(n, file, out); },
-        .DECLS(l) => {
-            for (d) in this.list(l).items() {
-                if (!this.sees(d, file)) {
-                    continue;
-                }
-                match (this.item_of(d).kind) {
-                    .ENUM(e&) => {
-                        for (v&) in e.variants.items() {
-                            out.add(lsp_item(v.name, 20.0, ""));
-                        }
-                    },
-                    default => {},
-                }
-            }
-            return;
-        },
-    }
-    for (u) in this.ns(0).uses.items() {
-        var prefix: std::string = {};
-        var full: std::string = {};
-        for (k) in 0..u.segs.len {
-            if (k > 0) {
-                full.append("::");
-            }
-            full.append(u.segs.at(k).name);
-            if (k + 2 == u.segs.len) {
-                prefix = copy full;
-            }
-        }
-        if (prefix.as_str() == path) {
-            match (this.lsp_find(full.as_str()) ?? continue) {
-                .NS(n) => { this.lsp_ns_items(n, file, out); },
-                default => {},
-            }
-        }
-    }
-}
-
-// completion items for namespace n's names that file may use, and its child namespaces
-attach fn lsp_ns_items(this: checker&, n: u32, file: u32, out: std::json::value&) -> void {
-    var names: std::vec<str> = {};
-    map_keys(&this.ns(n).names, &names);
-    for (name) in names.items() {
-        val l = this.ns(n).names.get(name) ?? continue;
-        var d = *this.list(*l).at(0);
-        match (this.recv_of(d)) {
-            .NONE => {},
-            default => { continue; }, // a method
-        }
-        // (the first overload file may use)
-        var seen = false;
-        for (x) in this.list(*l).items() {
-            if (this.sees(x, file)) {
-                d = x;
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            continue;
-        }
-        var kind = 6.0; // variable
-        var detail: std::string = {};
-        match (this.item_of(d).kind) {
-            .FN(f&) => {
-                kind = 3.0;
-                detail = this.lsp_decl_text(d);
-            },
-            .STRUCT(s&) => { kind = 22.0; },
-            .ENUM(e&) => { kind = 13.0; },
-            .TRAIT(a, b) => { kind = 8.0; },
-            default => {},
-        }
-        out.add(lsp_item(name, kind, detail.as_str()));
-    }
-    var kids: std::vec<str> = {};
-    map_keys(&this.ns(n).children, &kids);
-    for (name) in kids.items() {
-        out.add(lsp_item(name, 9.0, ""));
-    }
-}
-
-// what path names, like lsp_find, or else through a `use a::c;` (a::name meaning a::c::name)
-attach fn lsp_resolve(this: checker&, path: str) -> found? {
-    val f = this.lsp_find(path);
-    if (f != null) {
-        return f;
-    }
-    var i = path.len;
-    while (i > 0 && path[i - 1] != ':') {
-        i -= 1;
-    }
-    if (i < 2) {
-        return null;
-    }
-    val prefix = path[0..i - 2];
-    for (u) in this.ns(0).uses.items() {
-        if (u.segs.len < 2) {
-            continue;
-        }
-        var full: std::string = {};
-        var head: std::string = {}; // the use's path without its last name
-        for (k) in 0..u.segs.len {
-            if (k > 0) {
-                full.append("::");
-            }
-            full.append(u.segs.at(k).name);
-            if (k + 2 == u.segs.len) {
-                head = copy full;
-            }
-        }
-        if (head.as_str() != prefix) {
-            continue;
-        }
-        full.append("::");
-        full.append(path[i..path.len]);
-        val g = this.lsp_find(full.as_str());
-        if (g != null) {
-            return g;
-        }
-    }
-    return null;
-}
-
-// the fns a call of callee (a name, a::b, or a method's name when method) could mean
-attach fn lsp_callees(this: checker&, callee: str, method: bool) -> std::vec<u32> {
-    var out: std::vec<u32> = {};
-    if (method) {
-        return this.named(&this.attached, callee);
-    }
-    match (this.lsp_resolve(callee) ?? return {}) {
-        .DECLS(l) => {
-            for (d) in this.list(l).items() {
-                if (this.fn_decl_of(d) != null) {
-                    put(&out, d);
-                }
-            }
-        },
-        default => {},
-    }
-    return out;
-}
-
 // ---------- JSON pieces ----------
 
 // the builtin or attribute named name
@@ -1539,40 +1315,77 @@ fn find_builtin(name: str) -> attr_def? {
     return null;
 }
 
-// a builtin's or attribute's completion item: its name, how it's written, what it does
-fn builtin_item(d: attr_def&, kind: f64) -> std::json::value {
-    var o = lsp_item(d.name, kind, d.sig);
-    o.set("documentation", std::json::string(d.doc));
-    return o;
+// a text and where each of its lines starts, for LSP's positions (a line, and a column in UTF-16
+// code units)
+struct lsp_text {
+    text: str;
+    starts: std::vec<usize>;
 }
 
-fn lsp_item(label: str, kind: f64, detail: str) -> std::json::value {
-    var o = std::json::object();
-    o.set("label", std::json::string(label));
-    o.set("kind", std::json::number(kind));
-    if (detail.len > 0) {
-        o.set("detail", std::json::string(detail));
+fn lines_of(text: str) -> lsp_text {
+    var starts: std::vec<usize> = {};
+    put(&starts, 0);
+    for (i) in 0..text.len {
+        // a line ends with \n, \r\n or a \r of its own
+        if (text[i] == '\n' || (text[i] == '\r' && (i + 1 >= text.len || text[i + 1] != '\n'))) {
+            put(&starts, i + 1);
+        }
     }
-    return o;
+    return { text: text, starts: move starts };
 }
 
-// the byte offset of LSP position pos (a line, and a column in UTF-16 code units) in text
-fn lsp_offset(text: str, pos: std::json::value&) -> usize {
+// the line offset at is on
+attach fn line_at(this: lsp_text&, at: usize) -> usize {
+    var lo: usize = 0;
+    var hi = this.starts.len;
+    while (hi - lo > 1) {
+        val mid = (lo + hi) / 2;
+        if (*this.starts.at(mid) <= at) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// the LSP position of byte offset at0
+attach fn position(this: lsp_text&, at0: usize) -> std::json::value {
+    var at = at0;
+    if (at > this.text.len) {
+        at = this.text.len;
+    }
+    val line = this.line_at(at);
+    var units: usize = 0;
+    for (i) in *this.starts.at(line)..at {
+        units += utf16_units(this.text[i]);
+    }
+    var p = std::json::object();
+    p.set("line", std::json::number(@cast<f64>(line)));
+    p.set("character", std::json::number(@cast<f64>(units)));
+    return p;
+}
+
+attach fn range(this: lsp_text&, s: span) -> std::json::value {
+    var r = std::json::object();
+    r.set("start", this.position(@cast<usize>(s.lo)));
+    r.set("end", this.position(@cast<usize>(s.hi)));
+    return r;
+}
+
+// the byte offset of LSP position pos (past a line's end: its end; past the last line: the text's)
+attach fn offset(this: lsp_text&, pos: std::json::value&) -> usize {
     val line = @cast<usize>(pos.get("line").as_num() ?? 0.0);
     val col = @cast<usize>(pos.get("character").as_num() ?? 0.0);
-    var i: usize = 0;
-    var l: usize = 0;
-    while (l < line && i < text.len) {
-        if (text[i] == '\n') {
-            l += 1;
-        }
-        i += 1;
+    if (line >= this.starts.len) {
+        return this.text.len;
     }
+    var i = *this.starts.at(line);
     var units: usize = 0;
-    while (i < text.len && text[i] != '\n' && units < col) {
-        units += utf16_units(text[i]);
+    while (i < this.text.len && this.text[i] != '\n' && this.text[i] != '\r' && units < col) {
+        units += utf16_units(this.text[i]);
         i += 1;
-        while (i < text.len && text[i] >= 128 && text[i] < 192) {
+        while (i < this.text.len && this.text[i] >= 128 && this.text[i] < 192) {
             i += 1;
         }
     }
@@ -1590,35 +1403,53 @@ fn utf16_units(b: u8) -> usize {
     return 1;
 }
 
-// the LSP position of byte offset at in text
-fn lsp_pos(text: str, at0: usize) -> std::json::value {
-    var at = at0;
-    if (at > text.len) {
-        at = text.len;
-    }
-    var line: usize = 0;
-    var start: usize = 0;
-    for (i) in 0..at {
-        if (text[i] == '\n') {
-            line += 1;
-            start = i + 1;
-        }
-    }
-    var units: usize = 0;
-    for (i) in start..at {
-        units += utf16_units(text[i]);
-    }
-    var p = std::json::object();
-    p.set("line", std::json::number(@cast<f64>(line)));
-    p.set("character", std::json::number(@cast<f64>(units)));
-    return p;
+// one text against another that differs from it by an edit: what they share at the start and the
+// end only moved (the lengths of both, and of the texts)
+struct lsp_shift {
+    head: usize;
+    tail: usize;
+    from: usize;
+    to: usize;
 }
 
-fn lsp_range(text: str, s: span) -> std::json::value {
-    var r = std::json::object();
-    r.set("start", lsp_pos(text, @cast<usize>(s.lo)));
-    r.set("end", lsp_pos(text, @cast<usize>(s.hi)));
-    return r;
+fn shift_of(from: str, to: str) -> lsp_shift {
+    var n = from.len;
+    if (to.len < n) {
+        n = to.len;
+    }
+    var head: usize = 0;
+    while (head < n && from[head] == to[head]) {
+        head += 1;
+    }
+    var tail: usize = 0;
+    while (tail < n - head && from[from.len - 1 - tail] == to[to.len - 1 - tail]) {
+        tail += 1;
+    }
+    return { head: head, tail: tail, from: from.len, to: to.len };
+}
+
+// where offset at of the first text is in the second; null inside the edit
+attach fn moved(this: lsp_shift&, at: usize) -> usize? {
+    if (at <= this.head) {
+        return at;
+    }
+    if (at <= this.from && this.from - at <= this.tail) {
+        return this.to - (this.from - at);
+    }
+    return null;
+}
+
+// where span s of the first text is in the second; null when the edit touched it
+attach fn moved_span(this: lsp_shift&, s: span) -> span? {
+    if (@cast<usize>(s.hi) <= this.head) {
+        return s;
+    }
+    // (one that starts where the edit is was after it, whole)
+    if (@cast<usize>(s.lo) + this.tail < this.from) {
+        return null;
+    }
+    val by = @cast<i64>(this.to) - @cast<i64>(this.from);
+    return { file: s.file, lo: @cast<u32>(@cast<i64>(s.lo) + by), hi: @cast<u32>(@cast<i64>(s.hi) + by) };
 }
 
 fn contains(s: span, file: u32, at: usize) -> bool {
@@ -1633,6 +1464,18 @@ fn uri_path(uri: str) -> std::string {
     }
     var out: std::string = {};
     var i: usize = 0;
+    // file://host/dir: on Windows the share //host/dir, elsewhere /dir
+    if (s.len < uri.len && s.len > 0 && s[0] != '/') {
+        while (i < s.len && s[i] != '/') {
+            i += 1;
+        }
+        comptime if (@cfg("os", "windows")) {
+            if (s[0..i] != "localhost") {
+                out.append("//");
+                i = 0;
+            }
+        }
+    }
     while (i < s.len) {
         if (s[i] == '%' && i + 2 < s.len) {
             val hi = digit_value(s[i + 1]);
@@ -1649,9 +1492,9 @@ fn uri_path(uri: str) -> std::string {
     // Windows: file:///C:/dir (VS Code's file:///c%3A/dir) is the path C:/dir
     val o = out.as_str();
     if (o.len >= 3 && o[0] == '/' && o[2] == ':' && ((o[1] >= 'a' && o[1] <= 'z') || (o[1] >= 'A' && o[1] <= 'Z'))) {
-        return S(o[1..o.len]);
+        return one_path(o[1..o.len]);
     }
-    return out;
+    return one_path(o);
 }
 
 // the file:// URI of a path (Windows' C:\dir is file:///C:/dir)
@@ -1660,8 +1503,14 @@ fn path_uri(path: str) -> std::string {
     if (path.len >= 2 && path[1] == ':') {
         out.push('/');
     }
+    var p = path;
+    comptime if (@cfg("os", "windows")) {
+        if (starts_with(p, "//")) {
+            p = p[2..p.len]; // a share: //host/dir is file://host/dir
+        }
+    }
     val hex = "0123456789ABCDEF";
-    for (b) in path {
+    for (b) in p {
         if (b == '\\') {
             out.push('/');
         } else if (is_alnum(b) || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' || b == ':') {
@@ -1677,16 +1526,28 @@ fn path_uri(path: str) -> std::string {
 
 // ---------- the server ----------
 
-// an open document, and the last check of it that parsed (before any did, of the items that
-// parsed): its sources, the checker (with the index) and which of the sources it is
+// one check of a program: std, the libraries it can use and its files. Every open document of the
+// program shares it
+struct lsp_check {
+    key: std::string;        // which program (lsp_program's key)
+    chk: std::box<checker>;  // with the index; it points into src
+    src: std::box<sources>;
+    partial: bool = false;   // of the items that parsed (no check of all of them has parsed yet)
+}
+
+// an open document, and its program's last check that parsed (before any did, of the items that
+// parsed)
 struct lsp_doc {
     uri: std::string;
+    path: std::string;
+    key: std::string;            // its program's
     text: std::string = {};
-    chk: std::box<checker>? = null;
-    src: std::box<sources>? = null;
-    file: u32 = 0;
-    dirty: bool = false; // changed since the last check
-    partial: bool = false; // chk is of the items that parsed (no check of the document parsed yet)
+    chk: checker* = null;        // its program's lsp_check: the checker, the sources...
+    src: sources* = null;
+    file: u32 = 0;               // ...and which of them it is
+    dirty: bool = false;         // changed since the last check
+    stale: bool = false;         // another file of its program changed since
+    published: std::string = {}; // the diagnostics the client has
 }
 
 struct lsp_server {
@@ -1695,24 +1556,36 @@ struct lsp_server {
     hint_params: bool = true;
     hint_braces: bool = true;
     docs: std::vec<lsp_doc> = {};
-    down: bool = false; // shutdown was asked for: exit is expected
+    checks: std::vec<lsp_check> = {}; // one per program with an open document
+    begun: bool = false; // initialize was answered
+    watch: bool = false; // the client can watch files for the server
+    down: bool = false;  // shutdown was asked for: exit is expected
+    took: i64 = 0;       // how long the last check did (nanoseconds)
     bolt: std::vec<bolt_libs> = {}; // per bolt package root
 }
 
-// the libraries a bolt package's code can use (its own and every dependency's), from
-// `bolt metadata`, and the bolt.toml text they were read for
+// what `bolt metadata` says about the package at root: the libraries its code can use (its own and
+// every dependency's) and the sources of its other targets; with the files that answer depends on
+// (its bolt.toml, bolt.lock and the dependencies' bolt.toml) as they were
 struct bolt_libs {
     root: std::string;
-    manifest: std::string;
+    answered: bool = false; // bolt ran and knew every dependency
     names: std::vec<std::string> = {};
     dirs: std::vec<std::string> = {};
+    targets: std::vec<std::string> = {};
+    from: std::vec<std::string> = {};
+    texts: std::vec<std::string> = {};
+    asked: i64 = 0;           // when bolt was asked last (unix nanoseconds)
+    failed: std::string = {}; // why it didn't answer, as the client was told
 }
 
-// the libraries for the package at root, read again when its bolt.toml changed
+// how long a bolt that failed isn't asked again (nanoseconds): it's asked at a check, and typing
+// makes many
+val BOLT_RETRY: i64 = 5000000000;
+
+// the libraries for the package at root, asked for again when a file they came from changed (and
+// now and then while bolt has no answer: `bolt fetch` changes none of them)
 attach fn libs_for(this: lsp_server&, root: str) -> bolt_libs& {
-    var toml = S(root);
-    toml.append("/bolt.toml");
-    val text = std::fs::read_file(toml.as_str()) catch S("");
     var at: usize? = null;
     for (i) in 0..this.bolt.len {
         if (this.bolt.at(i).root.as_str() == root) {
@@ -1720,43 +1593,63 @@ attach fn libs_for(this: lsp_server&, root: str) -> bolt_libs& {
         }
     }
     if (at == null) {
-        put(&this.bolt, { root: S(root), manifest: move text });
-        val fresh = this.bolt.at(this.bolt.len - 1);
-        read_bolt(fresh);
-        return fresh;
+        put(&this.bolt, { root: S(root) });
+        at = this.bolt.len - 1;
     }
     val b = this.bolt.at(at ?? 0);
-    if (b.manifest.as_str() != text.as_str()) {
-        b.manifest = move text;
+    var same = b.answered || std::time::unix_nanos() - b.asked < BOLT_RETRY;
+    for (i) in 0..b.from.len {
+        val now = std::fs::read_file(b.from.at(i).as_str()) catch S("");
+        same = same && now.as_str() == b.texts.at(i).as_str();
+    }
+    if (!same) {
         read_bolt(b);
     }
     return b;
 }
 
-// `bolt metadata` for the package at out.root: each package with a library, and its directory.
-// None when bolt isn't on PATH or fails (a git dependency not fetched yet: the server stays offline)
+// b depends on the file at path
+fn bolt_from(b: bolt_libs&, path: std::string) -> void {
+    put(&b.texts, std::fs::read_file(path.as_str()) catch S(""));
+    put(&b.from, move path);
+}
+
+// `bolt metadata` for the package at out.root. No libraries when bolt can't be run or fails (a git
+// dependency not fetched yet: the server stays offline); the client's log says why
 fn read_bolt(out: bolt_libs&) -> void {
+    out.answered = false;
     out.names = {};
     out.dirs = {};
-    var toml = copy out.root;
-    toml.append("/bolt.toml");
-    val argv: str[] = { "bolt", "metadata", "--offline", "--quiet", "--manifest-path", toml.as_str() };
-    val r = std::process::capture(argv[..], "") catch |e| {
-        return;
-    };
+    out.targets = {};
+    out.from = {};
+    out.texts = {};
+    val toml = fmt("{}/bolt.toml", copy out.root);
+    bolt_from(out, copy toml);
+    val r = ask_bolt(toml.as_str());
+    out.asked = std::time::unix_nanos();
     if (r.code != 0) {
+        bolt_failed(out, S(r.err.as_str().trim()));
         return;
     }
     val meta = std::json::parse(r.out.as_str()) catch |e| {
+        bolt_failed(out, S("bolt metadata wrote no JSON"));
         return;
     };
+    out.answered = true;
+    out.failed = {};
+    // bolt names real paths, an editor can have the package open through a link
+    val real = one_path((real_file(out.root.as_str()) ?? copy out.root).as_str());
+    val top = meta.get("workspace_root").as_str();
+    if (top) {
+        bolt_from(out, fmt("{}/bolt.lock", one_path(top)));
+    }
     val pkgs = meta.get("packages");
     for (k) in 0..pkgs.len() {
         val p = pkgs.at(k);
         val name = p.get("name").as_str() ?? "";
         // a library directory must be inside its package (next to its bolt.toml): a crafted
         // manifest can't send the server walking the disk, or stand in for std
-        val manifest_s = slashes(p.get("manifest_path").as_str() ?? "");
+        val manifest_s = opened_path(p.get("manifest_path").as_str() ?? "", real.as_str(), out.root.as_str());
         val manifest = manifest_s.as_str();
         var home = manifest.len;
         while (home > 0 && manifest[home - 1] != '/') {
@@ -1765,38 +1658,147 @@ fn read_bolt(out: bolt_libs&) -> void {
         if (name.len == 0 || name == "std" || home == 0) {
             continue;
         }
+        val own = manifest == toml.as_str();
+        if (!own) {
+            bolt_from(out, S(manifest));
+        }
         val ts = p.get("targets");
         for (j) in 0..ts.len() {
             val t = ts.at(j);
-            val dir_s = slashes(t.get("src_path").as_str() ?? "");
+            val dir_s = opened_path(t.get("src_path").as_str() ?? "", real.as_str(), out.root.as_str());
             val dir = dir_s.as_str();
-            if ((t.get("kind").as_str() ?? "") == "lib" && starts_with(dir, manifest[0..home]) && !has_dotdot(dir)) {
+            if (!starts_with(dir, manifest[0..home]) || has_dotdot(dir)) {
+                continue;
+            }
+            if ((t.get("kind").as_str() ?? "") == "lib") {
                 put(&out.names, S(name));
                 put(&out.dirs, S(dir));
+            } else if (own) {
+                put(&out.targets, S(dir));
             }
         }
     }
 }
 
-// a path as the server compares them: / between its parts (Windows' C:\dir\f is C:/dir/f, as a
-// document's URI gives it)
-fn slashes(p: str) -> std::string {
+// path as bolt names it, but under root (as the editor names that directory) when it's under real
+fn opened_path(path: str, real: str, root: str) -> std::string {
+    val p = one_path(path);
+    if (under(real, p.as_str())) {
+        return fmt2("{}{}", S(root), S(p.as_str()[real.len..]));
+    }
+    return p;
+}
+
+// bolt's answer about the package whose bolt.toml is toml: the bolt on PATH, else the one installed
+// next to this voltc (code 127 when there's neither, as a shell says it)
+fn ask_bolt(toml: str) -> std::process::output {
+    val argv: str[] = { "bolt", "metadata", "--offline", "--quiet", "--manifest-path", toml };
+    val r = std::process::capture(argv[..], "") catch |e| {
+        val exe = std::process::exe_path() ?? S("");
+        var home = one_path(exe.as_str());
+        while (home.len() > 0 && home.as_str()[home.len() - 1] != '/') {
+            home.pop();
+        }
+        home.append(exe_name("bolt").as_str());
+        val beside: str[] = { home.as_str(), "metadata", "--offline", "--quiet", "--manifest-path", toml };
+        val near = std::process::capture(beside[..], "") catch |e2| {
+            return { code: 127, out: {}, err: S("bolt isn't on PATH, nor next to voltc") };
+        };
+        return near;
+    };
+    return r;
+}
+
+// bolt had no answer: the client's log says so, once per reason
+fn bolt_failed(b: bolt_libs&, why: std::string) -> void {
+    if (b.failed.as_str() == why.as_str()) {
+        return;
+    }
+    var m = std::json::object();
+    m.set("type", std::json::number(2.0));
+    m.set("message", std::json::string(fmt2("no libraries for {} (bolt metadata: {})", copy b.root, copy why).as_str()));
+    lsp_notify("window/logMessage", move m);
+    b.failed = move why;
+}
+
+// a path as the server compares them: / between its parts and an upper-case drive letter on
+// Windows (C:\dir\f, an editor's c:/dir/f and bolt's C:/dir/f are one file), as it is elsewhere
+fn one_path(p: str) -> std::string {
     comptime if (@cfg("os", "windows")) {
-        return p.replace("\\", "/");
+        val q = forward_slashes(p);
+        val s = q.as_str();
+        if (s.len >= 2 && s[1] == ':' && s[0] >= 'a' && s[0] <= 'z') {
+            var out: std::string = {};
+            out.push(s[0] - 32);
+            out.append(s[1..s.len]);
+            return out;
+        }
+        return q;
     } else {
         return S(p);
     }
 }
 
-// add_file for the server: a file it can't read is left out (a file that vanished, or an
-// unreadable one in an untrusted repository), where the command line would stop
-fn lsp_add_file(s: sources&, path: str, pkg: str?) -> void {
-    val text = std::fs::read_file(path) catch |e| {
-        return;
-    };
+// add path to s as a file of package pkg (none: the program's own): the editor's text when it's
+// open, else what's on disk. One that can't be read is left out (it vanished, or it's unreadable in
+// an untrusted repository), where the command line would stop
+attach fn add_text(this: lsp_server&, s: sources&, path: str, pkg: str?) -> void {
+    var text: std::string = {};
+    val d = this.doc_at(path);
+    if (d) {
+        text = copy d->text;
+    } else {
+        text = std::fs::read_file(path) catch |e| {
+            return;
+        };
+    }
     put(&s.names, S(path));
     put(&s.texts, move text);
     put(&s.units, { file: @cast<u32>(s.names.len - 1), pkg: pkg });
+}
+
+// the open document whose file is path; null when none is
+attach fn doc_at(this: lsp_server&, path: str) -> lsp_doc* {
+    for (d&) in this.docs.items() {
+        if (d.path.as_str() == path) {
+            return d;
+        }
+    }
+    return null;
+}
+
+// which of s's files path is
+fn file_in(s: sources&, path: str) -> u32? {
+    for (i) in 0..s.names.len {
+        if (s.names.at(i).as_str() == path) {
+            return @cast<u32>(i);
+        }
+    }
+    return null;
+}
+
+// the .volt files under dir (none when it can't be read; a directory in it that can't is left out,
+// where volt_files would stop voltc)
+fn volt_files_in(dir: str) -> std::vec<std::string> {
+    var out: std::vec<std::string> = {};
+    var dirs: std::vec<std::string> = {};
+    put(&dirs, S(dir));
+    while (dirs.len > 0) {
+        val d = dirs.pop() ?? break;
+        val names = std::fs::list_dir(d.as_str()) catch |e| {
+            continue;
+        };
+        for (n&) in names.items() {
+            val full = fmt2("{}/{}", copy d, copy *n);
+            if (std::fs::is_dir(full.as_str())) {
+                put(&dirs, move full);
+            } else if (ends_with(n.as_str(), ".volt")) {
+                put(&out, move full);
+            }
+        }
+    }
+    sort_strings(&out);
+    return out;
 }
 
 // does path climb out anywhere (a /../ part)?
@@ -1813,14 +1815,18 @@ fn has_dotdot(path: str) -> bool {
     return false;
 }
 
+// is path under directory dir?
+fn under(dir: str, path: str) -> bool {
+    return path.len > dir.len && starts_with(path, dir) && (path[dir.len] == '/' || ends_with(dir, "/"));
+}
+
 // the directory holding the nearest bolt.toml above path (null: none)
 fn package_root(path: str) -> std::string? {
     var i = path.len;
     while (i > 0) {
         i -= 1;
         if (path[i] == '/') {
-            var toml = S(path[0..i]);
-            toml.append("/bolt.toml");
+            val toml = fmt("{}/bolt.toml", S(path[0..i]));
             if (std::fs::exists(toml.as_str())) {
                 return S(path[0..i]);
             }
@@ -1829,68 +1835,215 @@ fn package_root(path: str) -> std::string? {
     return null;
 }
 
+// the program a file is checked in
+struct lsp_program {
+    key: std::string;            // what tells it from others: its files' directory, or its one file
+    pkg: std::string = {};       // the package the file is part of there: std, a library ("": the program itself)
+    root: std::string? = null;   // its bolt package's directory
+    files: std::vec<std::string> = {}; // the program's own files
+    build: bool = false;         // it's a build file ([build] in bolt.toml): it has package bolt
+}
+
+// whether path is a build file of the package at root: bolt.toml names it, and no target has it
+fn is_build_file(root: str, path: str) -> bool {
+    val toml = std::fs::read_file(fmt("{}/bolt.toml", S(root)).as_str()) catch return false;
+    return under(root, path) && toml.as_str().contains(fmt("\"{}\"", S(path[root.len + 1..])).as_str());
+}
+
+// the directory of package bolt, the API build files use: $BOLT_API, else where it's kept next to
+// std (in a checkout, or installed)
+attach fn bolt_api(this: lsp_server&) -> std::string? {
+    val chosen = std::process::env("BOLT_API");
+    if (chosen) {
+        return one_path(chosen);
+    }
+    if (this.std_dir == null) {
+        return null;
+    }
+    var home = copy this.std_dir.value;
+    while (home.len() > 0 && home.as_str()[home.len() - 1] != '/') {
+        home.pop();
+    }
+    home.append("bolt");
+    val api = fmt("{}/api", copy home);
+    if (std::fs::is_dir(api.as_str())) {
+        return api;
+    }
+    if (std::fs::is_dir(home.as_str())) {
+        return home;
+    }
+    return null;
+}
+
+// the program of the file at path: std itself; a library its bolt package can use; else the bolt
+// target it's a source of (or, when bolt doesn't answer, the package's src/ directory); else the
+// file alone
+attach fn program_of(this: lsp_server&, path: str) -> lsp_program {
+    if (this.in_std(path)) {
+        return { key: S("std"), pkg: S("std"), root: package_root(path) };
+    }
+    val root_s = package_root(path) ?? return { key: S(path) };
+    val root = root_s.as_str();
+    val libs = this.libs_for(root);
+    for (k) in 0..libs.dirs.len {
+        if (under(libs.dirs.at(k).as_str(), path)) {
+            return { key: fmt2("{} {}", S(root), copy *libs.dirs.at(k)), pkg: copy *libs.names.at(k), root: S(root) };
+        }
+    }
+    // the target whose directory is nearest (one that names the file itself is that file alone)
+    var dir: str = "";
+    if (libs.answered) {
+        for (t&) in libs.targets.items() {
+            if (t.as_str() == path) {
+                return { key: S(path), root: S(root) };
+            }
+            if (under(t.as_str(), path) && t.len() > dir.len) {
+                dir = t.as_str();
+            }
+        }
+    }
+    val src = fmt("{}/src", S(root));
+    if (!libs.answered && under(src.as_str(), path)) {
+        dir = src.as_str();
+    }
+    if (dir.len == 0) {
+        return { key: S(path), root: S(root), build: is_build_file(root, path) };
+    }
+    return { key: S(dir), root: S(root), files: volt_files_in(dir) };
+}
+
 // reads messages from stdin
 struct lsp_reader {
     buf: std::string = {};
+    queue: std::vec<std::json::value> = {}; // whole messages read and not yet handled, oldest first
+    ended: bool = false;
 }
 
-// the next message's body; null when the input ends
-attach fn next(this: lsp_reader&) -> std::string? {
+// one read of stdin (waiting for input when there's none), its whole messages put in the queue
+attach fn read(this: lsp_reader&) -> void {
+    var chunk: u8[65536];
+    var n = read_stdin(&chunk[0], 65536);
+    while (n < 0 && std::process::interrupted()) {
+        n = read_stdin(&chunk[0], 65536);
+    }
+    if (n <= 0) {
+        this.ended = true;
+        return;
+    }
+    this.buf.append(@cast<str>(@slice(&chunk[0], @cast<usize>(n))));
+    var from: usize = 0;
     loop {
-        val b = this.buf.as_str();
-        var h: usize = 0;
-        while (h + 4 <= b.len && b[h..h + 4] != "\r\n\r\n") {
-            h += 1;
+        val b = this.buf.as_str()[from..];
+        // the headers end at an empty line
+        val h = b.find("\r\n\r\n") ?? break;
+        val body = h + 4;
+        val len = content_length(b[0..h]);
+        if (b.len - body < len) {
+            break;
         }
-        if (h + 4 <= b.len) {
-            val len = content_length(b[0..h]);
-            val end = h + 4 + len;
-            if (b.len >= end) {
-                val body = S(b[h + 4..end]);
-                this.buf = S(b[end..b.len]);
-                return body;
-            }
-        }
-        var chunk: u8[65536];
-        var n = read_stdin(&chunk[0], 65536);
-        while (n < 0 && std::process::interrupted()) {
-            n = read_stdin(&chunk[0], 65536);
-        }
-        if (n <= 0) {
+        this.take(b[body..body + len]);
+        from += body + len;
+    }
+    if (from > 0) {
+        this.buf = S(this.buf.as_str()[from..]);
+    }
+}
+
+// a message's body: into the queue when it's a JSON object, refused when it isn't
+attach fn take(this: lsp_reader&, body: str) -> void {
+    val none = std::json::value::NULL; // the id of a message that has none to read
+    val msg = std::json::parse(body) catch |e| {
+        lsp_refuse(&none, -32700.0, "the message isn't JSON");
+        return;
+    };
+    match (msg) {
+        .OBJ(ms&) => {},
+        default => {
+            lsp_refuse(&none, -32600.0, "the message isn't a JSON-RPC object");
+            return;
+        },
+    }
+    put(&this.queue, move msg);
+}
+
+// the next message; null when the input ends
+attach fn next(this: lsp_reader&) -> std::json::value? {
+    while (this.queue.len == 0) {
+        if (this.ended) {
             return null;
         }
-        this.buf.append(@cast<str>(@slice(&chunk[0], @cast<usize>(n))));
+        this.read();
     }
+    return this.queue.remove(0);
 }
 
-// more input is waiting (typing sends a change per key: checking waits for the last)
+// is there more to handle first? (typing sends a change per key: checking waits for the last)
 attach fn pending(this: lsp_reader&) -> bool {
-    if (this.buf.len() > 0) {
-        return true;
+    while (!this.ended && stdin_ready()) {
+        this.read();
     }
-    return stdin_ready();
+    return this.queue.len > 0 || this.buf.len() > 0 || this.ended;
 }
 
-// the Content-Length in a message's headers
+// whether nothing comes in for ns nanoseconds (at most a fifth of a second)
+attach fn quiet(this: lsp_reader&, ns: i64) -> bool {
+    val start = std::time::now();
+    loop {
+        if (this.pending()) {
+            return false;
+        }
+        val waited = start.elapsed().as_nanos();
+        if (waited >= ns || waited >= 200000000) {
+            return true;
+        }
+        std::time::sleep(std::time::millis(5));
+    }
+}
+
+// why the request id about the document at uri needs no answer worked out: the client canceled it,
+// or changed the document again, in a message that's already here (an LSP error code; null: it does)
+attach fn overtaken(this: lsp_reader&, id: std::json::value&, uri: str) -> f64? {
+    this.pending();
+    for (m&) in this.queue.items() {
+        val method = m.get("method").as_str() ?? "";
+        if (method == "$/cancelRequest" && same_id(m.get("params").get("id"), id)) {
+            return -32800.0; // RequestCancelled
+        }
+        if (method == "textDocument/didChange" && (m.get("params").get("textDocument").get("uri").as_str() ?? "") == uri) {
+            return -32801.0; // ContentModified
+        }
+    }
+    return null;
+}
+
+fn same_id(a: std::json::value&, b: std::json::value&) -> bool {
+    return !a.is_null() && a.text().as_str() == b.text().as_str();
+}
+
+// the Content-Length in a message's headers (0 without one: the message is skipped)
 fn content_length(headers: str) -> usize {
-    val key = "Content-Length:";
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i + key.len <= headers.len) {
-        if (headers[i..i + key.len] == key) {
-            var j = i + key.len;
-            while (j < headers.len && headers[j] == ' ') {
-                j += 1;
-            }
-            while (j < headers.len && is_digit(headers[j])) {
-                n = n * 10 + @cast<usize>(headers[j] - '0');
-                j += 1;
+    val key = "content-length:";
+    var at: usize = 0;
+    while (at + key.len <= headers.len) {
+        // at a line's start, in any case
+        var same = at == 0 || headers[at - 1] == '\n';
+        for (i) in 0..key.len {
+            val c = headers[at + i];
+            same = same && (c == key[i] || (c >= 'A' && c <= 'Z' && c + 32 == key[i]));
+        }
+        if (same) {
+            var n: usize = 0;
+            for (c) in headers[at + key.len..].trim_start() {
+                if (!is_digit(c) || n > 1000000000) {
+                    break;
+                }
+                n = n * 10 + @cast<usize>(c - '0');
             }
             return n;
         }
-        i += 1;
+        at += 1;
     }
-    return n;
+    return 0;
 }
 
 fn lsp_send(msg: std::json::value&) -> void {
@@ -1913,20 +2066,24 @@ fn lsp_send(msg: std::json::value&) -> void {
     }
 }
 
-// a request's id (a number or a string) for its response
-fn lsp_id(id: std::json::value&) -> std::json::value {
-    val s = id.as_str();
-    if (s) {
-        return std::json::string(s);
-    }
-    return std::json::number(id.as_num() ?? 0.0);
-}
-
+// a response to id
 fn lsp_reply(id: std::json::value&, result: std::json::value) -> void {
     var m = std::json::object();
     m.set("jsonrpc", std::json::string("2.0"));
-    m.set("id", lsp_id(id));
+    m.set("id", copy *id);
     m.set("result", move result);
+    lsp_send(&m);
+}
+
+// an error in answer to id (null: a message whose id couldn't be read)
+fn lsp_refuse(id: std::json::value&, code: f64, why: str) -> void {
+    var e = std::json::object();
+    e.set("code", std::json::number(code));
+    e.set("message", std::json::string(why));
+    var m = std::json::object();
+    m.set("jsonrpc", std::json::string("2.0"));
+    m.set("id", copy *id);
+    m.set("error", move e);
     lsp_send(&m);
 }
 
@@ -1940,13 +2097,18 @@ fn lsp_notify(method: str, params: std::json::value) -> void {
 
 fn lsp_capabilities() -> std::json::value {
     var caps = std::json::object();
-    caps.set("textDocumentSync", std::json::number(1.0)); // the whole text on every change
+    var sync = std::json::object();
+    sync.set("openClose", std::json::value::BOOL(true));
+    sync.set("change", std::json::number(2.0)); // edits (a whole text is taken too)
+    caps.set("textDocumentSync", move sync);
+    caps.set("positionEncoding", std::json::string("utf-16"));
     caps.set("hoverProvider", std::json::value::BOOL(true));
     caps.set("definitionProvider", std::json::value::BOOL(true));
     caps.set("referencesProvider", std::json::value::BOOL(true));
     caps.set("documentSymbolProvider", std::json::value::BOOL(true));
     var trig = std::json::array();
     trig.add(std::json::string("."));
+    trig.add(std::json::string(">")); // p->
     trig.add(std::json::string(":"));
     trig.add(std::json::string("@"));
     var comp = std::json::object();
@@ -1971,19 +2133,19 @@ fn lsp_capabilities() -> std::json::value {
 fn lsp_main(std_dir: std::string?) -> i32 {
     var srv: lsp_server = {};
     if (std_dir) {
-        srv.std_dir = slashes(std_dir.as_str());
+        srv.std_dir = whole_path(std_dir.as_str());
     }
     var r: lsp_reader = {};
     loop {
-        val body = r.next() ?? break;
-        val msg = std::json::parse(body.as_str()) catch |e| {
-            continue;
-        };
-        if (srv.handle(&msg)) {
+        val msg = r.next() ?? break;
+        if (srv.handle(&msg, &r)) {
             break;
         }
-        if (!r.pending()) {
-            srv.flush();
+        // nothing else to do: check what changed, stopping when something comes in. A completion
+        // comes right after the edit it's about, and would wait for a check begun in between: so
+        // when checks take long, not at once
+        while (srv.unchecked() != null && r.quiet(srv.took / 2)) {
+            srv.settle(srv.unchecked() ?? break);
         }
     }
     if (srv.down) {
@@ -1992,26 +2154,38 @@ fn lsp_main(std_dir: std::string?) -> i32 {
     return 1;
 }
 
-// the index of the document at uri (added when it's new)
-attach fn doc_index(this: lsp_server&, uri: str) -> usize {
+// path from the root, as documents' URIs give theirs (the working directory's when it's relative)
+fn whole_path(path: str) -> std::string {
+    var p = one_path(path);
+    while (p.len() > 1 && ends_with(p.as_str(), "/")) {
+        p.pop();
+    }
+    val s = p.as_str();
+    if (starts_with(s, "/") || (s.len > 1 && s[1] == ':')) {
+        return p;
+    }
+    return real_file(s) ?? copy p;
+}
+
+// the index of the document at uri; null when it isn't open
+attach fn doc_index(this: lsp_server&, uri: str) -> usize? {
     for (i) in 0..this.docs.len {
         if (this.docs.at(i).uri.as_str() == uri) {
             return i;
         }
     }
-    put(&this.docs, { uri: S(uri) });
-    return this.docs.len - 1;
+    return null;
+}
+
+// the URI a request's params name
+fn doc_uri(params: std::json::value&) -> str {
+    return params.get("textDocument").get("uri").as_str() ?? "";
 }
 
 // the open document a request's params name; null when it isn't open
 attach fn find_doc(this: lsp_server&, params: std::json::value&) -> lsp_doc* {
-    val uri = params.get("textDocument").get("uri").as_str() ?? "";
-    for (d&) in this.docs.items() {
-        if (d.uri.as_str() == uri) {
-            return d;
-        }
-    }
-    return null;
+    val i = this.doc_index(doc_uri(params)) ?? return null;
+    return this.docs.at(i);
 }
 
 // the document a request's params name, with its last check; null when it has none
@@ -2024,48 +2198,213 @@ attach fn checked_doc(this: lsp_server&, params: std::json::value&) -> lsp_doc* 
 }
 
 // handle one message; true when it's exit
-attach fn handle(this: lsp_server&, msg: std::json::value&) -> bool {
-    val method = msg.get("method").as_str() ?? "";
-    val id = msg.get("id");
+attach fn handle(this: lsp_server&, msg: std::json::value&, r: lsp_reader&) -> bool {
+    val method = msg.get("method").as_str() ?? return false; // a response (to watch_files)
     val params = msg.get("params");
-    if (method == "exit") {
-        return true;
-    } else if (method == "initialize") {
+    if (!msg.has("id")) {
+        if (method == "exit") {
+            return true;
+        }
+        if (this.begun && !this.down) {
+            this.notified(method, params);
+        }
+        return false;
+    }
+    val id = msg.get("id");
+    if (method == "initialize" && !this.begun) {
+        this.begun = true;
         this.read_options(params.get("initializationOptions"));
+        this.watch = params.get("capabilities").get("workspace").get("didChangeWatchedFiles").get("dynamicRegistration").as_bool() ?? false;
         lsp_reply(id, lsp_capabilities());
+    } else if (!this.begun) {
+        lsp_refuse(id, -32002.0, "the server isn't initialized");
+    } else if (this.down || method == "initialize") {
+        lsp_refuse(id, -32600.0, "the server is initialized once and answers nothing after shutdown");
     } else if (method == "shutdown") {
         this.down = true;
         lsp_reply(id, std::json::value::NULL);
-    } else if (method == "textDocument/didOpen") {
-        val td = params.get("textDocument");
-        val i = this.doc_index(td.get("uri").as_str() ?? "");
-        this.docs.at(i).text = S(td.get("text").as_str() ?? "");
-        this.docs.at(i).dirty = true;
-    } else if (method == "textDocument/didChange") {
-        val changes = params.get("contentChanges");
-        if (changes.len() > 0) {
-            val i = this.doc_index(params.get("textDocument").get("uri").as_str() ?? "");
-            this.docs.at(i).text = S(changes.at(changes.len() - 1).get("text").as_str() ?? "");
-            this.docs.at(i).dirty = true;
+    } else {
+        this.answer(method, id, params, r);
+    }
+    return false;
+}
+
+// a notification
+attach fn notified(this: lsp_server&, method: str, params: std::json::value&) -> void {
+    val uri = doc_uri(params);
+    if (method == "initialized") {
+        if (this.watch) {
+            watch_files();
         }
+    } else if (method == "textDocument/didOpen") {
+        val text = params.get("textDocument").get("text").as_str() ?? "";
+        this.edited(this.open_doc(uri), S(text));
+    } else if (method == "textDocument/didChange") {
+        val i = this.open_doc(uri);
+        var text = copy this.docs.at(i).text;
+        val changes = params.get("contentChanges");
+        for (k) in 0..changes.len() {
+            val ch = changes.at(k);
+            val new = ch.get("text").as_str() ?? continue;
+            // the range replaced, in the text the changes before it left; none: the whole text
+            if (!ch.has("range")) {
+                text = S(new);
+                continue;
+            }
+            val lines = lines_of(text.as_str());
+            val lo = lines.offset(ch.get("range").get("start"));
+            var hi = lines.offset(ch.get("range").get("end"));
+            if (hi < lo) {
+                hi = lo;
+            }
+            var next = S(text.as_str()[0..lo]);
+            next.append(new);
+            next.append(text.as_str()[hi..]);
+            text = move next;
+        }
+        this.edited(i, move text);
     } else if (method == "textDocument/didClose") {
-        val i = this.doc_index(params.get("textDocument").get("uri").as_str() ?? "");
-        val doc = this.docs.at(i);
-        doc.dirty = false;
-        doc.chk = null;
-        doc.src = null;
-        var p = std::json::object();
-        p.set("uri", std::json::string(doc.uri.as_str()));
-        p.set("diagnostics", std::json::array());
-        lsp_notify("textDocument/publishDiagnostics", move p);
-    } else if (method == "textDocument/hover") {
-        this.flush();
+        val i = this.doc_index(uri) ?? return;
+        val d = this.docs.remove(i);
+        // its unsaved changes are gone: the file's text counts again
+        val disk = std::fs::read_file(d.path.as_str()) catch S("");
+        this.file_changed(d.path.as_str(), disk.as_str());
+        this.drop_check(d.key.as_str());
+        publish(uri, std::json::array());
+    } else if (method == "workspace/didChangeWatchedFiles") {
+        val changes = params.get("changes");
+        for (k) in 0..changes.len() {
+            this.watched(uri_path(changes.at(k).get("uri").as_str() ?? "").as_str());
+        }
+    }
+}
+
+// ask the client to say when a source or a manifest changes outside the editor (git checkout, a
+// generator, bolt fetch)
+fn watch_files() -> void {
+    val names: str[3] = { "**/*.volt", "**/bolt.toml", "**/bolt.lock" };
+    var globs = std::json::array();
+    for (g) in names {
+        var w = std::json::object();
+        w.set("globPattern", std::json::string(g));
+        globs.add(move w);
+    }
+    var opts = std::json::object();
+    opts.set("watchers", move globs);
+    var reg = std::json::object();
+    reg.set("id", std::json::string("volt-files"));
+    reg.set("method", std::json::string("workspace/didChangeWatchedFiles"));
+    reg.set("registerOptions", move opts);
+    var regs = std::json::array();
+    regs.add(move reg);
+    var params = std::json::object();
+    params.set("registrations", move regs);
+    var m = std::json::object();
+    m.set("jsonrpc", std::json::string("2.0"));
+    m.set("id", std::json::string("volt-files"));
+    m.set("method", std::json::string("client/registerCapability"));
+    m.set("params", move params);
+    lsp_send(&m);
+}
+
+// the document at uri, added when it isn't open: its index
+attach fn open_doc(this: lsp_server&, uri: str) -> usize {
+    val have = this.doc_index(uri);
+    if (have) {
+        return have;
+    }
+    val path = this.std_path(uri_path(uri).as_str());
+    val prog = this.program_of(path.as_str());
+    put(&this.docs, { uri: S(uri), path: copy path, key: copy prog.key });
+    return this.docs.len - 1;
+}
+
+// document i has a new text
+attach fn edited(this: lsp_server&, i: usize, text: std::string) -> void {
+    val d = this.docs.at(i);
+    d.text = move text;
+    d.dirty = true;
+    this.file_changed(d.path.as_str(), d.text.as_str());
+}
+
+// the file at path (open or not) is text now: every checked program that has it with another text
+// is checked again
+attach fn file_changed(this: lsp_server&, path: str, text: str) -> void {
+    for (d&) in this.docs.items() {
+        if (d.src != null && d.path.as_str() != path) {
+            val f = file_in(&*d.src, path) ?? continue;
+            if (d.src->texts.at(@cast<usize>(f)).as_str() != text) {
+                d.stale = true;
+            }
+        }
+    }
+}
+
+// something changed the file at path on disk
+attach fn watched(this: lsp_server&, path: str) -> void {
+    if (ends_with(path, "/bolt.toml") || ends_with(path, "/bolt.lock")) {
+        for (d&) in this.docs.items() {
+            d.stale = true;
+        }
+        return;
+    }
+    if (this.doc_at(path) != null) {
+        return; // the editor's text counts
+    }
+    // a program that has the file (changed or gone), or whose directories it's new in
+    val text = std::fs::read_file(path) catch S("");
+    this.file_changed(path, text.as_str());
+    val prog = this.program_of(path);
+    for (d&) in this.docs.items() {
+        if (d.key.as_str() == prog.key.as_str() && d.src != null && file_in(&*d.src, path) == null) {
+            d.stale = true;
+        }
+    }
+}
+
+// forget the check of the program key when none of its documents is open
+attach fn drop_check(this: lsp_server&, key: str) -> void {
+    for (d&) in this.docs.items() {
+        if (d.key.as_str() == key) {
+            return;
+        }
+    }
+    this.forget_check(key);
+}
+
+attach fn forget_check(this: lsp_server&, key: str) -> void {
+    for (i) in 0..this.checks.len {
+        if (this.checks.at(i).key.as_str() == key) {
+            this.checks.remove(i);
+            return;
+        }
+    }
+}
+
+// answer request id
+attach fn answer(this: lsp_server&, method: str, id: std::json::value&, params: std::json::value&, r: lsp_reader&) -> void {
+    // the outline and folding read the text alone. Completion and signature help are asked for at
+    // every key: an older check does. The others are about the text as it is, checked first; unless
+    // it's about to change
+    val unchecked = method == "textDocument/documentSymbol" || method == "textDocument/foldingRange";
+    val quick = method == "textDocument/completion" || method == "textDocument/signatureHelp";
+    val i = this.doc_index(doc_uri(params));
+    if (i) {
+        val d = this.docs.at(i);
+        if ((d.dirty || d.stale) && !unchecked && (!quick || d.chk == null)) {
+            val code = r.overtaken(id, d.uri.as_str());
+            if (code) {
+                lsp_refuse(id, code, "canceled, or the document changed again");
+                return;
+            }
+            this.settle(i);
+        }
+    }
+    if (method == "textDocument/hover") {
         lsp_reply(id, this.hover(params));
     } else if (method == "textDocument/definition") {
-        this.flush();
         lsp_reply(id, this.definition(params));
     } else if (method == "textDocument/references") {
-        this.flush();
         lsp_reply(id, this.references(params));
     } else if (method == "textDocument/documentSymbol") {
         lsp_reply(id, this.symbols(params));
@@ -2074,42 +2413,260 @@ attach fn handle(this: lsp_server&, msg: std::json::value&) -> bool {
     } else if (method == "textDocument/signatureHelp") {
         lsp_reply(id, this.signature(params));
     } else if (method == "volt/expand") {
-        this.flush();
         lsp_reply(id, this.expand(params));
-    } else if (this.inline_request(method, id, params)) {
-        // lsp_inline.volt answered it
-    } else if (!id.is_null()) {
-        var err = std::json::object();
-        err.set("code", std::json::number(-32601.0));
-        err.set("message", std::json::string("method not found"));
-        var m = std::json::object();
-        m.set("jsonrpc", std::json::string("2.0"));
-        m.set("id", lsp_id(id));
-        m.set("error", move err);
-        lsp_send(&m);
+    } else if (!this.inline_request(method, id, params)) {
+        lsp_refuse(id, -32601.0, fmt("{}: method not found", S(method)).as_str());
     }
-    return false;
 }
 
-// re-check the documents that changed, publishing their diagnostics
-attach fn flush(this: lsp_server&) -> void {
+// a document to check: an edited one first; null when none needs it
+attach fn unchecked(this: lsp_server&) -> usize? {
+    var at: usize? = null;
     for (i) in 0..this.docs.len {
         if (this.docs.at(i).dirty) {
-            this.docs.at(i).dirty = false;
-            this.update(i);
+            return i;
+        }
+        if (this.docs.at(i).stale) {
+            at = i;
+        }
+    }
+    return at;
+}
+
+// check document i's program when it needs it
+attach fn settle(this: lsp_server&, i: usize) -> void {
+    val d = this.docs.at(i);
+    if ((d.dirty || d.stale) && !this.joins(i)) {
+        val start = std::time::now();
+        this.check_program(i);
+        this.took = start.elapsed().as_nanos();
+    }
+}
+
+// is path one of std's files (under the std directory)?
+attach fn in_std(this: lsp_server&, path: str) -> bool {
+    return this.std_dir != null && under(this.std_dir.value.as_str(), path);
+}
+
+// path, as the std directory names it when it's one of std's files reached another way (a link)
+attach fn std_path(this: lsp_server&, path: str) -> std::string {
+    if (this.std_dir == null || this.in_std(path)) {
+        return S(path);
+    }
+    val dir = this.std_dir.value.as_str();
+    val real_dir = real_file(dir) ?? return S(path);
+    val real = real_file(path) ?? return S(path);
+    if (!under(real_dir.as_str(), real.as_str())) {
+        return S(path);
+    }
+    return fmt2("{}{}", S(dir), S(real.as_str()[real_dir.len()..]));
+}
+
+// the last check of the program key
+attach fn check_of(this: lsp_server&, key: str) -> lsp_check* {
+    for (k&) in this.checks.items() {
+        if (k.key.as_str() == key) {
+            return k;
+        }
+    }
+    return null;
+}
+
+// d shows check k, where its file is f
+fn show_check(d: lsp_doc&, k: lsp_check&, f: u32) -> void {
+    d.chk = &*k.chk;
+    d.src = &*k.src;
+    d.file = f;
+}
+
+// a document just opened whose program was checked with the text it has: that check is its own too
+attach fn joins(this: lsp_server&, i: usize) -> bool {
+    val d = this.docs.at(i);
+    if (d.chk != null || d.stale) {
+        return false;
+    }
+    for (o&) in this.docs.items() {
+        if (o.key.as_str() == d.key.as_str() && o.uri.as_str() != d.uri.as_str() && (o.dirty || o.stale)) {
+            return false;
+        }
+    }
+    val kp = this.check_of(d.key.as_str());
+    if (kp == null) {
+        return false;
+    }
+    val k = &*kp;
+    val f = file_in(&*k.src, d.path.as_str()) ?? return false;
+    if (k.partial || k.src.texts.at(@cast<usize>(f)).as_str() != d.text.as_str()) {
+        return false;
+    }
+    show_check(d, k, f);
+    val diags = all_diags(&*k.chk);
+    this.report(i, f, &k.src.files, &diags);
+    return true;
+}
+
+// Check document i's program: std, the libraries its bolt package can use (bolt metadata) and the
+// program's files, open documents as the editor has them; then publish what it says about each open
+// one. The check is kept when everything parsed
+attach fn check_program(this: lsp_server&, i: usize) -> void {
+    val prog = this.program_of(this.docs.at(i).path.as_str());
+    if (prog.key.as_str() != this.docs.at(i).key.as_str()) {
+        val old = copy this.docs.at(i).key; // (a bolt.toml changed)
+        this.docs.at(i).key = copy prog.key;
+        this.docs.at(i).chk = null;
+        this.docs.at(i).src = null;
+        this.drop_check(old.as_str());
+    }
+    var sb = bx<sources>({});
+    val s = &*sb;
+    // a file of std or of a library is that package's own (std's @intrinsic attributes are std's to
+    // use), not a program's
+    if (this.std_dir != null) {
+        for (f&) in volt_files_in(this.std_dir.value.as_str()).items() {
+            this.add_text(s, f.as_str(), "std");
+        }
+    }
+    if (prog.root) {
+        val libs = this.libs_for(prog.root.as_str());
+        for (k) in 0..libs.names.len {
+            put(&s.pkg_names, copy *libs.names.at(k));
+            val name = s.pkg_names.at(k).as_str(); // outlives a bolt.toml change
+            for (f&) in volt_files_in(libs.dirs.at(k).as_str()).items() {
+                this.add_text(s, f.as_str(), name);
+            }
+        }
+    }
+    if (prog.build) {
+        val api = this.bolt_api();
+        if (api) {
+            for (f&) in volt_files_in(api.as_str()).items() {
+                this.add_text(s, f.as_str(), "bolt");
+            }
+        }
+    }
+    for (f&) in prog.files.items() {
+        this.add_text(s, f.as_str(), null);
+    }
+    // the open ones that aren't on disk (yet), or alone
+    put(&s.pkg_names, copy prog.pkg);
+    var own: str? = null;
+    if (prog.pkg.len() > 0) {
+        own = s.pkg_names.at(s.pkg_names.len - 1).as_str();
+    }
+    for (d&) in this.docs.items() {
+        if (d.key.as_str() == prog.key.as_str() && file_in(s, d.path.as_str()) == null) {
+            this.add_text(s, d.path.as_str(), own);
+        }
+    }
+    for (f) in 0..s.names.len {
+        put(&s.files, { name: s.names.at(f).as_str(), text: s.texts.at(f).as_str() });
+    }
+    s.test_mode = 2; // test blocks are checked as plain fns
+    val bad = parse_sources(s);
+    if (bad.len > 0 && this.keep_check(prog.key.as_str())) {
+        this.report_program(prog.key.as_str(), s, &bad, true);
+        return;
+    }
+    // (the check this one replaces goes first: both at once would be twice the memory)
+    val key = prog.key.as_str();
+    for (d&) in this.docs.items() {
+        if (d.key.as_str() == key) {
+            d.chk = null;
+            d.src = null;
+        }
+    }
+    this.forget_check(key);
+    // with no check of the program that parsed (a document opened mid-edit), as much of it as
+    // parses is checked (the parser picks up at the next item), again at each edit until it all does,
+    // for hover and the rest; reporting only the parse errors: the others may come from what was left
+    // out
+    var o: opts = { lsp: true };
+    for (u&) in s.units.items() {
+        if (u.pkg) {
+            put(&o.pkg_files, { file: u.file, pkg: u.pkg });
+        }
+    }
+    var chk = compile_rounds(&s.files, &s.asts, move o);
+    chk.lsp_generic_bodies();
+    var diags = copy bad;
+    if (bad.len == 0) {
+        diags = all_diags(&*chk);
+    }
+    val now: lsp_check = { key: S(key), chk: move chk, src: move sb, partial: bad.len > 0 };
+    for (d&) in this.docs.items() {
+        if (d.key.as_str() == key) {
+            show_check(d, &now, file_in(s, d.path.as_str()) ?? 0);
+        }
+    }
+    put(&this.checks, move now);
+    this.report_program(key, s, &diags, bad.len > 0);
+}
+
+// whether the program key's last check stays while something in it doesn't parse: it was of the
+// whole program, and has every open document
+attach fn keep_check(this: lsp_server&, key: str) -> bool {
+    val kp = this.check_of(key);
+    if (kp == null) {
+        return false;
+    }
+    val k = &*kp;
+    if (k.partial) {
+        return false;
+    }
+    for (d&) in this.docs.items() {
+        if (d.key.as_str() == key && d.chk == null) {
+            show_check(d, k, file_in(&*k.src, d.path.as_str()) ?? return false);
+        }
+    }
+    return true;
+}
+
+// what the check of program key found, for each of its open documents. While something doesn't
+// parse (broken), diags are the parse errors: a document without one says at its top which other
+// file has it, unless that one is open too (it shows there), when what this document has stays
+attach fn report_program(this: lsp_server&, key: str, s: sources&, diags: std::vec<diag>&, broken: bool) -> void {
+    for (i) in 0..this.docs.len {
+        val d = this.docs.at(i);
+        if (d.key.as_str() != key) {
+            continue;
+        }
+        val f = file_in(s, d.path.as_str()) ?? continue;
+        var mine = false;
+        for (x&) in diags.items() {
+            mine = mine || x.span.file == f;
+        }
+        if (broken && !mine) {
+            val first = diags.at(0);
+            val other = s.names.at(@cast<usize>(first.span.file)).as_str();
+            if (!d.dirty && this.doc_at(other) != null) {
+                d.stale = false;
+                continue;
+            }
+            var said = copy *first;
+            said.msg = fmt2("{} doesn't parse: {}", S(other), copy first.msg);
+            said.span = { file: f };
+            said.fixes = {};
+            var only: std::vec<diag> = {};
+            put(&only, move said);
+            this.report(i, f, &s.files, &only);
+        } else {
+            this.report(i, f, &s.files, diags);
         }
     }
 }
 
-// re-check document i and publish its diagnostics
-attach fn update(this: lsp_server&, i: usize) -> void {
+// publish what diags say about document i, which is file f of files. Only when it changed, for a
+// document that itself didn't
+attach fn report(this: lsp_server&, i: usize, f: u32, files: std::vec<source_file>&, diags: std::vec<diag>&) -> void {
     val doc = this.docs.at(i);
-    val diags = this.check_doc(doc);
-    val text = doc.text.as_str();
+    var places = this.places(files);
     var list = std::json::array();
     for (d&) in diags.items() {
+        if (d.span.file != f) {
+            continue;
+        }
         var o = std::json::object();
-        o.set("range", lsp_range(text, d.span));
+        o.set("range", places.of(f).lines.range(d.span));
         var sev = 1.0;
         if (d.warning) {
             sev = 2.0;
@@ -2124,121 +2681,84 @@ attach fn update(this: lsp_server&, i: usize) -> void {
         o.set("message", std::json::string(m.as_str()));
         if (d.fixes.len > 0) {
             var data = std::json::object();
-            data.set("fixes", fixes_json(doc, d));
+            data.set("fixes", fixes_json(&places, d));
             o.set("data", move data);
         }
         list.add(move o);
     }
+    val text = list.text();
+    if (doc.dirty || doc.published.as_str() != text.as_str()) {
+        publish(doc.uri.as_str(), move list);
+        doc.published = move text;
+    }
+    doc.dirty = false;
+    doc.stale = false;
+}
+
+fn publish(uri: str, list: std::json::value) -> void {
     var p = std::json::object();
-    p.set("uri", std::json::string(doc.uri.as_str()));
+    p.set("uri", std::json::string(uri));
     p.set("diagnostics", move list);
     lsp_notify("textDocument/publishDiagnostics", move p);
 }
 
-// is path one of std's files (under the std directory)?
-attach fn in_std(this: lsp_server&, path: str) -> bool {
-    if (this.std_dir == null) {
-        return false;
-    }
-    var dir = copy this.std_dir.value;
-    if (!ends_with(dir.as_str(), "/")) {
-        dir.push('/');
-    }
-    return starts_with(path, dir.as_str());
+// ---------- where things are, for the client ----------
+
+// one source file of a check: its URI (the client's own, when it's open) and its lines. A file open
+// with another text than was checked (it doesn't parse yet) is that text's lines, and how places in
+// the checked one moved
+struct lsp_place {
+    file: u32;
+    uri: std::string;
+    lines: lsp_text;
+    shift: lsp_shift;
 }
 
-// Check doc: std, the libraries its bolt package can use (bolt metadata), the other files of its
-// program (the .volt files under the src/ it's in), and its text. Keeps the check when everything
-// parsed. The document's diagnostics
-attach fn check_doc(this: lsp_server&, doc: lsp_doc&) -> std::vec<diag> {
-    var diags: std::vec<diag> = {};
-    var sb = bx<sources>({});
-    val s = &*sb;
-    val path = uri_path(doc.uri.as_str());
-    // a std file is std's own (its @intrinsic attributes are std's to use), not a program's
-    var own: str? = null;
-    if (this.in_std(path.as_str())) {
-        own = "std";
-    }
-    if (this.std_dir != null) {
-        for (f&) in volt_files(this.std_dir.value.as_str()).items() {
-            if (f.as_str() != path.as_str()) {
-                lsp_add_file(s, f.as_str(), "std");
-            }
+// the files of a check as the client sees them, each looked up once per request
+struct lsp_places {
+    srv: lsp_server&;
+    files: std::vec<source_file>&;
+    seen: std::vec<lsp_place> = {};
+}
+
+attach fn places(this: lsp_server&, files: std::vec<source_file>&) -> lsp_places {
+    return { srv: this, files: files };
+}
+
+attach fn of(this: lsp_places&, file: u32) -> lsp_place& {
+    for (i) in 0..this.seen.len {
+        if (this.seen.at(i).file == file) {
+            return this.seen.at(i);
         }
     }
-    // the libraries its bolt package can use; a document inside one of them is part of it
-    val root = package_root(path.as_str());
-    if (root) {
-        val libs = this.libs_for(root.as_str());
-        for (k) in 0..libs.names.len {
-            put(&s.pkg_names, copy *libs.names.at(k));
-            val name = s.pkg_names.at(s.pkg_names.len - 1).as_str(); // outlives a bolt.toml change
-            var dir = copy *libs.dirs.at(k);
-            dir.push('/');
-            if (starts_with(path.as_str(), dir.as_str())) {
-                own = name;
-            }
-            for (f&) in volt_files(libs.dirs.at(k).as_str()).items() {
-                if (f.as_str() != path.as_str()) {
-                    lsp_add_file(s, f.as_str(), name);
-                }
-            }
-        }
+    val f = this.files.at(@cast<usize>(file));
+    val d = this.srv.doc_at(f.name);
+    if (d) {
+        val text = d->text.as_str();
+        put(&this.seen, { file: file, uri: copy d->uri, lines: lines_of(text), shift: shift_of(f.text, text) });
+    } else {
+        put(&this.seen, { file: file, uri: path_uri(f.name), lines: lines_of(f.text), shift: { head: f.text.len, tail: 0, from: f.text.len, to: f.text.len } });
     }
-    if (own == null) {
-        for (f&) in package_files(path.as_str()).items() {
-            if (f.as_str() != path.as_str()) {
-                lsp_add_file(s, f.as_str(), null);
-            }
-        }
+    return this.seen.at(this.seen.len - 1);
+}
+
+// span s of the checked text as an LSP range; null when that part has been edited since
+attach fn range(this: lsp_places&, s: span) -> std::json::value? {
+    val p = this.of(s.file);
+    val now = p.shift.moved_span(s) ?? return null;
+    return p.lines.range(now);
+}
+
+// span s as an LSP location; null when that part has been edited since
+attach fn location(this: lsp_places&, s: span) -> std::json::value? {
+    if (@cast<usize>(s.file) >= this.files.len) {
+        return null;
     }
-    put(&s.names, copy path);
-    put(&s.texts, copy doc.text);
-    put(&s.units, { file: @cast<u32>(s.names.len - 1), pkg: own });
-    val file = @cast<u32>(s.names.len - 1);
-    for (i) in 0..s.names.len {
-        put(&s.files, { name: s.names.at(i).as_str(), text: s.texts.at(i).as_str() });
-    }
-    s.test_mode = 2; // test blocks are checked as plain fns
-    val bad = parse_sources(s);
-    val parsed = bad.len == 0;
-    if (!parsed) {
-        for (b&) in bad.items() {
-            var d = copy *b;
-            if (d.span.file != file) {
-                // another file of the program doesn't parse: say so at the top
-                d.msg = fmt2("{} doesn't parse: {}", S(s.files.at(@cast<usize>(d.span.file)).name), copy d.msg);
-                d.span = { file: file };
-            }
-            put(&diags, move d);
-        }
-        // the last check that parsed stays; a document with none (opened mid-edit) is checked as far
-        // as it parses (the parser picks up at the next item), again at each edit until it parses,
-        // for hover and the rest, reporting only the parse errors: the others may come from what was
-        // left out
-        if (doc.chk != null && !doc.partial) {
-            return diags;
-        }
-    }
-    var o: opts = { lsp: true };
-    for (u&) in s.units.items() {
-        if (u.pkg) {
-            put(&o.pkg_files, { file: u.file, pkg: u.pkg });
-        }
-    }
-    var chk = compile_rounds(&s.files, &s.asts, move o);
-    chk.lsp_generic_bodies();
-    for (d&) in all_diags(&*chk).items() {
-        if (parsed && d.span.file == file) {
-            put(&diags, copy *d);
-        }
-    }
-    doc.file = file;
-    doc.chk = move chk;
-    doc.src = move sb;
-    doc.partial = !parsed;
-    return diags;
+    var r = this.range(s) ?? return null;
+    var l = std::json::object();
+    l.set("uri", std::json::string(this.of(s.file).uri.as_str()));
+    l.set("range", move r);
+    return l;
 }
 
 // lex and parse every source (a package's files wrapped in its namespace); every error, in order
@@ -2447,27 +2967,43 @@ fn add_source(s: sources&, name: str, text: std::string) -> std::vec<diag> {
     return errors;
 }
 
-// the program files of the bolt package path is in (under DIR/src/, with DIR/bolt.toml); none
-// when it isn't in one
-fn package_files(path: str) -> std::vec<std::string> {
-    var i = path.len;
-    while (i > 4) {
-        i -= 1;
-        if (path[i] == '/' && path[i - 4..i] == "/src") {
-            var toml = S(path[0..i - 4]);
-            toml.append("/bolt.toml");
-            if (std::fs::exists(toml.as_str())) {
-                return volt_files(path[0..i]);
-            }
-        }
-    }
-    return {};
+// a request's place in the last check of its document
+struct lsp_spot {
+    doc: lsp_doc&;
+    c: checker&;
+    at: usize; // the offset in the text that was checked
 }
 
-// the byte offset a request's position names in the checked text of doc
-fn doc_offset(doc: lsp_doc&, params: std::json::value&) -> usize {
-    val c = &*doc.chk.value;
-    return lsp_offset(c.files.at(@cast<usize>(doc.file)).text, params.get("position"));
+// where a request's position is in the last check; null when there's none, or the text there has
+// been edited since
+attach fn spot(this: lsp_server&, params: std::json::value&) -> lsp_spot? {
+    val doc = this.checked_doc(params);
+    if (doc == null) {
+        return null;
+    }
+    val d = &*doc;
+    val c = &*d.chk;
+    val now = d.text.as_str();
+    val at = shift_of(now, c.files.at(@cast<usize>(d.file)).text).moved(lines_of(now).offset(params.get("position"))) ?? return null;
+    return { doc: d, c: c, at: at };
+}
+
+// whether span s is one name: what's declared by a C header has its `use` as its place, and what
+// a comptime fn or @derive made has theirs
+fn is_name(c: checker&, s: span) -> bool {
+    if (@cast<usize>(s.file) >= c.files.len || s.hi <= s.lo) {
+        return false;
+    }
+    val text = c.files.at(@cast<usize>(s.file)).text;
+    if (@cast<usize>(s.hi) > text.len) {
+        return false;
+    }
+    for (b) in text[@cast<usize>(s.lo)..@cast<usize>(s.hi)] {
+        if (!is_word_byte(b)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // the name at offset at: the use there, else the declaration there (a use of it names it)
@@ -2482,7 +3018,7 @@ fn ref_at(c: checker&, file: u32, at: usize) -> lsp_ref* {
     }
     if (best == null) {
         for (r&) in c.lsp_refs.items() {
-            if (contains(r.def, file, at)) {
+            if (contains(r.def, file, at) && is_name(c, r.def)) {
                 return r;
             }
         }
@@ -2490,51 +3026,26 @@ fn ref_at(c: checker&, file: u32, at: usize) -> lsp_ref* {
     return best;
 }
 
-// a location: the span in its file, by URI
-fn lsp_location(doc: lsp_doc&, c: checker&, s: span) -> std::json::value {
-    var l = std::json::object();
-    val f = c.files.at(@cast<usize>(s.file));
-    if (s.file == doc.file) {
-        l.set("uri", std::json::string(doc.uri.as_str()));
-    } else {
-        l.set("uri", std::json::string(path_uri(f.name).as_str()));
-    }
-    l.set("range", lsp_range(f.text, s));
-    return l;
-}
-
 attach fn hover(this: lsp_server&, params: std::json::value&) -> std::json::value {
-    val bdoc = this.find_doc(params);
-    if (bdoc) {
+    val open = this.find_doc(params);
+    if (open) {
         // on @name: the builtin's or attribute's signature and what it does
-        val text = bdoc.text.as_str();
-        val at = lsp_offset(text, params.get("position"));
-        var lo = at;
-        while (lo > 0 && is_word_byte(text[lo - 1])) {
-            lo -= 1;
-        }
-        var hi = at;
-        while (hi < text.len && is_word_byte(text[hi])) {
-            hi += 1;
-        }
-        if (lo > 0 && text[lo - 1] == '@' && hi > lo && (lo < 2 || !is_word_byte(text[lo - 2]))) {
-            val found = find_builtin(text[lo..hi]);
+        val text = open->text.as_str();
+        val w = word_at(text, 0, lines_of(text).offset(params.get("position")));
+        val lo = @cast<usize>(w.lo);
+        if (lo > 0 && text[lo - 1] == '@' && w.hi > w.lo && (lo < 2 || !is_word_byte(text[lo - 2]))) {
+            val found = find_builtin(text[lo..@cast<usize>(w.hi)]);
             if (found) {
-                var contents = std::json::object();
-                contents.set("kind", std::json::string("markdown"));
-                contents.set("value", std::json::string(fmt2("```volt\n{}\n```\n{}", S(found.sig), S(found.doc)).as_str()));
-                var h = std::json::object();
-                h.set("contents", move contents);
-                return h;
+                return markdown(fmt2("```volt\n{}\n```\n{}", S(found.sig), S(found.doc)).as_str());
             }
         }
     }
-    val doc = this.checked_doc(params) ?? return std::json::value::NULL;
-    val c = &*doc.chk.value;
-    val at = doc_offset(doc, params);
+    val s = this.spot(params) ?? return std::json::value::NULL;
+    val c = s.c;
+    val file = s.doc.file;
     var label: std::string = {};
     var about: std::string = {}; // the declaration's doc comment, under the code
-    val r = ref_at(c, doc.file, at);
+    val r = ref_at(c, file, s.at);
     if (r) {
         // r points into the checker's references, which type_hover can add to (moving them): what's
         // needed from it, read first
@@ -2556,13 +3067,13 @@ attach fn hover(this: lsp_server&, params: std::json::value&) -> std::json::valu
     } else {
         // a local declared here and never used
         for (l&) in c.lsp_locals.items() {
-            if (contains(l.def, doc.file, at)) {
+            if (contains(l.def, file, s.at)) {
                 label = fmt2("{}{}: ", c.size_note(l.ty), S(l.name));
                 label.append(c.ty_name(l.ty).as_str());
             }
         }
     }
-    val exp = expansion_at(c, doc.file, at);
+    val exp = expansion_at(c, file, s.at);
     if (label.len() == 0 && exp.len() == 0) {
         return std::json::value::NULL;
     }
@@ -2581,9 +3092,14 @@ attach fn hover(this: lsp_server&, params: std::json::value&) -> std::json::valu
         text.append(exp.as_str());
         text.append("\n```");
     }
+    return markdown(text.as_str());
+}
+
+// a hover's result
+fn markdown(text: str) -> std::json::value {
     var contents = std::json::object();
     contents.set("kind", std::json::string("markdown"));
-    contents.set("value", std::json::string(text.as_str()));
+    contents.set("value", std::json::string(text));
     var h = std::json::object();
     h.set("contents", move contents);
     return h;
@@ -2625,13 +3141,17 @@ fn expansion_at(c: checker&, file: u32, at: usize) -> std::string {
 attach fn expand(this: lsp_server&, params: std::json::value&) -> std::json::value {
     var out = std::json::array();
     val doc = this.checked_doc(params) ?? return out;
-    val c = &*doc.chk.value;
-    val text = c.files.at(@cast<usize>(doc.file)).text;
+    val c = &*doc.chk;
+    var places = this.places(c.files);
     val line = params.get("line").as_num();
     for (e&) in c.expansions.items() {
-        if (e.at.file == doc.file && (line == null || @cast<f64>(c.line_col(e.at).line - 1) == (line ?? 0.0))) {
+        if (e.at.file != doc.file) {
+            continue;
+        }
+        var r = places.range(e.at) ?? continue;
+        if (line == null || (r.get("start").get("line").as_num() ?? 0.0) == (line ?? 0.0)) {
             var o = std::json::object();
-            o.set("range", lsp_range(text, e.at));
+            o.set("range", move r);
             o.set("text", std::json::string(e.text.as_str()));
             out.add(move o);
         }
@@ -2640,69 +3160,46 @@ attach fn expand(this: lsp_server&, params: std::json::value&) -> std::json::val
 }
 
 attach fn definition(this: lsp_server&, params: std::json::value&) -> std::json::value {
-    val doc = this.checked_doc(params) ?? return std::json::value::NULL;
-    val c = &*doc.chk.value;
-    val r = ref_at(c, doc.file, doc_offset(doc, params)) ?? return std::json::value::NULL;
-    return lsp_location(doc, c, r->def);
+    val s = this.spot(params) ?? return std::json::value::NULL;
+    val def = def_at(s.c, s.doc.file, s.at) ?? return std::json::value::NULL;
+    var places = this.places(s.c.files);
+    return places.location(def) ?? std::json::value::NULL;
 }
 
 attach fn references(this: lsp_server&, params: std::json::value&) -> std::json::value {
-    val doc = this.checked_doc(params) ?? return std::json::array();
-    val c = &*doc.chk.value;
-    val at = doc_offset(doc, params);
-    var def: span? = null;
-    val r = ref_at(c, doc.file, at);
-    if (r) {
-        def = r->def;
-    } else {
-        for (l&) in c.lsp_locals.items() {
-            if (contains(l.def, doc.file, at)) {
-                def = l.def;
-            }
-        }
-    }
-    val d = def ?? return std::json::array();
     var out = std::json::array();
-    if (params.get("context").get("includeDeclaration").as_bool() ?? false) {
-        out.add(lsp_location(doc, c, d));
+    val s = this.spot(params) ?? return out;
+    val def = def_at(s.c, s.doc.file, s.at) ?? return out;
+    var spans: std::vec<span> = {};
+    if ((params.get("context").get("includeDeclaration").as_bool() ?? false) && is_name(s.c, def)) {
+        put(&spans, def);
     }
-    var seen: std::vec<span> = {};
-    for (x&) in c.lsp_refs.items() {
-        if (same_span(x.def, d)) {
-            var dup = false;
-            for (s&) in seen.items() {
-                if (same_span(*s, x.at)) {
-                    dup = true;
-                }
-            }
-            if (!dup) {
-                put(&seen, x.at);
-                out.add(lsp_location(doc, c, x.at));
-            }
-        }
+    for (u&) in uses_of(s.c, def).items() {
+        put(&spans, *u);
+    }
+    var places = this.places(s.c.files);
+    for (x&) in spans.items() {
+        var l = places.location(*x) ?? continue;
+        out.add(move l);
     }
     return out;
 }
 
-// the document's declarations (from its current text; none while it doesn't parse)
+// the document's declarations: of its current text, those that parse
 attach fn symbols(this: lsp_server&, params: std::json::value&) -> std::json::value {
-    val doc = this.find_doc(params) ?? return std::json::array();
-    val text = doc.text.as_str();
-    val toks = lex(text, 0) catch |e| {
-        return std::json::array();
-    };
-    var names: std::map<str, bool> = {};
-    collect_generic_names(&toks, &names);
-    var p: parser = { src: text, toks: &toks, pos: 0, generics: &names };
-    val items = p.parse_file() catch |e| {
-        return std::json::array();
-    };
     var out = std::json::array();
-    add_symbols(text, &items, &out);
+    val doc = this.find_doc(params) ?? return out;
+    val t = lex_typed(doc.text.as_str());
+    var names: std::map<str, bool> = {};
+    collect_generic_names(&t.toks, &names);
+    var p: parser = { src: t.text.as_str(), toks: &t.toks, pos: 0, generics: &names };
+    val items = p.items(false);
+    val lines = lines_of(doc.text.as_str());
+    add_symbols(&lines, &items, &out);
     return out;
 }
 
-fn add_symbols(text: str, items: std::vec<item>&, out: std::json::value&) -> void {
+fn add_symbols(lines: lsp_text&, items: std::vec<item>&, out: std::json::value&) -> void {
     for (it&) in items.items() {
         var name = "";
         var kind = 0.0;
@@ -2719,22 +3216,22 @@ fn add_symbols(text: str, items: std::vec<item>&, out: std::json::value&) -> voi
                 name = s.name;
                 kind = 23.0;
                 for (f&) in s.fields.items() {
-                    kids.add(symbol(text, f.name, 8.0, f.span, std::json::array()));
+                    kids.add(symbol(lines, f.name, 8.0, f.span, std::json::array()));
                 }
             },
             .ENUM(e&) => {
                 name = e.name;
                 kind = 10.0;
                 for (v&) in e.variants.items() {
-                    kids.add(symbol(text, v.name, 22.0, v.span, std::json::array()));
+                    kids.add(symbol(lines, v.name, 22.0, v.span, std::json::array()));
                 }
             },
             .TRAIT(n, fs&) => {
                 name = n;
                 kind = 11.0;
-                add_symbols(text, fs, &kids);
+                add_symbols(lines, fs, &kids);
             },
-            .ATTACH(a, b, fs&) => { add_symbols(text, fs, out); },
+            .ATTACH(a, b, fs&) => { add_symbols(lines, fs, out); },
             .ALIAS(n, t) => {
                 name = n;
                 kind = 26.0; // TypeParameter: LSP has no alias kind (rust-analyzer uses this one too)
@@ -2744,7 +3241,7 @@ fn add_symbols(text: str, items: std::vec<item>&, out: std::json::value&) -> voi
                     name = *path.at(path.len - 1);
                 }
                 kind = 3.0;
-                add_symbols(text, xs, &kids);
+                add_symbols(lines, xs, &kids);
             },
             .GLOBAL(l&) => {
                 match (l.pat.kind) {
@@ -2758,215 +3255,18 @@ fn add_symbols(text: str, items: std::vec<item>&, out: std::json::value&) -> voi
             default => {},
         }
         if (name.len > 0) {
-            out.add(symbol(text, name, kind, it.span, move kids));
+            out.add(symbol(lines, name, kind, it.span, move kids));
         }
     }
 }
 
 // a DocumentSymbol: its whole span, and where its name is
-fn symbol(text: str, name: str, kind: f64, s: span, kids: std::json::value) -> std::json::value {
+fn symbol(lines: lsp_text&, name: str, kind: f64, s: span, kids: std::json::value) -> std::json::value {
     var o = std::json::object();
     o.set("name", std::json::string(name));
     o.set("kind", std::json::number(kind));
-    o.set("range", lsp_range(text, s));
-    o.set("selectionRange", lsp_range(text, find_word(text, s, name, false) ?? s));
+    o.set("range", lines.range(s));
+    o.set("selectionRange", lines.range(find_word(lines.text, s, name, false) ?? s));
     o.set("children", move kids);
     return o;
-}
-
-// completion at the cursor: after `x.`, x's fields and methods; after `a::`, what a declares;
-// otherwise the locals, the program's names and the keywords (the editor filters by what's typed)
-attach fn complete(this: lsp_server&, params: std::json::value&) -> std::json::value {
-    val doc = this.find_doc(params) ?? return std::json::array();
-    var out = std::json::array();
-    val text = doc.text.as_str();
-    val at = lsp_offset(text, params.get("position"));
-    var i = at;
-    while (i > 0 && is_word_byte(text[i - 1])) {
-        i -= 1;
-    }
-    if (i > 0 && text[i - 1] == '@' && (i < 2 || !is_word_byte(text[i - 2]))) {
-        // every builtin and attribute (not after a word: a@b is text), with how it's written and what it does (std's own
-        // attributes only in std)
-        val in_std = this.in_std(uri_path(doc.uri.as_str()).as_str());
-        for (d&) in builtin_defs().items() {
-            out.add(builtin_item(d, 3.0));
-        }
-        for (d&) in attr_defs().items() {
-            if (!d.pkg || in_std) {
-                out.add(builtin_item(d, 10.0));
-            }
-        }
-        return out;
-    }
-    if (doc.chk == null) {
-        for (k) in KEYWORDS {
-            out.add(lsp_item(k, 14.0, ""));
-        }
-        return out;
-    }
-    val c = &*doc.chk.value;
-    if (i > 0 && text[i - 1] == '.') {
-        var k = i - 1;
-        while (k > 0 && is_word_byte(text[k - 1])) {
-            k -= 1;
-        }
-        val l = c.lsp_local_named(doc.file, text[k..i - 1], at);
-        if (l) {
-            c.lsp_members(l->ty, doc.file, &out);
-        }
-        return out;
-    }
-    if (i > 1 && text[i - 1] == ':' && text[i - 2] == ':') {
-        var k = i - 2;
-        while (k > 0 && (is_word_byte(text[k - 1]) || text[k - 1] == ':')) {
-            k -= 1;
-        }
-        c.lsp_path_members(text[k..i - 2], doc.file, &out);
-        return out;
-    }
-    var seen: std::map<str, bool> = {};
-    for (l&) in c.lsp_locals.items() {
-        if (l.def.file == doc.file && @cast<usize>(l.def.lo) <= at && seen.get(l.name) == null) {
-            seen.put(l.name, true);
-            out.add(lsp_item(l.name, 6.0, c.ty_name(l.ty).as_str()));
-        }
-    }
-    c.lsp_ns_items(0, doc.file, &out);
-    for (k) in KEYWORDS {
-        out.add(lsp_item(k, 14.0, ""));
-    }
-    return out;
-}
-
-// signature help inside a call's parentheses: the callee's declarations, and which argument the
-// cursor is in
-attach fn signature(this: lsp_server&, params: std::json::value&) -> std::json::value {
-    val doc = this.checked_doc(params) ?? return std::json::value::NULL;
-    val c = &*doc.chk.value;
-    val text = doc.text.as_str();
-    // back to the ( the cursor is inside, counting the commas at its level
-    var i = lsp_offset(text, params.get("position"));
-    var depth = 0;
-    var commas = 0.0;
-    var open: usize? = null;
-    while (i > 0 && open == null) {
-        i -= 1;
-        val ch = text[i];
-        if (ch == ')' || ch == ']' || ch == '}') {
-            depth += 1;
-        } else if (ch == '(' || ch == '[' || ch == '{') {
-            if (depth == 0) {
-                if (ch != '(') {
-                    return std::json::value::NULL;
-                }
-                open = i;
-            }
-            depth -= 1;
-        } else if (ch == ',' && depth == 0) {
-            commas += 1.0;
-        } else if (ch == ';') {
-            return std::json::value::NULL;
-        } else if (ch == '"') {
-            // back past the string
-            while (i > 0 && !(text[i - 1] == '"' && (i < 2 || text[i - 2] != '\\'))) {
-                i -= 1;
-            }
-            if (i > 0) {
-                i -= 1;
-            }
-        }
-    }
-    val o = open ?? return std::json::value::NULL;
-    var k = o;
-    while (k > 0 && (is_word_byte(text[k - 1]) || text[k - 1] == ':')) {
-        k -= 1;
-    }
-    val method = k > 0 && text[k - 1] == '.';
-    var recv: lsp_local* = null;
-    if (method) {
-        commas += 1.0; // the receiver is `this`
-        var r = k - 1;
-        while (r > 0 && is_word_byte(text[r - 1])) {
-            r -= 1;
-        }
-        recv = c.lsp_local_named(doc.file, text[r..k - 1], o);
-    }
-    var sigs = std::json::array();
-    for (d) in c.lsp_callees(text[k..o], method).items() {
-        if (!c.sees(d, doc.file)) {
-            continue; // (an overload this file can't call)
-        }
-        if (recv) {
-            val rt = c.t.ref_inner(recv->ty) ?? recv->ty;
-            if (!c.takes_this(d, rt)) {
-                continue;
-            }
-        }
-        val label = c.lsp_decl_text(d);
-        if (label.len() > 0) {
-            var sig = std::json::object();
-            sig.set("label", std::json::string(label.as_str()));
-            sig.set("parameters", param_labels(label.as_str()));
-            sigs.add(move sig);
-        }
-    }
-    if (sigs.len() == 0) {
-        return std::json::value::NULL;
-    }
-    var h = std::json::object();
-    h.set("signatures", move sigs);
-    h.set("activeSignature", std::json::number(0.0));
-    h.set("activeParameter", std::json::number(commas));
-    return h;
-}
-
-// a declaration's parameters, as ParameterInformation labels: the text between its first ( and
-// the matching ), split at the commas at that level
-fn param_labels(label: str) -> std::json::value {
-    var out = std::json::array();
-    var i: usize = 0;
-    while (i < label.len && label[i] != '(') {
-        i += 1;
-    }
-    var depth = 0;
-    var start = i + 1;
-    var j = i + 1;
-    while (j < label.len) {
-        val ch = label[j];
-        if (ch == '(' || ch == '[' || ch == '{' || (ch == '<')) {
-            depth += 1;
-        } else if (ch == ']' || ch == '}' || (ch == '>' && label[j - 1] != '-')) {
-            depth -= 1;
-        } else if (ch == ')') {
-            if (depth == 0) {
-                break;
-            }
-            depth -= 1;
-        } else if (ch == ',' && depth == 0) {
-            add_param(&out, label[start..j]);
-            start = j + 1;
-        }
-        j += 1;
-    }
-    if (j > start) {
-        add_param(&out, label[start..j]);
-    }
-    return out;
-}
-
-fn add_param(out: std::json::value&, text: str) -> void {
-    var a: usize = 0;
-    var b = text.len;
-    while (a < b && is_space(text[a])) {
-        a += 1;
-    }
-    while (b > a && is_space(text[b - 1])) {
-        b -= 1;
-    }
-    if (b > a) {
-        var p = std::json::object();
-        p.set("label", std::json::string(text[a..b]));
-        out.add(move p);
-    }
 }

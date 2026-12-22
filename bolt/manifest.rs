@@ -19,9 +19,17 @@ pub struct Version {
 
 pub fn version(s: &str) -> Result<Version, String> {
     let core = s.split(['-', '+']).next().unwrap_or("");
-    let nums: Vec<u64> = core.split('.').map(|p| p.parse().ok()).collect::<Option<_>>().ok_or(format!("version '{s}' should look like 1.2.3"))?;
+    let nums: Vec<u64> = core.split('.').map(number).collect::<Option<_>>().ok_or(format!("version '{s}' should look like 1.2.3"))?;
     let [a, b, c] = nums[..] else { return Err(format!("version '{s}' should look like 1.2.3")) };
+    if !s.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c)) {
+        return Err(format!("version '{}' can only have letters, digits, ., - and +", s.escape_debug()));
+    }
     Ok(Version { nums: [a, b, c], text: s.to_string() })
+}
+
+/// one of a version's numbers: digits only (parse alone takes +1 too)
+fn number(s: &str) -> Option<u64> {
+    s.parse().ok().filter(|_| s.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// a version requirement like Cargo's: comma-separated comparisons, each ^ (the default), ~, =,
@@ -55,7 +63,7 @@ pub fn req(s: &str) -> Result<Req, String> {
         if nums.len() > 3 {
             return Err(bad());
         }
-        let p: Vec<u64> = nums.iter().map(|n| n.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
+        let p: Vec<u64> = nums.iter().map(|n| number(n).ok_or_else(bad)).collect::<Result<_, _>>()?;
         if p.is_empty() {
             if !matches!(rest, "*" | "x" | "X") {
                 return Err(bad());
@@ -66,7 +74,7 @@ pub fn req(s: &str) -> Result<Req, String> {
         // p with component i raised by one and the rest dropped: 1.2.3 bumped at 1 is 1.3.0
         let bump = |i: usize| {
             let mut v = full(&p[..=i]);
-            v[i] += 1;
+            v[i] = v[i].saturating_add(1);
             v
         };
         let last = p.len() - 1;
@@ -218,6 +226,32 @@ pub fn ident(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_') && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// voltc's KEYWORDS (voltc/src/parser.volt), which are never a name: code couldn't write match::f()
+const KEYWORDS: [&str; 42] = [
+    "var", "val", "static", "public", "internal", "attach", "struct", "enum", "fn", "error", "trait", "comptime", "async", "await", "suspend", "resume", "extern", "export", "namespace", "use", "as", "this", "move", "copy", "if", "else", "for", "in",
+    "while", "loop", "break", "continue", "return", "match", "default", "try", "catch", "defer", "errdefer", "true", "false", "null",
+];
+
+/// why `name` can't be a package's, if it can't: it's its library's namespace
+pub fn bad_package_name(name: &str) -> Option<String> {
+    if !ident(name) {
+        return Some(format!("package name '{name}' has to be a Volt name (lowercase letters, digits, _): it becomes a namespace"));
+    }
+    if KEYWORDS.contains(&name) {
+        return Some(format!("package name '{name}' is a word of the language, so code couldn't name the package"));
+    }
+    (name == "std").then(|| "package name 'std' is the standard library's".to_string())
+}
+
+/// why an executable can't be called `name`, if it can't: it goes in target/<profile>/, beside these
+/// directories of bolt's own (on systems where Build and build are one file too)
+pub fn bad_bin_name(name: &str) -> Option<String> {
+    if !plain(name) {
+        return Some(format!("bin name '{name}' can only have letters, digits, _ and -"));
+    }
+    ["deps", "examples", "tests", "benches", "build", "foreign", "bindings"].contains(&name.to_lowercase().as_str()).then(|| format!("a bin can't be called '{name}': bolt keeps a directory of that name where it would go"))
+}
+
 /// a target or feature name: it becomes a file name or a --cfg value
 fn plain(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -231,12 +265,12 @@ fn only(t: &Table, what: &str, keys: &[&str]) -> Result<(), String> {
     }
 }
 
-/// t[k] as a string: None when it's missing, an error when it isn't a string
+/// t[k] as a string (what: how an error calls t): None when it's missing, an error when it isn't a string
 fn get_str(t: &Table, k: &str, what: &str) -> Result<Option<String>, String> {
     match t.get(k) {
         None => Ok(None),
         Some(Value::Str(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!("{what}.{k} should be a string")),
+        Some(_) => Err(format!("{what}'s {k} should be a string")),
     }
 }
 
@@ -244,7 +278,7 @@ fn get_bool(t: &Table, k: &str, what: &str) -> Result<Option<bool>, String> {
     match t.get(k) {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(format!("{what}.{k} should be true or false")),
+        Some(_) => Err(format!("{what}'s {k} should be true or false")),
     }
 }
 
@@ -252,8 +286,8 @@ fn get_bool(t: &Table, k: &str, what: &str) -> Result<Option<bool>, String> {
 fn get_strs(t: &Table, k: &str, what: &str) -> Result<Vec<String>, String> {
     match t.get(k) {
         None => Ok(Vec::new()),
-        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(String::from).ok_or(format!("{what}.{k} should be a list of strings"))).collect(),
-        Some(_) => Err(format!("{what}.{k} should be a list of strings")),
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(String::from).ok_or(format!("{what}'s {k} should be a list of strings"))).collect(),
+        Some(_) => Err(format!("{what}'s {k} should be a list of strings")),
     }
 }
 
@@ -289,7 +323,7 @@ pub fn parse(dir: &Path, t: &Table) -> Result<File, String> {
         Some(w) => {
             let w = w.as_table().ok_or("[workspace] should be a table")?;
             only(w, "[workspace]", &["members", "exclude", "default-members"])?;
-            Some(WorkspaceDecl { members: get_strs(w, "members", "workspace")?, exclude: get_strs(w, "exclude", "workspace")?, default_members: get_strs(w, "default-members", "workspace")? })
+            Some(WorkspaceDecl { members: get_strs(w, "members", "[workspace]")?, exclude: get_strs(w, "exclude", "[workspace]")?, default_members: get_strs(w, "default-members", "[workspace]")? })
         }
         None => None,
     };
@@ -317,24 +351,28 @@ pub fn parse(dir: &Path, t: &Table) -> Result<File, String> {
 fn package(dir: &Path, t: &Table) -> Result<Manifest, String> {
     let pkg = t.get("package").and_then(Value::as_table).ok_or("[package] should be a table")?;
     only(pkg, "[package]", &["name", "version", "description", "authors", "license", "repository", "default-run"])?;
-    let name = get_str(pkg, "name", "package")?.ok_or("[package] needs a name")?;
-    if !ident(&name) {
-        return Err(format!("package name '{name}' has to be a Volt name (lowercase letters, digits, _): it becomes a namespace"));
+    let name = get_str(pkg, "name", "[package]")?.ok_or("[package] needs a name")?;
+    if let Some(why) = bad_package_name(&name) {
+        return Err(why);
     }
-    let version = version(&get_str(pkg, "version", "package")?.unwrap_or("0.0.0".into()))?;
+    let version = version(&get_str(pkg, "version", "[package]")?.unwrap_or("0.0.0".into()))?;
     let (mut lib_kinds, mut bindings) = (Vec::new(), Vec::new());
     let lib = match t.get("lib") {
         Some(Value::Table(l)) => {
             only(l, "[lib]", &["path", "kind", "bindings"])?;
-            lib_kinds = get_strs(l, "kind", "lib")?;
+            lib_kinds = get_strs(l, "kind", "[lib]")?;
             if let Some(k) = lib_kinds.iter().find(|k| !["volt", "shared", "static"].contains(&k.as_str())) {
                 return Err(format!("[lib] kind '{k}' isn't volt, shared or static"));
             }
-            bindings = get_strs(l, "bindings", "lib")?;
+            bindings = get_strs(l, "bindings", "[lib]")?;
             if let Some(b) = bindings.iter().find(|b| !BINDINGS.contains(&b.as_str())) {
                 return Err(format!("[lib] bindings '{b}' isn't one of {}", BINDINGS.join(", ")));
             }
-            Some(dir.join(get_str(l, "path", "lib")?.unwrap_or("lib".into())))
+            let path = get_str(l, "path", "[lib]")?.unwrap_or("lib".into());
+            if !dir.join(&path).exists() {
+                return Err(format!("[lib]: there's no {path} here"));
+            }
+            Some(dir.join(path))
         }
         Some(_) => return Err("[lib] should be a table".into()),
         None if dir.join("lib").is_dir() => Some(dir.join("lib")),
@@ -344,31 +382,42 @@ fn package(dir: &Path, t: &Table) -> Result<Manifest, String> {
     for kind in [Kind::Bin, Kind::Example, Kind::Test, Kind::Bench] {
         let mut found = Vec::new();
         if kind != Kind::Bin {
+            // a .volt file, or a directory with some (not one of only data the programs read)
             for e in std::fs::read_dir(dir.join(kind.dir())).into_iter().flatten().flatten() {
                 let p = e.path();
-                let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                if p.is_dir() || p.extension().is_some_and(|x| x == "volt") {
-                    found.push(Target { kind, name: stem, path: p, required_features: Vec::new() });
+                let name = if p.is_dir() { p.file_name() } else { p.file_stem() }.map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                if p.extension().is_some_and(|x| x == "volt") && !p.is_dir() || p.is_dir() && !name.starts_with('.') && !crate::build::volt_files(&p).is_empty() {
+                    found.push(Target { kind, name, path: p, required_features: Vec::new() });
                 }
             }
         }
-        for b in t.get(kind.name()).and_then(Value::as_array).unwrap_or(&[]) {
-            let what = format!("[[{}]]", kind.name());
+        let what = format!("[[{}]]", kind.name());
+        let listed = match t.get(kind.name()) {
+            Some(Value::Array(a)) => &a[..],
+            Some(_) => return Err(format!("[{0}] should be written [[{0}]]: there can be several", kind.name())),
+            None => &[],
+        };
+        let mut named: Vec<String> = Vec::new();
+        for b in listed {
             let b = b.as_table().ok_or(format!("{what} entries are tables"))?;
             only(b, &what, &["name", "path", "required-features"])?;
-            let n = match (get_str(b, "name", kind.name())?, kind) {
+            let n = match (get_str(b, "name", &what)?, kind) {
                 (Some(n), _) => n,
                 (None, Kind::Bin) => name.clone(),
                 (None, _) => return Err(format!("{what} needs a name")),
             };
-            let p = match get_str(b, "path", kind.name())? {
+            let p = match get_str(b, "path", &what)? {
                 Some(p) => dir.join(p),
                 None if kind == Kind::Bin => dir.join("src"),
                 None if dir.join(kind.dir()).join(&n).is_dir() => dir.join(kind.dir()).join(&n),
                 None => dir.join(kind.dir()).join(format!("{n}.volt")),
             };
+            if named.contains(&n) {
+                return Err(format!("two {what} are called '{n}'"));
+            }
+            named.push(n.clone());
             found.retain(|f| f.name != n);
-            found.push(Target { kind, name: n, path: p, required_features: get_strs(b, "required-features", kind.name())? });
+            found.push(Target { kind, name: n, path: p, required_features: get_strs(b, "required-features", &what)? });
         }
         if kind == Kind::Bin && found.is_empty() && dir.join("src").exists() {
             found.push(Target { kind, name: name.clone(), path: dir.join("src"), required_features: Vec::new() });
@@ -377,6 +426,12 @@ fn package(dir: &Path, t: &Table) -> Result<Manifest, String> {
             return Err(format!("{} name '{}' can only have letters, digits, _ and -", kind.name(), bad.name));
         }
         found.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(w) = found.windows(2).find(|w| w[0].name == w[1].name) {
+            return Err(format!("two {}s are called '{}' ({} and {})", kind.name(), w[0].name, w[0].path.display(), w[1].path.display()));
+        }
+        if let Some(why) = found.iter().filter(|_| kind == Kind::Bin).find_map(|f| bad_bin_name(&f.name)) {
+            return Err(why);
+        }
         targets.extend(found);
     }
     let mut deps = Vec::new();
@@ -425,22 +480,31 @@ fn package(dir: &Path, t: &Table) -> Result<Manifest, String> {
     if let Some(s) = t.get("std") {
         let s = s.as_table().ok_or("[std] should be a table")?;
         only(s, "[std]", &["path", "none", "prebuilt"])?;
-        if let Some(p) = get_str(s, "path", "std")? {
+        if let Some(p) = get_str(s, "path", "[std]")? {
             std = StdChoice::Path(dir.join(p));
         }
-        if get_bool(s, "none", "std")? == Some(true) {
+        if get_bool(s, "none", "[std]")? == Some(true) {
+            if s.contains_key("path") {
+                return Err("[std] takes a path or none = true, not both".into());
+            }
             std = StdChoice::None;
         }
-        std_prebuilt = get_bool(s, "prebuilt", "std")?.unwrap_or(true);
+        std_prebuilt = get_bool(s, "prebuilt", "[std]")?.unwrap_or(true);
     }
     let mut build_files = Vec::new();
     if let Some(b) = t.get("build") {
         let b = b.as_table().ok_or("[build] should be a table")?;
         only(b, "[build]", &["files"])?;
-        build_files = get_strs(b, "files", "build")?.iter().map(|f| dir.join(f)).collect();
+        build_files = get_strs(b, "files", "[build]")?.iter().map(|f| dir.join(f)).collect();
     }
-    let default_run = get_str(pkg, "default-run", "package")?;
-    let description = get_str(pkg, "description", "package")?;
+    let default_run = get_str(pkg, "default-run", "[package]")?;
+    if let Some(d) = default_run.as_ref().filter(|d| !targets.iter().any(|t| t.kind == Kind::Bin && t.name == **d)) {
+        return Err(format!("default-run is '{d}', which isn't a [[bin]] here"));
+    }
+    let description = get_str(pkg, "description", "[package]")?;
+    get_strs(pkg, "authors", "[package]")?;
+    get_str(pkg, "license", "[package]")?;
+    get_str(pkg, "repository", "[package]")?;
     let mut foreign = Vec::new();
     if let Some(f) = t.get("foreign") {
         let f = f.as_table().ok_or("[foreign] should be a table")?;
@@ -465,39 +529,41 @@ fn package(dir: &Path, t: &Table) -> Result<Manifest, String> {
 }
 
 fn dependency(dir: &Path, dn: &str, v: &Value, dev: bool) -> Result<Dep, String> {
-    if !ident(dn) {
-        return Err(format!("dependency name '{dn}' has to be a Volt name"));
+    if let Some(why) = bad_package_name(dn) {
+        return Err(why.replacen("package", "dependency", 1));
     }
     let d = match v {
         Value::Table(d) => d,
         Value::Str(_) => return Err(format!("dependency {dn}: bolt has no registry; give {{ path = \"..\" }} or {{ git = \"..\" }}")),
         _ => return Err(format!("dependency {dn} should be {{ path = \"..\" }} or {{ git = \"..\" }}")),
     };
-    only(d, &format!("dependency {dn}"), &["path", "git", "rev", "branch", "tag", "version", "optional", "features", "default-features"])?;
-    let at = match (get_str(d, "rev", dn)?, get_str(d, "branch", dn)?, get_str(d, "tag", dn)?) {
+    let what = format!("dependency {dn}");
+    only(d, &what, &["path", "git", "rev", "branch", "tag", "version", "optional", "features", "default-features"])?;
+    let at = match (get_str(d, "rev", &what)?, get_str(d, "branch", &what)?, get_str(d, "tag", &what)?) {
         (None, None, None) => GitRef::Default,
         (Some(r), None, None) => GitRef::Rev(r),
         (None, Some(b), None) => GitRef::Branch(b),
         (None, None, Some(t)) => GitRef::Tag(t),
         _ => return Err(format!("dependency {dn}: give at most one of rev, branch and tag")),
     };
-    let source = match (get_str(d, "path", dn)?, get_str(d, "git", dn)?) {
+    let source = match (get_str(d, "path", &what)?, get_str(d, "git", &what)?) {
+        (Some(p), _) | (_, Some(p)) if p.trim().is_empty() => return Err(format!("dependency {dn} names nothing")),
         (Some(p), None) if matches!(at, GitRef::Default) => Source::Path(dir.join(p)),
         (Some(_), None) => return Err(format!("dependency {dn}: rev, branch and tag are for git dependencies")),
-        (None, Some(url)) => Source::Git { url, at },
+        (None, Some(url)) => Source::Git { url: crate::resolve::git_url(&url, dir), at },
         _ => return Err(format!("dependency {dn} needs exactly one of path or git")),
     };
-    let optional = get_bool(d, "optional", dn)?.unwrap_or(false);
+    let optional = get_bool(d, "optional", &what)?.unwrap_or(false);
     if dev && optional {
         return Err(format!("dev-dependency {dn} can't be optional"));
     }
     Ok(Dep {
         name: dn.to_string(),
         source,
-        req: get_str(d, "version", dn)?.map(|r| req(&r)).transpose().map_err(|e| format!("dependency {dn}: {e}"))?,
+        req: get_str(d, "version", &what)?.map(|r| req(&r)).transpose().map_err(|e| format!("dependency {dn}: {e}"))?,
         optional,
-        features: get_strs(d, "features", dn)?,
-        default_features: get_bool(d, "default-features", dn)?.unwrap_or(true),
+        features: get_strs(d, "features", &what)?,
+        default_features: get_bool(d, "default-features", &what)?.unwrap_or(true),
         dev,
     })
 }
@@ -523,7 +589,8 @@ pub fn workspace(start: Option<&Path>) -> Result<Workspace, String> {
             canon(dir)?
         }
         None => {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            // (canonical, like the member directories it's compared with)
+            let cwd = std::env::current_dir().and_then(|d| real_path(&d)).map_err(|e| format!("can't tell the current directory: {e}"))?;
             cwd.ancestors().find(|d| d.join("bolt.toml").is_file()).ok_or("no bolt.toml here or in any parent directory")?.to_path_buf()
         }
     };
@@ -550,7 +617,7 @@ pub fn workspace(start: Option<&Path>) -> Result<Workspace, String> {
             }
         }
     };
-    let decl = root_file.workspace.as_ref().unwrap();
+    let decl = root_file.workspace.as_ref().unwrap(); // (both ways here checked it's there)
     let mut ms: Vec<Manifest> = Vec::new();
     let mut dirs = Vec::new();
     if let Some(p) = root_file.package {
@@ -596,15 +663,16 @@ fn canon(p: &Path) -> Result<PathBuf, String> {
     real_path(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// p's canonical path, on Windows without the \\?\ prefix canonicalize gives a drive path: voltc,
-/// the C compiler and a path with a / added after it all take the plain form (a verbatim path
-/// doesn't let / separate its parts)
 /// the user's home directory: $HOME, or on Windows (where a native program often has no HOME)
 /// %USERPROFILE%
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| if cfg!(windows) { std::env::var_os("USERPROFILE") } else { None }).map(PathBuf::from)
+    let var = |name: &str| std::env::var_os(name).filter(|d| !d.is_empty());
+    var("HOME").or_else(|| if cfg!(windows) { var("USERPROFILE") } else { None }).map(PathBuf::from)
 }
 
+/// p's canonical path, on Windows without the \\?\ prefix canonicalize gives a drive path: voltc,
+/// the C compiler and a path with a / added after it all take the plain form (a verbatim path
+/// doesn't let / separate its parts)
 pub fn real_path(p: &Path) -> std::io::Result<PathBuf> {
     let r = p.canonicalize()?;
     let plain = r.to_str().and_then(|s| s.strip_prefix(r"\\?\")).filter(|rest| rest.as_bytes().get(1) == Some(&b':')).map(PathBuf::from);
@@ -619,7 +687,12 @@ fn members(root: &Path, w: &WorkspaceDecl) -> Result<Vec<PathBuf>, String> {
         skip.extend(glob(root, pat)?);
     }
     for pat in &w.members {
-        for d in glob(root, pat)? {
+        let found = glob(root, pat)?;
+        // a * takes the packages among what it matches; a member named outright has to be one
+        if !pat.contains('*') && !found.iter().any(|d| d.join("bolt.toml").is_file()) {
+            return Err(format!("{}: [workspace] member '{pat}' has no bolt.toml", root.join("bolt.toml").display()));
+        }
+        for d in found {
             if !skip.contains(&d) && !out.contains(&d) && d.join("bolt.toml").is_file() {
                 out.push(d);
             }
@@ -628,18 +701,26 @@ fn members(root: &Path, w: &WorkspaceDecl) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// the directories `pattern` names under root; a component with * matches any directory name
-/// (with the text around the * as prefix and suffix)
+/// does `name` match a pattern whose *s stand for any text?
+fn matches_star(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((pre, rest)) => name.strip_prefix(pre).is_some_and(|n| (0..=n.len()).filter(|i| n.is_char_boundary(*i)).any(|i| matches_star(rest, &n[i..]))),
+    }
+}
+
+/// the directories `pattern` names under root; a component with *s matches any directory name of
+/// that shape
 fn glob(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, String> {
     let mut cur = vec![root.to_path_buf()];
     for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
         let mut next = Vec::new();
         for d in &cur {
-            match part.split_once('*') {
-                None => next.push(d.join(part)),
-                Some((pre, post)) => {
+            match part.contains('*') {
+                false => next.push(d.join(part)),
+                true => {
                     let mut names: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-                    names.retain(|p| p.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| n.len() >= pre.len() + post.len() && n.starts_with(pre) && n.ends_with(post)));
+                    names.retain(|p| p.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| matches_star(part, &n)));
                     names.sort();
                     next.extend(names);
                 }
@@ -666,6 +747,10 @@ pub struct Profile {
 /// profile `name`: a built-in one (dev, release, test, bench) or [profile.NAME], which inherits
 /// from another; [profile.dev] and the others adjust the built-in ones
 pub fn profile(tables: &Table, name: &str) -> Result<Profile, String> {
+    // each names a directory under target/: no paths, and not dev's or bolt hot's
+    if let Some(bad) = tables.keys().find(|k| !plain(k) || ["debug", "hot"].contains(&k.as_str())) {
+        return Err(format!("[profile.{bad}]: a profile's name is letters, digits, _ and -, and not debug or hot (target/ has those already)"));
+    }
     fn get(tables: &Table, name: &str, depth: usize) -> Result<Profile, String> {
         if depth > 8 {
             return Err(format!("profile {name} inherits from itself"));
@@ -675,7 +760,7 @@ pub fn profile(tables: &Table, name: &str) -> Result<Profile, String> {
             Some(_) => return Err(format!("[profile.{name}] should be a table")),
             None => None,
         };
-        let what = format!("profile.{name}");
+        let what = format!("[profile.{name}]");
         let mut p = match (name, t.and_then(|t| t.get("inherits"))) {
             ("dev", None) => Profile { name: "dev".into(), dir: "debug".into(), optimize: false, leak_check: false, backend: None, cc_flags: Vec::new() },
             ("release", None) => Profile { name: "release".into(), dir: "release".into(), optimize: true, leak_check: false, backend: None, cc_flags: Vec::new() },
@@ -686,18 +771,18 @@ pub fn profile(tables: &Table, name: &str) -> Result<Profile, String> {
                 p.dir = name.to_string();
                 p
             }
-            (_, Some(_)) => return Err(format!("{what}.inherits should be a profile name")),
+            (_, Some(_)) => return Err(format!("{what}'s inherits should be a profile name")),
             (_, None) if t.is_some() => return Err(format!("[profile.{name}] needs inherits = \"dev\" or \"release\"")),
             _ => return Err(format!("no profile '{name}' (dev, release, test, bench, or define [profile.{name}])")),
         };
         p.name = name.to_string();
         if let Some(t) = t {
-            only(t, &format!("[{what}]"), &["inherits", "optimize", "leak-check", "backend", "cc-flags"])?;
+            only(t, &what, &["inherits", "optimize", "leak-check", "backend", "cc-flags"])?;
             p.optimize = get_bool(t, "optimize", &what)?.unwrap_or(p.optimize);
             p.leak_check = get_bool(t, "leak-check", &what)?.unwrap_or(p.leak_check);
             if let Some(b) = get_str(t, "backend", &what)? {
                 if b != "c" && b != "llvm" {
-                    return Err(format!("{what}.backend is c or llvm, not '{b}'"));
+                    return Err(format!("{what}'s backend is c or llvm, not '{b}'"));
                 }
                 p.backend = Some(b);
             }
@@ -722,6 +807,9 @@ mod tests {
         assert!(ok(">=0.3.1, <0.4", "0.3.1") && !ok(">=0.3.1, <0.4", "0.4.0") && ok(">1", "2.0.0") && !ok(">1", "1.9.9"));
         assert!(ok("<=1.2", "1.2.9") && !ok("<=1.2", "1.3.0") && ok("*", "7.0.0"));
         assert!(req("1.2.3.4").is_err() && req("abc").is_err() && version("1.2").is_err());
+        assert!(version("1.2.3-beta.1+x64").is_ok() && version("1.2.3-\u{1b}[2J").is_err());
+        assert!(req("+1").is_err() && version("1.+2.3").is_err());
+        assert!(ok("^18446744073709551615", "18446744073709551614.0.0") == false && ok(">=18446744073709551615", "18446744073709551615.0.0"));
     }
 
     #[test]

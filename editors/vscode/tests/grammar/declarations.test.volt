@@ -84,3 +84,36 @@ test "adds up" {
 // <---- storage.type.volt
 //   ^^^^^^^^^ string.quoted.double.volt
 }
+
+// a fn type or an error set isn't a name; <, >, :: and ... in a header are operators
+fn pick() -> fn(i32) -> bool {
+//           ^^ storage.type.function.volt
+    val f: fn(u3) -> u24 = same;
+//         ^^ storage.type.function.volt
+//            ^^ support.type.primitive.volt
+//                   ^^^ support.type.primitive.volt
+}
+
+attach source<i32> -> circle {
+//     ^^^^^^ entity.name.type.trait.volt
+//           ^ keyword.operator.volt
+//            ^^^ support.type.primitive.volt
+//               ^ keyword.operator.volt
+//                    ^^^^^^ entity.name.type.volt
+}
+
+<S: geom::source<i32>, Args: type...>
+// <- punctuation.definition.generic.begin.volt
+//  ^^^^^^^^^^^^ entity.name.type.volt
+//              ^ keyword.operator.volt
+//                  ^ keyword.operator.volt
+//                   ^ punctuation.separator.volt
+//                               ^^^ keyword.operator.volt
+//                                  ^ punctuation.definition.generic.end.volt
+fn all(args: Args&...) -> void {
+}
+
+<S: geom::source<i32>>
+fn first(s: S&) -> void {
+// <-- storage.type.function.volt
+}

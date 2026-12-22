@@ -188,12 +188,11 @@ pub fn path_with(dir: impl AsRef<std::path::Path>) -> std::ffi::OsString {
     std::env::join_paths(dirs).unwrap()
 }
 
-/// a known failure a test reports instead of failing (what names its task): on stderr, which cargo
-/// shows only for a failing test, and in the CI job's summary ($GITHUB_STEP_SUMMARY), which shows it
-/// either way
+/// a known failure a test reports instead of failing (what says which): on stderr, where the CI's
+/// report-failures.sh finds it, and in the CI job's summary ($GITHUB_STEP_SUMMARY)
 #[allow(dead_code)]
 pub fn known_failure(what: &str, detail: &str) {
-    eprintln!("{what}\n{detail}");
+    eprintln!("known failure: {what}\n{detail}");
     if let Some(p) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(p) {
@@ -209,14 +208,26 @@ pub fn os_ok(src: &str) -> bool {
 }
 
 /// voltc/src built by the bootstrap compiler (stage 0), debug: the compiler the tests run. Built once
-/// for a state of voltc/src, std and the bootstrap binary, whichever test binary gets there first (the
+/// for a state of voltc/src, std and the bootstrap compiler, whichever test binary gets there first (the
 /// others wait on a lock file), and kept in CARGO_TARGET_TMPDIR for the next run
 #[allow(dead_code)]
 pub fn voltc() -> std::path::PathBuf {
     // a failed build is kept too, so the binary's other tests report it instead of building again
     static STAGE1: std::sync::OnceLock<Result<std::path::PathBuf, String>> = std::sync::OnceLock::new();
-    STAGE1.get_or_init(build_stage1).clone().unwrap_or_else(|e| panic!("{e}"))
+    let made = STAGE1.get_or_init(|| {
+        for v in NOT_INHERITED {
+            // SAFETY: the tests read the environment through std alone, whose lock this takes too
+            unsafe { std::env::remove_var(v) };
+        }
+        build_stage1()
+    });
+    made.clone().unwrap_or_else(|e| panic!("{e}"))
 }
+
+/// what the tests' commands don't take from whoever runs them: variables that make voltc use another
+/// std or target than the ones tested, and those a JVM announces on stderr ("Picked up
+/// JAVA_TOOL_OPTIONS: ..."), which is compared
+const NOT_INHERITED: [&str; 6] = ["VOLT_STD", "VOLT_TRIPLE", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS"];
 
 fn build_stage1() -> Result<std::path::PathBuf, String> {
     use std::hash::{Hash, Hasher};
@@ -244,8 +255,9 @@ fn build_stage1() -> Result<std::path::PathBuf, String> {
         f.hash(&mut h);
         std::fs::read(f).unwrap().hash(&mut h);
     }
-    let meta = std::fs::metadata(stage0).unwrap();
-    (meta.len(), meta.modified().unwrap(), &cc).hash(&mut h);
+    // (its bytes, not its time: linking it again from the same sources changes nothing)
+    std::fs::read(stage0).unwrap().hash(&mut h);
+    cc.hash(&mut h);
     let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let exe = tmp.join(format!("voltc-stage1-{:016x}{}", h.finish(), std::env::consts::EXE_SUFFIX));
     let lock = std::fs::File::create(tmp.join("voltc-stage1.lock")).unwrap();

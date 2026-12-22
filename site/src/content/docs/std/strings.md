@@ -12,9 +12,18 @@ literal, a slice of one and a `std::string` all go in the same way.
 
 ## Searching, trimming and splitting
 
-`std::text` attaches its methods to `str`. `find`, `contains`, `starts_with`, `trim`,
-`strip_prefix`, `split_once` and the rest give answers or views into the same bytes, without
-copying; `split`, `lines` and `words` give a `std::vec<str>` of views.
+`std::text` attaches its methods to `str`. They answer a question or give views into the same bytes,
+so nothing is copied:
+
+| Methods | Give |
+| --- | --- |
+| `find`, `rfind` | the first or last place some text is at, a `usize?` |
+| `contains`, `starts_with`, `ends_with`, `eq_ignore_case` | a `bool` (`eq_ignore_case` for ASCII letters) |
+| `count` | how many times some text occurs |
+| `trim`, `trim_start`, `trim_end` | the text without the whitespace around it |
+| `strip_prefix`, `strip_suffix` | the text without it, `null` when it isn't there |
+| `split_once` | the text before and after the first separator, `null` when there's none |
+| `split`, `lines`, `words` | a `std::vec<str>` of pieces |
 
 ```volt
 use std::io;
@@ -40,9 +49,11 @@ half is still bytes, so split on what you searched for.
 ## Building text
 
 A `std::string` grows with `append`, `push` (a byte), `push_char` (a character, as UTF-8),
-`append_int`, `append_uint` and `insert`, and shrinks with `pop`, `truncate` and `clear`; `s[i]` is
-its byte `i` (a `u8`, not a character), a place like a vec's element. `c_str()` views it as a
-NUL-terminated `cstr` for C, until it changes.
+`append_int`, `append_uint` and `insert`, and shrinks with `pop`, `truncate` and `clear`. `len()` and
+`is_empty()` ask about its size (a `str`'s `len` is a field, a string's a method); `s[i]` is its byte
+`i` (a `u8`, not a character), a place like a vec's element. `c_str()` views it as a NUL-terminated
+`cstr` for C, until it changes.
+
 `std::format` builds one from a format string, with the same `{}` and specifiers as
 [printing](/volt/guide/printing/); `std::write` adds to one that exists. `replace`,
 `repeat`, `to_upper` and `to_lower` make a new one from a `str`, and `std::join` puts parts
@@ -97,8 +108,10 @@ fn main() -> void {
 
 `len` counts bytes. `char_count` counts characters, `chars` lists them as code points, and
 `char_at(i)` decodes the one starting at byte `i` with its length. `is_utf8` checks text that came
-from outside (a file, the network), and `utf8_error` says where it goes wrong. On a byte, `u8`
-has the ASCII classes: `is_digit`, `is_alpha`, `is_space`, `to_upper` and the rest.
+from outside (a file, the network), and `utf8_error` says where it goes wrong. On a byte, `u8` has the
+ASCII classes `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`, `is_lower` and
+`is_hex_digit`, and `to_upper` and `to_lower`. Case is ASCII's for text too: `"é".to_upper()` leaves
+the `é` as it is.
 
 ```volt
 use std::io;

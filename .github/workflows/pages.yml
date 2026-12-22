@@ -1,5 +1,5 @@
 # Builds the site with its generator (site/gen, in Volt, compiled by the bootstrap compiler with the C
-# backend) and publishes it to GitHub Pages on every push to main.
+# backend), publishes it to GitHub Pages on every push to main, and then checks it where it's served.
 # In the repository's settings, Pages' source has to be "GitHub Actions".
 name: Pages
 
@@ -14,17 +14,27 @@ permissions:
   pages: write
   id-token: write
 
+# one at a time: a deployment that has started finishes, and is checked
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the sitemap has the date of each page's last commit
       - run: cargo build --release --bin voltc-bootstrap
-      - run: ./target/release/voltc-bootstrap run site/gen/*.volt --std std -- site site/dist
+      # where GitHub will serve the site (it follows the repository's name, or its domain): every
+      # link and asset is made for this address
+      - id: pages
+        uses: actions/configure-pages@v5
+      - run: ./target/release/voltc-bootstrap run site/gen/*.volt --std std -- site site/dist "$URL"
+        env:
+          URL: ${{ steps.pages.outputs.base_url }}
+      - run: echo "$GITHUB_SHA" >site/dist/build.txt
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/dist
@@ -38,3 +48,8 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+      # the pages, and every file and page they link to, at the address they're served from
+      - uses: actions/checkout@v5
+      - run: site/check-live.sh "$URL" "$GITHUB_SHA"
+        env:
+          URL: ${{ steps.deployment.outputs.page_url }}

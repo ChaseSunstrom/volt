@@ -67,8 +67,14 @@ void volt_rt_wake(int32_t *word, bool all) {
     if (f) f(word);
 }
 #else
-/* pthread_t is a pointer-sized integer or a pointer everywhere this runs */
-int volt_pthread_create(uintptr_t *, const void *, void *(*)(void *), void *) VOLT_SYM("pthread_create");
+/* pthread_t is a pointer-sized integer or a pointer everywhere this runs, and pthread_attr_t takes 64
+   bytes at most */
+typedef union { uint64_t align; char bytes[128]; } volt_thread_attr;
+int volt_pthread_attr_init(volt_thread_attr *) VOLT_SYM("pthread_attr_init");
+int volt_pthread_attr_getstacksize(const volt_thread_attr *, size_t *) VOLT_SYM("pthread_attr_getstacksize");
+int volt_pthread_attr_setstacksize(volt_thread_attr *, size_t) VOLT_SYM("pthread_attr_setstacksize");
+int volt_pthread_attr_destroy(volt_thread_attr *) VOLT_SYM("pthread_attr_destroy");
+int volt_pthread_create(uintptr_t *, const volt_thread_attr *, void *(*)(void *), void *) VOLT_SYM("pthread_create");
 int volt_pthread_join(uintptr_t, void **) VOLT_SYM("pthread_join");
 int volt_sched_yield(void) VOLT_SYM("sched_yield");
 static void *volt_thread_main(void *job) {
@@ -76,8 +82,16 @@ static void *volt_thread_main(void *job) {
     return 0;
 }
 int volt_rt_thread_start(void *job, uint64_t *handle) {
+    /* 8 MB of stack at least, as Windows' threads get above and glibc's usually do (by default macOS
+       gives 512 KB, musl 128 KB). It's address space: pages count once they're used */
+    volt_thread_attr a;
+    size_t size = 0;
+    if (volt_pthread_attr_init(&a)) return -1;
+    if (sizeof(void *) == 8 && (volt_pthread_attr_getstacksize(&a, &size) || size < (size_t)8 << 20)) volt_pthread_attr_setstacksize(&a, (size_t)8 << 20);
     uintptr_t t;
-    if (volt_pthread_create(&t, 0, volt_thread_main, job)) return -1;
+    int failed = volt_pthread_create(&t, &a, volt_thread_main, job);
+    volt_pthread_attr_destroy(&a);
+    if (failed) return -1;
     *handle = t;
     return 0;
 }
@@ -101,6 +115,11 @@ long volt_syscall(long, ...) VOLT_SYM("syscall");
 #endif
 void volt_rt_wait(int32_t *word, int32_t expected) { volt_syscall(VOLT_SYS_FUTEX, word, 128L, (long)expected, (void *)0); }
 void volt_rt_wake(int32_t *word, bool all) { volt_syscall(VOLT_SYS_FUTEX, word, 129L, all ? 0x7fffffffL : 1L); }
+#elif defined(__FreeBSD__)
+/* _umtx_op(word, UMTX_OP_WAIT_UINT_PRIVATE / UMTX_OP_WAKE_PRIVATE, ...), FreeBSD's futex */
+int volt_umtx_op(void *, int, unsigned long, void *, void *) VOLT_SYM("_umtx_op");
+void volt_rt_wait(int32_t *word, int32_t expected) { volt_umtx_op(word, 15, (uint32_t)expected, 0, 0); }
+void volt_rt_wake(int32_t *word, bool all) { volt_umtx_op(word, 16, all ? 0x7fffffffUL : 1UL, 0, 0); }
 #else
 /* ponytail: other systems sleep by yielding (correct, but it spins); give them a futex-like call when one matters */
 void volt_rt_wait(int32_t *word, int32_t expected) { (void)word; (void)expected; volt_sched_yield(); }
@@ -146,7 +165,8 @@ static int32_t volt_out_word;
 static void *volt_out_owner;
 static int volt_out_depth;
 static _Thread_local char volt_out_me;
-#ifdef VOLT_C_STDOUT
+#if defined(VOLT_C_STDOUT) && !defined(_WIN32) /* (Windows' fwrite locks the stream itself) */
+#define VOLT_FLOCK 1
 void volt_flockfile(void *) VOLT_SYM("flockfile");
 void volt_funlockfile(void *) VOLT_SYM("funlockfile");
 #endif
@@ -156,7 +176,7 @@ void volt_lock_out(void) {
         return;
     }
     volt_lock_word(&volt_out_word);
-#ifdef VOLT_C_STDOUT
+#ifdef VOLT_FLOCK
     volt_flockfile(volt_c_stdout); /* for volt_to_stdout's unlocked writes */
 #endif
     __atomic_store_n(&volt_out_owner, &volt_out_me, __ATOMIC_RELAXED);
@@ -165,11 +185,17 @@ void volt_lock_out(void) {
 void volt_unlock_out(void) {
     if (--volt_out_depth) return;
     __atomic_store_n(&volt_out_owner, (void *)0, __ATOMIC_RELAXED);
-#ifdef VOLT_C_STDOUT
+#ifdef VOLT_FLOCK
     volt_funlockfile(volt_c_stdout);
 #endif
     volt_unlock_word(&volt_out_word);
 }
+#ifdef VOLT_C_STDOUT
+int volt_fflush(void *) VOLT_SYM("fflush");
+void volt_rt_flush_out(void) { volt_fflush(volt_c_stdout); }
+#else
+void volt_rt_flush_out(void) {}
+#endif
 /* Allocation for libraries (std::mem binds it with @intrinsic). Debug builds add a header so double/invalid frees panic
    (freed blocks are overwritten with 0xDD, so a use after free reads garbage, and sit in a
    quarantine, the last VOLT_Q_CAP freed or VOLT_Q_BYTES of them, before really being freed; a block
@@ -278,6 +304,89 @@ void *volt_rt_realloc(void *p, size_t n) { return volt_realloc(p, n); }
 _Noreturn void volt_rt_panic(const char *msg, const char *loc) { volt_panic(msg, loc); }
 int volt_argc;
 char **volt_argv;
+#if defined(_WIN32)
+int volt_win_setmode(int, int) VOLT_SYM("_setmode");
+int volt_win_atexit(void (*)(void)) VOLT_SYM("atexit");
+uint16_t *__stdcall volt_GetCommandLineW(void) VOLT_WINAPI("GetCommandLineW", 0);
+int __stdcall volt_WideCharToMultiByte(unsigned, unsigned long, const uint16_t *, int, char *, int, const char *, int *) VOLT_WINAPI("WideCharToMultiByte", 32);
+void *__stdcall volt_GetStdHandle(unsigned long) VOLT_WINAPI("GetStdHandle", 4);
+int __stdcall volt_GetConsoleMode(void *, unsigned long *) VOLT_WINAPI("GetConsoleMode", 8);
+unsigned __stdcall volt_GetConsoleOutputCP(void) VOLT_WINAPI("GetConsoleOutputCP", 0);
+int __stdcall volt_SetConsoleOutputCP(unsigned) VOLT_WINAPI("SetConsoleOutputCP", 4);
+/* the arguments in UTF-8: main's are in the "ANSI" code page, where most characters are '?'. The command
+   line, split as the C runtime splits it: the program's name first, where a quote only hides spaces;
+   then 2n backslashes before a quote are n and a quoting quote, 2n + 1 are n and a quote, and two
+   quotes inside quotes are one */
+static void volt_win_args(void) {
+    const uint16_t *w = volt_GetCommandLineW();
+    int n = volt_WideCharToMultiByte(65001, 0, w, -1, 0, 0, 0, 0); /* with its NUL */
+    if (n <= 1) return;
+    /* each argument but the last has a space after it; the text can only get shorter */
+    char **argv = volt_malloc(((size_t)n / 2 + 2) * sizeof *argv);
+    char *line = volt_malloc((size_t)n), *out = volt_malloc((size_t)n + 1);
+    if (!argv || !line || !out) return;
+    volt_WideCharToMultiByte(65001, 0, w, -1, line, n, 0, 0);
+    const char *p = line;
+    int argc = 0;
+    bool quoted = false;
+    argv[argc++] = out;
+    for (; *p && (quoted || (*p != ' ' && *p != '\t')); p++) {
+        if (*p == '"') quoted = !quoted;
+        else *out++ = *p;
+    }
+    *out++ = 0;
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        argv[argc++] = out;
+        quoted = false;
+        while (*p && (quoted || (*p != ' ' && *p != '\t'))) {
+            size_t slashes = 0;
+            for (; *p == '\\'; p++) slashes++;
+            bool quote = *p == '"';
+            for (size_t i = quote ? slashes / 2 : slashes; i; i--) *out++ = '\\';
+            if (!quote) {
+                if (!slashes) *out++ = *p++;
+            } else if (slashes % 2) {
+                *out++ = *p++;
+            } else if (quoted && p[1] == '"') {
+                *out++ = '"';
+                p += 2;
+            } else {
+                quoted = !quoted;
+                p++;
+            }
+        }
+        *out++ = 0;
+    }
+    argv[argc] = 0;
+    volt_free(line);
+    volt_argc = argc;
+    volt_argv = argv;
+}
+static unsigned volt_win_console_cp; /* the console's code page before this program */
+static void volt_win_console_back(void) {
+    volt_rt_flush_out();
+    volt_SetConsoleOutputCP(volt_win_console_cp);
+}
+void volt_rt_binary_stdio(void) {
+    /* "\n" goes out as written and "\r\n" comes in as read, as on every other system (the C runtime's
+       text mode would write "\r\n" and read it as "\n", so a message framed by its byte count, the
+       language server's, came up short) */
+    volt_win_setmode(0, 0x8000);
+    volt_win_setmode(1, 0x8000);
+    volt_win_setmode(2, 0x8000);
+    /* a console reads what's printed in its code page: UTF-8's while this program runs, if it prints to one */
+    unsigned long mode;
+    volt_win_console_cp = volt_GetConsoleOutputCP(); /* 0 without a console */
+    if (volt_win_console_cp && volt_win_console_cp != 65001u
+        && (volt_GetConsoleMode(volt_GetStdHandle((unsigned long)-11), &mode) || volt_GetConsoleMode(volt_GetStdHandle((unsigned long)-12), &mode))
+        && volt_SetConsoleOutputCP(65001u)) {
+        volt_win_atexit(volt_win_console_back);
+    }
+    volt_win_args();
+}
+#endif
 int volt_rt_argc(void) { return volt_argc; }
 volt_str volt_rt_arg(int i) { return (volt_str){ (const uint8_t *)volt_argv[i], volt_strlen(volt_argv[i]) }; }
 /* bolt hot's sampler (voltc --profiler builds only; Linux on x86-64 and aarch64). Every 100 us of the
@@ -342,6 +451,17 @@ static int volt_prof_write(int fd, const char *buf, uint64_t len) {
     }
     return 1;
 }
+/* the text of /proc/self/maps, and how long it is. One read gives a page of it at most */
+static char volt_prof_maps[(1 << 18) + 1];
+static uint64_t volt_prof_read_maps(void) {
+    uint64_t n = 0;
+    int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t r;
+    while (n < sizeof volt_prof_maps - 1 && (r = read(fd, volt_prof_maps + n, sizeof volt_prof_maps - 1 - n)) > 0) n += (uint64_t)r;
+    close(fd);
+    return n;
+}
 /* (a thread caught between reserving its slot and filling it when this runs leaves a zero depth there:
    the samples end at it) */
 static void volt_prof_dump(void) {
@@ -364,29 +484,18 @@ static void volt_prof_dump(void) {
         close(fd);
         return;
     }
-    static char maps[1 << 18];
-    uint64_t ml = 0;
-    int mf = open("/proc/self/maps", O_RDONLY);
-    if (mf >= 0) {
-        ssize_t r;
-        while (ml < sizeof maps && (r = read(mf, maps + ml, sizeof maps - ml)) > 0) ml += (uint64_t)r;
-        close(mf);
-    }
+    uint64_t ml = volt_prof_read_maps();
     uint64_t mh[2];
     volt_memcpy(&mh[0], "MAPS\0\0\0\0", 8);
     mh[1] = ml;
-    if (volt_prof_write(fd, (const char *)mh, sizeof mh)) volt_prof_write(fd, maps, ml);
+    if (volt_prof_write(fd, (const char *)mh, sizeof mh)) volt_prof_write(fd, volt_prof_maps, ml);
     close(fd);
 }
 __attribute__((constructor)) static void volt_prof_start(void) {
     if (!getenv("VOLT_PROFILE_OUT")) return;
     /* the main thread's stack: the [stack] line of /proc/self/maps */
-    char maps[1 << 16];
-    int fd = open("/proc/self/maps", O_RDONLY);
-    ssize_t len = fd < 0 ? 0 : read(fd, maps, sizeof maps - 1);
-    if (fd >= 0) close(fd);
-    maps[len > 0 ? len : 0] = 0;
-    for (char *line = maps; *line;) {
+    volt_prof_maps[volt_prof_read_maps()] = 0;
+    for (char *line = volt_prof_maps; *line;) {
         char *nl = line;
         while (*nl && *nl != '\n') nl++;
         int is_stack = 0;

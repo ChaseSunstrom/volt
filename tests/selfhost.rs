@@ -188,6 +188,9 @@ fn bare_metal_align() {
 /// expected.txt and exits 0. A board whose qemu (or ld.lld) isn't installed is skipped: its run.sh
 /// exits 77
 fn bare_metal(voltc: &Path, std_dir: &Path) {
+    // the scripts build PROGRAM.elf beside the sources, so the two tests that come here take turns
+    static BOARDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = BOARDS.lock().unwrap_or_else(|e| e.into_inner());
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bare-metal");
     let boards = [("riscv-virt", "riscv32-none"), ("riscv-virt", "riscv64-none"), ("aarch64-virt", "aarch64-none"), ("microbit", "thumbv6m-none"), ("cortex-m3", "thumbv7m-none"), ("cortex-m3", "thumbv7em-none")];
     for (board, target) in boards {
@@ -429,7 +432,7 @@ fn std_compiles_for_other_systems() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("std-targets");
     std::fs::create_dir_all(&dir).unwrap();
-    let programs = ["std_net", "std_os", "std_random", "std_threads", "process_capture", "exe_path"];
+    let programs = ["std_net", "std_net_edges", "std_os", "std_fs_edges", "std_random", "std_threads", "process_capture", "exe_path"];
     let targets = [
         ("windows", "x86_64", "x86_64-pc-windows-msvc"),
         ("windows", "aarch64", "aarch64-pc-windows-msvc"),
@@ -440,10 +443,14 @@ fn std_compiles_for_other_systems() {
     ];
     // only Linux's C library has these (glibc's errno, getline's GNU spelling aside)
     let linux_only = ["__errno_location"];
+    // Linux and FreeBSD do; macOS doesn't (pipe2 only in its newest SDK)
+    let not_macos = ["pipe2", "accept4", "sigtimedwait"];
     // and Windows has none of POSIX's processes, directories, clocks or environment
-    let posix_only = ["fork", "execvp", "waitpid", "pipe", "poll", "getline", "opendir", "readdir", "closedir", "clock_gettime", "nanosleep", "setenv", "unsetenv", "readlink", "getrandom", "__error", "mkdir", "access"];
+    let posix_only = ["fork", "execvp", "waitpid", "pipe", "poll", "getline", "opendir", "readdir", "closedir", "clock_gettime", "nanosleep", "setenv", "unsetenv", "readlink", "getrandom", "__error", "mkdir", "access", "stat", "lstat", "fchmod", "fcntl", "sigprocmask", "pthread_sigmask", "pipe2", "accept4", "sigtimedwait"];
     // and the other systems have none of Windows'
-    let windows_only = ["_errno", "_mkdir", "_access", "_fseeki64", "_putenv_s", "_getcwd", "rand_s", "FindFirstFileA", "GetFileAttributesA", "MoveFileExA", "QueryPerformanceCounter", "CreateProcessA", "CreatePipe", "GetModuleFileNameA", "WSAStartup"];
+    let windows_only = ["_errno", "_wfopen", "_fseeki64", "_wputenv_s", "rand_s", "CreateDirectoryW", "FindFirstFileW", "GetFileAttributesW", "MoveFileExW", "QueryPerformanceCounter", "CreateProcessW", "CreatePipe", "GetModuleFileNameW", "GetEnvironmentVariableW", "MultiByteToWideChar", "WSAStartup"];
+    // whose calls that take text in the system's code page, not UTF-8, std must not use
+    let code_page = ["fopen", "system", "_mkdir", "_access", "_putenv_s", "_getcwd", "getenv", "remove", "rename", "FindFirstFileA", "GetFileAttributesA", "MoveFileExA", "CopyFileA", "CreateProcessA", "GetModuleFileNameA"];
     for (os, arch, target) in targets {
         for prog in programs {
             let name = format!("{prog}-{os}-{arch}");
@@ -463,7 +470,15 @@ fn std_compiles_for_other_systems() {
             let undefined: Vec<String> = String::from_utf8_lossy(&nm.stdout).lines().map(|l| if os == "macos" { l.strip_prefix('_').unwrap_or(l) } else { l }.to_string()).collect();
             let wrong: Vec<&String> = undefined
                 .iter()
-                .filter(|u| os != "linux" && linux_only.contains(&u.as_str()) || os == "windows" && posix_only.contains(&u.as_str()) || os != "windows" && windows_only.contains(&u.as_str()))
+                .filter(|u| {
+                    let u = u.as_str();
+                    match os {
+                        "windows" => linux_only.contains(&u) || posix_only.contains(&u) || code_page.contains(&u),
+                        "macos" => linux_only.contains(&u) || not_macos.contains(&u) || windows_only.contains(&u),
+                        "linux" => windows_only.contains(&u),
+                        _ => linux_only.contains(&u) || windows_only.contains(&u),
+                    }
+                })
                 .collect();
             assert!(wrong.is_empty(), "{prog} for {os} calls C functions that system doesn't have: {wrong:?}");
         }
