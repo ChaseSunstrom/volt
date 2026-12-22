@@ -1560,10 +1560,21 @@ attach fn resolve_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tva
             return this.resolve_call(name, &declared, rv, static_ty, explicit, args, want, span);
         }
     }
+    var per_use: u32? = null;
+    var dots = false; // (a C variadic one)
     for (d&) in cands.items() {
-        if (this.cpp_call_attr(*d) != null && this.cpp_dyn_fits(*d, rv, static_ty)) {
-            return this.cpp_dyn_call(*d, name, rv, static_ty, explicit, args, want, span);
+        val callee = this.cpp_call_attr(*d) ?? continue;
+        if (this.cpp_dyn_fits(*d, rv, static_ty)) {
+            per_use = per_use ?? *d;
+            dots = dots || cpp_variadic(callee) != null;
         }
+    }
+    if (dots) {
+        return this.cpp_variadic_call(name, cands, rv, static_ty, explicit, args, want, span);
+    }
+    if (per_use) {
+        var pre: std::vec<tval?> = {};
+        return this.cpp_dyn_call(per_use, name, rv, static_ty, explicit, args, &pre, want, span);
     }
     // a call with no receiver: a method of the same name (use std::json makes json's attached
     // write reachable as std::write), or a static one (a C++ class's static f beside the free f

@@ -561,6 +561,7 @@ struct checker {
     aliases: std::map<u32, u32> = {}; // an alias decl's type, once resolved
     alias_resolving: idset = {};       // aliases being resolved (one that reaches itself is an error)
     importing_c: bool = false;          // collecting a C import's items
+    importing_cpp: bool = false;        // ...a C++ import's
     owned_items: std::vec<std::box<item>> = {}; // items made by the checker (C imports)
     c_texts: std::vec<std::string> = {};  // preprocessed C headers the imported items' names point into
     import_toks: std::vec<std::vec<token>> = {}; // an import's tokens: its items' string literals (an extern's "C") point into them
@@ -990,12 +991,13 @@ attach fn collect_item(this: checker&, it: item&, ns: u32, parent: u32?) -> comp
             }
         } else {
             // one name, one thing: only fn overloads, attached fns (methods, whatever else has the
-            // name) and a struct's specializations share a name (C headers do too, struct stat and
-            // stat(): not checked while importing them)
+            // name) and a struct's specializations share a name (C and C++ headers do too, struct stat
+            // and stat(): not checked while importing C's, and C++'s type and another may)
             val prev = this.ns(ns).names.get(n);
             if (prev != null && !this.importing_c) {
                 for (d&) in this.list(*prev).items() {
-                    if (!may_share(&this.item_of(*d).kind, &it.kind)) {
+                    val other = &this.item_of(*d).kind;
+                    if (!may_share(other, &it.kind) && !(this.importing_cpp && is_type_item(other) != is_type_item(&it.kind))) {
                         val e = fail(this.name_span(it.span, n), fmt("'{}' is already declared in this namespace", S(n)));
                         return with_label(move e, this.name_span(this.item_of(*d).span, n), S("first declared here"));
                     }
@@ -1153,6 +1155,15 @@ attach fn block_trait(this: checker&, b: u32) -> trait_ref? {
             }
         },
         default => { return null; },
+    }
+}
+
+fn is_type_item(k: item_kind&) -> bool {
+    match (*k) {
+        .STRUCT(s) => { return true; },
+        .ENUM(e) => { return true; },
+        .ALIAS(n, t) => { return true; },
+        default => { return false; },
     }
 }
 

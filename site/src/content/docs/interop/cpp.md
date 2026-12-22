@@ -63,6 +63,9 @@ fn main() -> void {
 | destructor, copy constructor | a `delete` hook (only when the class needs one) and a `copy` hook |
 | methods, static methods | attached functions: `x.m()`, `T::m()` |
 | functions, function templates | functions, generic functions: `ns::biggest<i32>(a, b)` ([more](#function-templates)) |
+| a function with C's `...` | called with what C takes there: numbers, enums, a string literal or `cstr`, a `T*` or `&x` (an object's address too), a trivially copyable struct (`ns::log(2, "%s: %d", "n", 3)`). A `str`, or a class held by handle passed by value, is an error there |
+| what's in `extern "C" { ... }`, or declared `extern "C"` | the same as what's outside: a C library's own header reads as any other |
+| a type and a function of one name (`struct stat` and `stat()`), or a variable, macro or field | both, as from [C](/volt/interop/c/): `ns::stat` is the type where a type goes and the function where a call does |
 | overloads | the same name, or one named after its parameters when Volt can't tell them apart ([more](#overloads)) |
 | class templates | generic structs (`ns::Box<f64>`) or generic handles (`ns::box<i32>`) ([more](#class-templates)) |
 | a method template | a generic method: `c.cast_to<f64>()`; a class template's (`Bag<T>::one<U>`) is worked out per use |
@@ -653,12 +656,14 @@ as C++'s `f(x)` would: an `int&` parameter binds it, and a template's `S` (`S&` 
 `int*` parameter, or `template <class T> T deref(T* p)` deducing `T = int`, gets the address the
 reference holds, so C++ writes through to the Volt object. A call first reads all its reference
 arguments one way; when that fails, each is handed over as something that converts to both `T&` and
-`T*`, so one wanting an `int&` beside another wanting an `int*` works. So when a name has both
-`f(T&)` and `f(T*)`, `f(&x)` calls `f(T&)`; pass a Volt `T*` (`val p: i32* = &x;`) to call `f(T*)`.
+`T*`, so one wanting an `int&` beside another wanting an `int*` works. An object held by handle
+(`&w`) is read the same ways: the object, or its address where C++ wants a `Widget*`. So when a name has
+both `f(T&)` and `f(T*)`, `f(&x)` calls `f(T&)`; pass a Volt `T*` (`val p: i32* = &x;`) to call `f(T*)`.
 
 A Volt value that isn't a class (a number, a `bool`, a pointer, an enum) reaches clang as a
 temporary: `const int&`, `int&&` and `int` take it, and an `int&` doesn't, since C++ would change
-only a copy. `f(n)` for an `f(int&)` is an error naming the parameter; pass `&n`.
+only a copy. `f(n)` for an `f(int&)` is an error naming the parameter; pass `&n`. An enum the import
+declared is C++'s own enum there, not its integer.
 
 ### Volt types C++ has no type for
 

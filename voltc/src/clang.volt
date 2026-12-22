@@ -607,6 +607,14 @@ extern "C" fn volt_clang_collect(c: clang::CXCursor, parent: clang::CXCursor, da
     return 1; // CXChildVisit_Continue
 }
 
+// the visitor behind decls_in: goes into an extern "C" block instead of collecting it
+extern "C" fn volt_clang_collect_decls(c: clang::CXCursor, parent: clang::CXCursor, data: void*) -> i32 {
+    if (clang::clang_getCursorKind(c) == clang::CXCursor_LinkageSpec) {
+        return 2; // CXChildVisit_Recurse
+    }
+    return volt_clang_collect(c, parent, data);
+}
+
 // the visitor behind included_files: the name of each file the main file includes itself (its
 // inclusion stack is one deep) into the vec `data` points to
 extern "C" fn volt_clang_inclusion(f: clang::CXFile, stack: clang::CXSourceLocation*, n: u32, data: void*) -> void {
@@ -748,6 +756,14 @@ fn cursor_has_default(c: clang::CXCursor) -> bool {
 fn children(c: clang::CXCursor) -> std::vec<clang::CXCursor> {
     var out: std::vec<clang::CXCursor> = {};
     clang::clang_visitChildren(c, volt_clang_collect, @cast<void*>(&out));
+    return out;
+}
+
+// what c (a C++ namespace, class or file) declares: its direct children, with those of its extern "C"
+// blocks in the blocks' places
+fn decls_in(c: clang::CXCursor) -> std::vec<clang::CXCursor> {
+    var out: std::vec<clang::CXCursor> = {};
+    clang::clang_visitChildren(c, volt_clang_collect_decls, @cast<void*>(&out));
     return out;
 }
 
