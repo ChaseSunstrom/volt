@@ -78,10 +78,12 @@ fn fingerprint<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Option<Strin
     Some(format!("{:016x}", resolve::fnv64(&text)))
 }
 
-/// the variables that change what voltc and the C compiler it runs make of the same command
-fn environment() -> String {
+/// the variables that change what voltc and the C compiler it runs make of the same command, and with
+/// imports (use python and the like) which toolchain or Python environment those come from
+fn environment(imports: bool) -> String {
+    let tools = ["PYTHON", "PYTHON_CONFIG", "VIRTUAL_ENV", "CONDA_PREFIX", "RUSTUP_TOOLCHAIN", "ZIG", "GO", "DOTNET", "DOTNET_ROOT", "JAVA_HOME", "KOTLINC_NATIVE", "SWIFTC", "NODE", "JSC_PKG"];
     let vars = ["CC", "CXX", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "VOLT_TRIPLE", "VOLT_CLANG_RESOURCE_DIR"];
-    vars.iter().filter_map(|v| Some(format!("{v}={}\n", std::env::var_os(v)?.display()))).collect()
+    vars.iter().chain(tools.iter().filter(|_| imports)).filter_map(|v| Some(format!("{v}={}\n", std::env::var_os(v)?.display()))).collect()
 }
 
 /// the files a make rule (what $CC -M prints) names after its target: spaces in them written \\ and
@@ -522,7 +524,7 @@ impl Build {
         let linked = linked_files(&cc);
         // taken before compiling: a file edited meanwhile is a change the next build sees
         let inputs = fingerprint(j.inputs.iter().chain(&linked));
-        let stamp = |more: &[PathBuf]| Some(format!("{}\n{}\n{}inputs {}\nmore {}\n", program.display(), j.args.join("\n"), environment(), inputs.as_ref()?, fingerprint(more)?));
+        let stamp = |more: &[PathBuf]| Some(format!("{}\n{}\n{}inputs {}\nmore {}\n", program.display(), j.args.join("\n"), environment(!more.is_empty()), inputs.as_ref()?, fingerprint(more)?));
         if j.out.exists() && stamp(&more()).is_some_and(|s| std::fs::read_to_string(&stamp_path).is_ok_and(|old| old == s)) {
             return Ok(());
         }

@@ -105,7 +105,7 @@ through bolt, which runs that language's own tools:
 | `CARGO`, `ZIG`, `GO`, `SWIFTC`, `KOTLINC_NATIVE` | the compiler for Rust, Zig, Go, Swift and Kotlin (default: `cargo`, `zig`, `go`, `swiftc`, `kotlinc-native` on the PATH) |
 | `JAVA_HOME` | the JDK (default: the one whose `javac` is on the PATH) |
 | `DOTNET`, `DOTNET_ROOT` | the `dotnet` command, or the directory it's in (default: `dotnet` on the PATH) |
-| `PYTHON`, `PYTHON_CONFIG` | Python and what says how to link it (default `python3`, `python3-config`) |
+| `PYTHON`, `PYTHON_CONFIG` | Python (default `python3`), and what says how to link it (default that python itself) |
 | `NODE`, `JSC_PKG` | node, which strips TypeScript's types, and the pkg-config name of the JavaScriptCore the program links (default `node`, `javascriptcoregtk-4.1`) |
 
 And to see what an import became:
