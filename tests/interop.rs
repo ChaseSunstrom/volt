@@ -11,7 +11,7 @@ const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// what every language's mathlib client prints: plain C types, then owned text, slices, optionals, a
 /// callback with the caller's data and an export struct (shims voltc lib adds)
-const MATHLIB_OUT: &str = "add 5\ndot 11\nscale 2 4\nlen 5\nclash 895\ntags 1 2 3 4 34\nbump 8 5\nnext 2\nsqrt 3 1\nerror negative\ngreet hello, volt\nrepeat abab\nrepeat negative\nsum 6.5\nfind 2 none\neach 4 5 6 = 15\ncounter clicks 5\ntake negative\nlabel 15\nlabel_of ab 3 6 9 1.5\nlabels 36\nholder 3\nor 4.5 9.5\nask 18\nrelabel ab 7 6 9\ncount 40\nnote 7\nor_label 15 -1\ngiven 66 9.5\ndeep 10 4 8 words 6\ntext_given 10 17\nturn 321\nturner 321 flipped 654\npair 6 ab cd shelf 18 back 2 abc\nvector 6 8 10 12 36\n";
+const MATHLIB_OUT: &str = "add 5\ndot 11\nscale 2 4\nlen 5\nclash 895\ntags 1 2 3 4 34\nbump 8 5\nnext 2\nsqrt 3 1\nerror negative\nword 2 5000000000 class\ngreet hello, volt\nrepeat abab\nrepeat negative\nsum 6.5\nfind 2 none\neach 4 5 6 = 15\ncounter clicks 5\ntake negative\nlabel 15\nlabel_of ab 3 6 9 1.5\nlabels 36\nholder 3\nor 4.5 9.5\nask 18\nrelabel ab 7 6 9\ncount 40\nnote 7\nor_label 15 -1\ngiven 66 9.5\ndeep 10 4 8 words 6\ntext_given 10 17\nturn 321\nturner 321 flipped 654\npair 6 ab cd shelf 18 back 2 abc\nvector 6 8 10 12 36\n";
 
 /// stage 1 (common::voltc), and a scratch directory, removed when dropped
 struct Env {
@@ -219,8 +219,12 @@ fn bindings_round_trip() {
         assert_eq!(ok(with_lib(Command::new(bin("cpp")), &lib_dir).output().unwrap(), "C++ program"), MATHLIB_OUT, "C++ ({backend})");
         // Rust: client.rs next to its mathlib.rs module
         std::fs::copy(Path::new(ROOT).join("tests/interop/client.rs"), e.dir.join("client.rs")).unwrap();
-        ok(run(Command::new("rustc").args(rust_client_target()).arg(e.dir.join("client.rs")).args(["--edition", "2021", "-L", &lib_dir, "-l", "mathlib", "-C", &format!("link-arg={rpath}"), "-o"]).arg(bin("rs"))), "rustc client.rs");
+        ok(run(Command::new("rustc").args(rust_client_target()).arg(e.dir.join("client.rs")).args(["--edition", "2021", "-D", "warnings", "-L", &lib_dir, "-l", "mathlib", "-C", &format!("link-arg={rpath}"), "-o"]).arg(bin("rs"))), "rustc client.rs");
         assert_eq!(ok(with_lib(Command::new(bin("rs")), &lib_dir).output().unwrap(), "Rust program"), MATHLIB_OUT, "Rust ({backend})");
+        // (and the module compiles in a crate of any edition)
+        for edition in ["2015", "2018", "2024"].into_iter().filter(|_| backend == "c") {
+            ok(run(Command::new("rustc").arg(e.dir.join("mathlib.rs")).args(["--edition", edition, "--crate-type", "rlib", "--emit", "metadata", "-D", "warnings", "-o"]).arg(bin("mathlib.rmeta"))), &format!("rustc --edition {edition} mathlib.rs"));
+        }
         // Python: the module loads the library from $VOLT_MATHLIB_LIB, else next to itself
         let py = run(Command::new("python3").arg("client.py").env("PYTHONPATH", e.path("")).env("VOLT_MATHLIB_LIB", format!("{lib_dir}/{}", dylib("mathlib"))));
         assert_eq!(ok(py, "python3 client.py"), MATHLIB_OUT, "Python ({backend})");
@@ -485,6 +489,139 @@ fn bindings_round_trip() {
     assert_eq!(ok(Command::new(e.dir.join("names_main")).output().unwrap(), "names_main"), "2 b c 1 a BACKWARDS 10 324 105 15 11 live 0\n", "a shim's temporaries and its parameters' names");
 }
 
+/// a package whose types, methods, fields and comments are named like what other languages keep or
+/// have already (names/lib): its bindings compile in each language, with the names respelled, and an
+/// export struct's own close method doesn't take the place of the close that frees it
+#[test]
+fn bindings_names() {
+    let e = Env::new("names");
+    let pkg = "names=names/lib";
+    let lib = e.path(&dylib("names"));
+    ok(e.voltc(&["lib", "names", "--pkg", pkg, "--shared", "-o", &lib]), "voltc lib names");
+    let bindings = |lang: &str, file: &str| {
+        let to = e.dir.join(file);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        ok(e.voltc(&["bindings", "names", "--pkg", pkg, "--lang", lang, "-o", &to.display().to_string()]), &format!("voltc bindings names --lang {lang}"));
+    };
+    let write = |file: &str, text: &str| std::fs::write(e.dir.join(file), text).unwrap();
+    let dir = e.path("");
+    let at = |sub: &str, program: &Path, args: &[&str]| {
+        let mut c = Command::new(program);
+        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
+        ok(c.output().unwrap(), &format!("{} {}", program.display(), args.join(" ")))
+    };
+    let tool = |name: &str, arg: &str| {
+        let found = local_tool(name, arg);
+        if found.is_none() {
+            eprintln!("{name} isn't installed: skipping its bindings of names");
+        }
+        found
+    };
+    bindings("c", "names.h");
+    write("c.c", "#include \"names.h\"\n");
+    at("", Path::new("cc"), &["-Wall", "-Wextra", "-Werror", "-c", "c.c", "-o", "c.o"]);
+    // (C++20 too, where clang wants a vector's element whole at its first use)
+    bindings("cpp", "names.hpp");
+    write("cpp.cpp", "#include \"names.hpp\"\n");
+    for (cxx, std) in [("c++", "-std=c++17"), ("c++", "-std=c++20"), ("clang++", "-std=c++20")] {
+        if let Some(cxx) = tool(cxx, "--version") {
+            at("", &cxx, &[std, "-Wall", "-Werror", "-c", "cpp.cpp", "-o", "cpp.o"]);
+        }
+    }
+    bindings("rust", "names.rs");
+    for edition in ["2015", "2024"] {
+        at("", Path::new("rustc"), &["--edition", edition, "--crate-type", "rlib", "--emit", "metadata", "-D", "warnings", "names.rs", "-o", "names.rmeta"]);
+    }
+    // what the languages without a compiler say, run: a session's own close, the one that frees it,
+    // methods with keywords' names, and functions with those the module calls itself
+    let want = "1 1 1\ntrue 4 é\n3 3 7\n0\n";
+    bindings("python", "names.py");
+    bindings("pyi", "names.pyi");
+    write("use.py", "import names\nwith names.session('é') as s:\n    print(names.names_live(), s.close_(), s.token().close() or names.names_live())\n    print(str(s.in_(1)).lower(), s.self(), s.toString())\nprint(names.len_('one'), names.print(2), names.enumerate_(5))\nassert names.names_say('len') == 'len' and names.names_list([1, 2]) == [1, 2]\nassert names.names_event(names.event(at=5, kind=names.lambda_.on)).at == 5\nprint(names.names_live())\n");
+    assert_eq!(at("", Path::new("python3"), &["-W", "error", "use.py"]), want, "Python");
+    at("", Path::new("python3"), &["-c", "import ast; ast.parse(open('names.pyi', encoding='utf-8').read())"]);
+    match node_include() {
+        Some(inc) => {
+            bindings("node", "names_node.c");
+            bindings("js", "names.js");
+            bindings("ts", "names.d.ts");
+            ok(run(Command::new("cc").args(["-shared", "-fPIC", "-Wall", "-Werror", "-I", &inc]).args(MODULE_FLAGS).arg(e.dir.join("names_node.c")).args(["-L", &dir, "-lnames", &format!("-Wl,-rpath,{dir}"), "-o"]).arg(e.dir.join("names.node"))), "cc names_node.c");
+            write("use.js", "const n = require('./names.js');\nconst s = new n.session('é');\nconsole.log(n.names_live(), s.close_(), (s.token().close(), n.names_live()));\nconsole.log(s.in(1), s.self(), s.toString());\nconsole.log(Number(n.len('one')), n.print(2), n.enumerate(5));\ns.close();\nconsole.log(n.names_live());\n");
+            assert_eq!(at("", Path::new("node"), &["use.js"]), want, "JavaScript");
+            if let Some(tsc) = tool("tsc", "--version") {
+                at("", &tsc, &["--noEmit", "--strict", "--target", "esnext", "--module", "nodenext", "--types", "", "names.d.ts"]);
+            }
+        }
+        None => eprintln!("node isn't installed (or has no headers): skipping its bindings of names"),
+    }
+    match lua_include() {
+        Some(inc) => {
+            bindings("lua", "lua/names_lua.c");
+            ok(run(Command::new("cc").args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-I", inc]).args(MODULE_FLAGS).arg(e.dir.join("lua/names_lua.c")).args(["-L", &dir, "-lnames", &format!("-Wl,-rpath,{dir}"), "-o"]).arg(e.dir.join("lua/names.so"))), "cc names_lua.c");
+            write("lua/use.lua", "package.cpath = './?.so'\nlocal n = require 'names'\nlocal s = n.session.new('é')\nprint(n.names_live() .. ' ' .. s:close_() .. ' ' .. (s:token():close() or n.names_live()))\nprint(tostring(s['in'](s, 1)) .. ' ' .. s:self() .. ' ' .. s:toString())\nprint(n.len('one') .. ' ' .. n.print(2) .. ' ' .. n.enumerate(5))\ns:close()\nprint(n.names_live())\n");
+            assert_eq!(at("lua", Path::new("lua"), &["use.lua"]), want, "Lua");
+        }
+        None => eprintln!("lua (with its headers) isn't installed: skipping its bindings of names"),
+    }
+    match ruby_headers() {
+        Some((ruby, hdrs)) => {
+            bindings("ruby", "ruby/names_ruby.c");
+            let mut cc = Command::new("cc");
+            cc.args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror"]).args(MODULE_FLAGS);
+            for h in &hdrs {
+                if h.starts_with('-') { cc.arg(h) } else { cc.arg("-I").arg(h) };
+            }
+            ok(run(cc.arg(e.dir.join("ruby/names_ruby.c")).args(["-L", &dir, "-lnames", &format!("-Wl,-rpath,{dir}"), "-o"]).arg(e.dir.join("ruby").join(ruby_module("names")))), "cc names_ruby.c");
+            write("ruby/use.rb", "require './names'\ns = Names::Session.new('é')\nputs \"#{Names.names_live} #{s.close_} #{s.token.close || Names.names_live}\"\nputs \"#{s.in(1)} #{s.self} #{s.toString}\"\nputs \"#{Names.len('one')} #{Names.print(2)} #{Names.enumerate(5)}\"\ns.close\nputs Names.names_live\n");
+            let o = Command::new(&ruby).arg("use.rb").current_dir(e.dir.join("ruby")).env("RUBY_DLL_PATH", &dir).output().unwrap();
+            assert_eq!(ok(o, "ruby use.rb"), want, "Ruby");
+        }
+        None => eprintln!("ruby (with its headers) isn't installed: skipping its bindings of names"),
+    }
+    if let Some(go) = tool("go", "version") {
+        bindings("go", "go/names.go");
+        write("go/go.mod", "module names\n\ngo 1.22\n");
+        at("go", &go, &["vet", "."]);
+    }
+    match jdk_bin() {
+        Some(bin) => {
+            bindings("java", "java/names.java");
+            at("java", &bin.join("javac"), &["-Xlint:all", "-Werror", "-encoding", "UTF-8", "-d", "classes", "names.java"]);
+        }
+        None => eprintln!("no JDK 22 or later (javac): skipping its bindings of names"),
+    }
+    if let Some(dart) = tool("dart", "--version") {
+        bindings("dart", "dart/names.dart");
+        at("dart", &dart, &["analyze", "--fatal-infos", "names.dart"]);
+    }
+    if let Some(zig) = zig() {
+        // (every declaration analysed: Zig checks only what's used)
+        bindings("zig", "zig/names.zig");
+        write("zig/all.zig", "const std = @import(\"std\");\nconst names = @import(\"names.zig\");\ntest {\n    std.testing.refAllDecls(names);\n    std.testing.refAllDecls(names.session);\n    std.testing.refAllDecls(names.raw);\n}\n");
+        at("zig", &zig, &["test", "all.zig", "-lc", "-fno-emit-bin"]);
+    }
+    if let Some(dotnet) = tool("dotnet", "--version") {
+        let v = at("", &dotnet, &["--version"]);
+        bindings("csharp", "cs/names.cs");
+        write("cs/names.csproj", &format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net{}.0</TargetFramework>\n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n    <Nullable>enable</Nullable>\n    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n  </PropertyGroup>\n</Project>\n", v.split('.').next().unwrap_or("10")));
+        at("cs", &dotnet, &["build", "--nologo", "-v", "q"]);
+    }
+    if let Some(swiftc) = tool("swiftc", "--version") {
+        bindings("swift", "swift/names.swift");
+        std::fs::create_dir_all(e.dir.join("swift/Cnames")).unwrap();
+        std::fs::copy(e.dir.join("names.h"), e.dir.join("swift/Cnames/names.h")).unwrap();
+        write("swift/Cnames/module.modulemap", "module Cnames {\n    header \"names.h\"\n    export *\n}\n");
+        at("swift", &swiftc, &["-typecheck", "-warnings-as-errors", "-I", "Cnames", "names.swift"]);
+    }
+    if let Some(konanc) = tool("kotlinc-native", "-version") {
+        bindings("kotlin", "kotlin/names.kt");
+        std::fs::copy(e.dir.join("names.h"), e.dir.join("kotlin/names.h")).unwrap();
+        write("kotlin/names.def", "headers = names.h\npackage = cnames\n");
+        at("kotlin", &konanc.with_file_name("cinterop"), &["-def", "names.def", "-compiler-option", "-I.", "-o", "names_c"]);
+        at("kotlin", &konanc, &["names.kt", "-l", "names_c.klib", "-produce", "library", "-o", "names"]);
+    }
+}
+
 // a shared library calling a C function nothing defines is refused when it links, on Linux too
 // (whose linker would leave it for load time), as macOS's and Windows' linkers refuse it (T-0749)
 #[test]
@@ -575,7 +712,7 @@ fn bindings_shapes() {
             assert_eq!(ok(o, client), SHAPES_OUT, "{client} ({backend})");
         }
         let bin = e.dir.join(format!("{backend}_rs"));
-        ok(run(Command::new("rustc").args(rust_client_target()).arg(e.dir.join("client_shapes.rs")).args(["--edition", "2021", "-L", &lib, "-l", "shapelib", "-C"]).arg(format!("link-arg={}", e.path("leak_report.o"))).args(["-C", &format!("link-arg={rpath}"), "-o"]).arg(&bin)), "rustc client_shapes.rs");
+        ok(run(Command::new("rustc").args(rust_client_target()).arg(e.dir.join("client_shapes.rs")).args(["--edition", "2021", "-D", "warnings", "-L", &lib, "-l", "shapelib", "-C"]).arg(format!("link-arg={}", e.path("leak_report.o"))).args(["-C", &format!("link-arg={rpath}"), "-o"]).arg(&bin)), "rustc client_shapes.rs");
         let o = with_lib(Command::new(&bin), &lib).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"), "volt live: 0\n", "client_shapes.rs ({backend}): the library's allocations at exit");
         assert_eq!(ok(o, "client_shapes.rs"), format!("checked true OVERDRAWN\nlimit true OVERDRAWN\nsign positive not positive\n{SHAPES_OUT}"), "client_shapes.rs ({backend})");
@@ -785,7 +922,7 @@ fn bindings_shapes() {
             assert_eq!(ok(o, "client_shapes.kt"), format!("checked true OVERDRAWN\nlimit true OVERDRAWN\nsign positive not positive\n{SHAPES_OUT}{tail}"), "client_shapes.kt ({backend})");
         }
     }
-    // the TypeScript types: checked by tsc when it's installed, else parsed (node 23.2+ strips them)
+    // the TypeScript types: checked by tsc when it's installed, else parsed (node 22.13+ strips them)
     if Command::new("tsc").arg("--version").output().is_ok_and(|o| o.status.success()) {
         ok(Command::new("tsc").args(["--noEmit", "--strict", "--target", "es2022", "shapelib.d.ts"]).current_dir(&e.dir).output().unwrap(), "tsc shapelib.d.ts");
     } else if node_include().is_some() {
@@ -997,7 +1134,7 @@ fn java_package() {
     std::fs::write(app.join("bolt.toml"), format!("[package]\nname = \"java_app\"\nversion = \"0.1.0\"\n\n[dependencies]\njava = {{ path = '{}' }}\n\n[std]\npath = '{}'\n", Path::new(ROOT).join("interop/java").display(), Path::new(ROOT).join("std").display())).unwrap();
     let classes = e.dir.join("classes");
     ok(run(Command::new(bin.join("javac")).arg("-d").arg(&classes).arg(fx.join("java/Counter.java"))), "javac");
-    let want = "add 42\nHELLO, VOLT\nbump 15 half 7.5\nobject volt=15 equal true\nlist true [x]\nnanos true\nmax 9 sqrt 1.5\nbuilt 42\ncaught THROWN(java.lang.ArithmeticException: / by zero)\nmissing true\nnull false true THROWN(java.lang.NullPointerException: length on null)\n";
+    let want = "add 42\nHELLO, VOLT\nbump 15 half 7.5\nobject volt=15 equal true\nlist true [x]\nnanos true\nmax 9 sqrt 1.5\nbuilt 42\ntext 6 true\ncaught THROWN(java.lang.ArithmeticException: / by zero)\nmissing true\nnull false true THROWN(java.lang.NullPointerException: length on null)\n";
     for backend in ["c", "llvm"] {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
         c.args(["run", "-q", "--backend", backend]).current_dir(&app).env("VOLTC", &e.voltc).env("BOLT_HOME", e.dir.join("cache")).env("JAVA_APP_CLASSES", &classes);
@@ -1590,7 +1727,7 @@ fn js_direct() {
     let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
     let jsc = Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success());
     if !strips || !jsc {
-        eprintln!("node 23.2+ or JavaScriptCore isn't installed: skipping use js");
+        eprintln!("node 22.13+ or JavaScriptCore isn't installed: skipping use js");
         return;
     }
     let e = Env::new("js_direct");
@@ -3415,4 +3552,144 @@ fn cpp_use_field() {
     for backend in ["c", "llvm"] {
         assert_eq!(ok(e.voltc(&["run", "cpp_use_field.volt", "--backend", backend]), "voltc run cpp_use_field.volt"), "ann 30\nbo 4\nann 30\nbo 4\n", "{backend}");
     }
+}
+
+/// an import whose toolchain isn't there says which program that is and the variable that names
+/// another; and one with no directory of the user's to build in is refused, for /tmp is everyone's
+#[test]
+fn import_says_what_is_missing() {
+    let e = Env::new("import_missing");
+    let none = e.dir.join("none").join("tool");
+    let check = |file: &str, set: &dyn Fn(&mut Command)| {
+        std::fs::write(e.dir.join("main.volt"), format!("use {{ \"{file}\" }} as lib;\n\nfn main() -> void {{}}\n")).unwrap();
+        let mut c = Command::new(&e.voltc);
+        c.args(["check", "main.volt"]).current_dir(&e.dir).env("VOLT_STD", Path::new(ROOT).join("std")).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache"));
+        set(&mut c);
+        let o = c.output().unwrap();
+        assert!(!o.status.success(), "use {file} without its toolchain");
+        String::from_utf8_lossy(&o.stderr).to_string()
+    };
+    for (lang, var, file, text) in [
+        ("rust", "CARGO", "lib.rs", "pub fn one() -> i32 { 1 }\n"),
+        ("zig", "ZIG", "lib.zig", "pub fn one() i32 { return 1; }\n"),
+        ("go", "GO", "lib.go", "package lib\n\nfunc One() int { return 1 }\n"),
+        ("dotnet", "DOTNET", "Lib.cs", "public static class Lib { public static int One() => 1; }\n"),
+        ("python", "PYTHON", "lib.py", "def one() -> int:\n    return 1\n"),
+        ("js", "NODE", "lib.ts", "export function one(): number { return 1; }\n"),
+        ("kotlin", "KOTLINC_NATIVE", "lib.kt", "fun one(): Int = 1\n"),
+        ("swift", "SWIFTC", "lib.swift", "public func one() -> Int { 1 }\n"),
+    ] {
+        std::fs::write(e.dir.join(file), text).unwrap();
+        let err = check(file, &|c| _ = c.env(var, &none));
+        assert!(err.contains(&format!("use {lang}: ")) && err.contains(&none.display().to_string()) && err.contains(&format!("${var}")), "use {lang} without {var}: {err}");
+    }
+    let err = check("lib.zig", &|c| {
+        for var in ["VOLT_CACHE", "XDG_CACHE_HOME", "HOME", "LOCALAPPDATA"] {
+            c.env_remove(var);
+        }
+    });
+    assert!(err.contains("there's no $HOME to keep what it builds in: set $VOLT_CACHE"), "no directory to build in: {err}");
+}
+
+/// tests/interop/inventory/LANG: a small library of the everyday kind in one of the languages `use`
+/// imports, with what Volt can't take as it is: names that are its keywords or not ASCII (or the
+/// language's own quoted ones), two types of one name in two modules, text past ASCII and with a NUL
+/// in it. Run on both backends, with $VAR set to each tool of `set`
+fn inventory(lang: &str, args: &[&str], set: &[(&str, &Path)]) {
+    let e = Env::new(&format!("inventory-{lang}"));
+    let dir = e.dir.join("inv");
+    copy_dir(&Path::new(ROOT).join("tests/interop/inventory").join(lang), &dir);
+    let src = std::fs::read_to_string(dir.join("main.volt")).unwrap();
+    let want: String = src.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| format!("{l}\n")).collect();
+    for backend in ["c", "llvm"] {
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").args(args).args(["--backend", backend, "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std"));
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        c.envs(set.iter().copied());
+        assert_eq!(ok(c.output().unwrap(), "voltc run"), want, "use {lang} ({backend})");
+    }
+}
+
+#[test]
+fn inventory_rust() {
+    inventory("rust", &["--leak-check"], &[("RUSTUP_TOOLCHAIN", Path::new(&rust_toolchain()))]);
+}
+
+#[test]
+fn inventory_zig() {
+    let Some(zig) = zig() else {
+        eprintln!("zig isn't installed: skipping use zig");
+        return;
+    };
+    inventory("zig", &["--leak-check"], &[("ZIG", &zig)]);
+}
+
+/// (its module replaces another with a directory, and has a package of its own)
+#[test]
+fn inventory_go() {
+    let Some(go) = local_tool("go", "version").filter(|_| !cfg!(all(windows, target_arch = "aarch64"))) else {
+        eprintln!("go isn't installed (or is on Windows arm64, see go_direct): skipping use go");
+        return;
+    };
+    inventory("go", &[], &[("GO", &go)]);
+}
+
+#[test]
+fn inventory_java() {
+    let Some(bin) = jdk_bin() else {
+        eprintln!("there's no JDK 22 or later: skipping use java");
+        return;
+    };
+    // javac on the PATH is found there; else the JDK this found
+    match bin.parent().filter(|h| !h.as_os_str().is_empty()) {
+        Some(home) => inventory("java", &[], &[("JAVA_HOME", home)]),
+        None => inventory("java", &[], &[]),
+    }
+}
+
+#[test]
+fn inventory_dotnet() {
+    let Some(dotnet) = local_tool("dotnet", "--version") else {
+        eprintln!("dotnet isn't installed: skipping use dotnet");
+        return;
+    };
+    inventory("dotnet", &[], &[("DOTNET", &dotnet)]);
+}
+
+#[test]
+fn inventory_python() {
+    if !Command::new("python3-config").arg("--includes").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("Python's development files aren't installed: skipping use python");
+        return;
+    }
+    inventory("python", &[], &[]);
+}
+
+#[test]
+fn inventory_js() {
+    let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
+    let jsc = Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success());
+    if !strips || !jsc {
+        eprintln!("node 22.13+ or JavaScriptCore isn't installed: skipping use js");
+        return;
+    }
+    inventory("js", &[], &[]);
+}
+
+#[test]
+fn inventory_kotlin() {
+    let Some(kotlinc) = local_tool("kotlinc-native", "-version") else {
+        eprintln!("kotlinc-native isn't installed: skipping use kotlin");
+        return;
+    };
+    inventory("kotlin", &[], &[("KOTLINC_NATIVE", &kotlinc)]);
+}
+
+#[test]
+fn inventory_swift() {
+    let Some(swiftc) = local_tool("swiftc", "--version") else {
+        eprintln!("swiftc isn't installed: skipping use swift");
+        return;
+    };
+    inventory("swift", &[], &[("SWIFTC", &swiftc)]);
 }

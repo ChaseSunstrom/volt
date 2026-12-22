@@ -13,8 +13,9 @@ handles or object juggling: bolt asks Python what the module exports, typed by i
 writes Volt that calls it through Python's C API. Python starts the first time it's called.
 
 It needs Python 3.12 or later with its development files (Debian's `python3-dev`): bolt runs
-`python3` (or `$PYTHON`) to read the module and `python3-config` (or `$PYTHON_CONFIG`) for
-`Python.h` and the library.
+`python3` (`python` on Windows, or `$PYTHON`) to read the module and `python3-config` (or
+`$PYTHON_CONFIG`) for `Python.h` and the library, which it asks that python itself for when it has no
+such program (a virtual environment, Windows).
 
 ```volt ignore
 use std::io;
@@ -66,8 +67,8 @@ left out, listed in a comment of the generated declarations:
 
 The `interop/python` package (in the repository) embeds the Python interpreter for calls made by
 hand, to modules known only at run time or whose exceptions the program handles. Its build file asks
-`python3-config` (or `$PYTHON_CONFIG`) for the headers and the library, and bolt passes them to your
-program.
+`python3-config` (or `$PYTHON_CONFIG`; on Windows `python`, or `$PYTHON`) for the headers and the
+library, and bolt passes them to your program.
 
 ```toml
 # bolt.toml

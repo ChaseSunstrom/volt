@@ -62,7 +62,7 @@ pub fn import(r: &Req) -> Result<(), String> {
             .args(["-e", "process.stdout.write(require('module').stripTypeScriptTypes(require('fs').readFileSync(process.argv[1], 'utf8')))"])
             .arg(&edited_file)
             .output()
-            .map_err(|e| format!("use js: can't run {node}: {e} (TypeScript needs node 23.2 or later to strip its types; set $NODE)"))?;
+            .map_err(|e| format!("use js: can't run {node}: {e} (TypeScript needs node 22.13 or later to strip its types; set $NODE to the node to use)"))?;
         if !o.status.success() {
             return Err(format!("use js: node couldn't strip {}'s types (strip-only TypeScript: no parameter properties or namespaces):\n{}", file.display(), String::from_utf8_lossy(&o.stderr)));
         }
@@ -423,7 +423,7 @@ impl P<'_> {
         }
         let r = match self.peek(0)?.clone() {
             T::Num(n) if n.chars().all(|c| c.is_ascii_digit() || c == '.') => Some(format!("{}{}{}", if neg { "-" } else { "" }, n, if n.contains('.') { "" } else { ".0" })),
-            T::Str(s) if !neg && s.chars().all(|c| (' '..='~').contains(&c) && !"\"\\{}`$".contains(c)) => Some(format!("\"{s}\"")),
+            T::Str(s) if !neg => super::volt_text(&s, self.src.as_bytes()[self.toks[self.i].at] == b'`'),
             T::Id(x) if !neg && (x == "true" || x == "false" || x == "null") => Some(x),
             _ => None,
         };
@@ -468,8 +468,8 @@ impl P<'_> {
             let default = if self.is_p(0, '=') {
                 self.i += 1;
                 let at = self.i;
-                let lit = self.literal();
-                // a default that isn't a literal: skip it
+                // (a default that's more than a literal, 2 * 60, isn't given in Volt)
+                let lit = self.literal().filter(|_| self.is_p(0, ',') || self.is_p(0, ')'));
                 self.i = at;
                 self.ty(&[',', ')']);
                 lit
@@ -1895,6 +1895,19 @@ mod tests {
         assert_eq!(g.jt("(a: number, s: string) => Shape", &[]), Some(JT::Fn(vec![JT::Prim("num"), JT::Prim("str")], Box::new(JT::Obj("Shape".into())))));
         assert_eq!(g.jt("(xs: number[]) => void", &[]), None);
         assert_eq!(g.jt("(x?: number) => void", &[]), None);
+    }
+
+    #[test]
+    fn import_js_literals() {
+        // strings in either quotes with their escapes; a template with a value in it isn't one, nor is
+        // a default that's more than a literal
+        let src = "export const A = 'it\\'s \"q\" {}';\nexport const B = \"\\u{1f600}\\ud83d\\ude00 \\x41\\0\\n\";\nexport const C = `é`;\nexport const D = `${A}!`;\nexport const E = '\\ud83d';\nexport function f(a = 2 * 60, b = -1, c = 'x'): void {}\n";
+        let m = parse(src);
+        let consts: Vec<&str> = m.items.iter().filter_map(|i| if let Item::Const(_, _, l) = i { Some(l.as_str()) } else { None }).collect();
+        assert_eq!(consts, [r#""it's \"q\" {}""#, "\"\u{1f600}\u{1f600} A\\x00\\n\"", "\"é\""]);
+        assert_eq!(m.left.len(), 2, "{:?}", m.left);
+        let Some(Item::Func(f)) = m.items.last() else { panic!() };
+        assert_eq!(f.params.iter().map(|p| p.default.as_deref()).collect::<Vec<_>>(), [None, Some("-1.0"), Some("\"x\"")]);
     }
 
     #[test]

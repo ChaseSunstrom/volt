@@ -36,6 +36,12 @@ fun main() {
     } catch (e: math_error) {
         println("error ${if (e.code == math_error.NEGATIVE) "negative" else "?"}")
     }
+    val word = "word ${mathlib_ml_word(ml_word.None).value} ${mathlib_ml_word(ml_word.HUGE).value}"
+    try {
+        mathlib_ml_word(ml_word.self)
+    } catch (e: ml_odd) {
+        println("$word ${if (e.code == ml_odd.`class`) "class" else "?"}")
+    }
     println("greet ${ml_greet("volt")}")
     println("repeat ${ml_repeat("ab", 2)}")
     try {

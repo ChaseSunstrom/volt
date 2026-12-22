@@ -7,7 +7,7 @@
 // OUT/import.flags, what a program using them links, one flag a line. The glue is generated from
 // the other language's own declarations, so nothing there needs marking up for Volt. Nothing is
 // redone while the sources are as they were.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -136,19 +136,110 @@ pub fn save(r: &Req, m: &Made, st: &str) -> Result<(), String> {
     crate::build::write_if_changed(&r.out.join("stamp"), st)
 }
 
-/// a Volt keyword can't be a name: `match` becomes `match_` (and so do the hooks delete and copy,
-/// for a method)
+/// a name as Volt can write it: a letter past ASCII is its code (`größe` is `gr_u00f6_u00dfe`), any
+/// other character a name can't have is `_`, and a Volt keyword gets a `_` after it (`match` is
+/// `match_`; so do the hooks delete and copy, for a method)
 pub fn volt_name(n: &str) -> String {
     const KEYWORDS: &[&str] = &[
         "var", "val", "static", "public", "internal", "attach", "struct", "enum", "fn", "error", "trait", "comptime", "async", "await", "suspend", "resume", "extern", "export",
         "namespace", "use", "as", "this", "move", "copy", "if", "else", "for", "in", "while", "loop", "break", "continue", "return", "match", "default", "try", "catch", "defer",
         "errdefer", "true", "false", "null", "delete", "type",
     ];
+    // (Zig's @"a name", Kotlin's and Swift's `a name`)
+    let n = n.strip_prefix("@\"").and_then(|n| n.strip_suffix('"')).unwrap_or(n).trim_matches('`');
     if KEYWORDS.contains(&n) {
-        format!("{n}_")
-    } else {
-        n.to_string()
+        return format!("{n}_");
     }
+    let mut out = String::new();
+    for c in n.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else if c.is_ascii() {
+            out.push('_');
+        } else {
+            let _ = write!(out, "_u{:04x}", c as u32);
+        }
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) { format!("_{out}") } else { out }
+}
+
+/// a JavaScript or Kotlin string literal's Volt text, of the characters between its quotes (template:
+/// JavaScript's `...`); None when it's a template with a ${...} in it, or names half a character (a
+/// lone surrogate)
+pub fn volt_text(s: &str, template: bool) -> Option<String> {
+    let (mut units, mut c) = (Vec::new(), s.chars().peekable());
+    let put = |units: &mut Vec<u16>, x: char| units.extend(x.encode_utf16(&mut [0; 2]).iter());
+    while let Some(x) = c.next() {
+        if template && x == '$' && c.peek() == Some(&'{') {
+            return None;
+        }
+        if x != '\\' {
+            put(&mut units, x);
+            continue;
+        }
+        let hex = |c: &mut std::iter::Peekable<std::str::Chars>, n: usize| u32::from_str_radix(&c.take(n).collect::<String>(), 16).ok();
+        match c.next()? {
+            'n' => units.push(10),
+            't' => units.push(9),
+            'r' => units.push(13),
+            'b' => units.push(8),
+            'v' => units.push(11),
+            'f' => units.push(12),
+            '0' if !c.peek().is_some_and(char::is_ascii_digit) => units.push(0),
+            'x' => units.push(hex(&mut c, 2)? as u16),
+            'u' if c.peek() == Some(&'{') => {
+                c.next();
+                let code: String = c.by_ref().take_while(|x| *x != '}').collect();
+                put(&mut units, char::from_u32(u32::from_str_radix(&code, 16).ok()?)?);
+            }
+            'u' => units.push(hex(&mut c, 4)? as u16),
+            '\n' => {}
+            x if x.is_ascii_digit() => return None,
+            x => put(&mut units, x),
+        }
+    }
+    let mut out = String::from("\"");
+    for x in String::from_utf16(&units).ok()?.chars() {
+        match x {
+            '"' | '\\' => out.extend(['\\', x]),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            x if x < ' ' || x == '\u{7f}' => out.push_str(&format!("\\x{:02x}", x as u32)),
+            x => out.push(x),
+        }
+    }
+    Some(out + "\"")
+}
+
+/// the Volt names of types known by their full names (geo/Point, a package's; sep is what's between
+/// its parts): the name alone (simple), or with enough of its package's parts before it to be its
+/// own when another has the name (geo_Point; the one in the shortest package keeps it) or it's one
+/// of the glue's own (taken)
+pub fn type_names(fulls: &[&str], sep: char, simple: impl Fn(&str) -> String, taken: &[&str]) -> BTreeMap<String, String> {
+    let mut order = fulls.to_vec();
+    order.sort_by_key(|f| (f.matches(sep).count(), f.to_string()));
+    let mut used: BTreeSet<String> = taken.iter().map(|t| t.to_string()).collect();
+    let mut out = BTreeMap::new();
+    for f in order {
+        let mut name = volt_name(&simple(f));
+        let mut parts = f.rsplit(sep).skip(1);
+        while used.contains(&name) {
+            name = match parts.next() {
+                Some(p) => format!("{}_{name}", volt_name(p)),
+                None => format!("{name}_"),
+            };
+        }
+        used.insert(name.clone());
+        out.insert(f.to_string(), name);
+    }
+    out
+}
+
+/// fails when lang's tool can't be run at all, saying how to get it (before a build of the glue whose
+/// message would be the glue's)
+pub fn runs(lang: &str, tool: &str, arg: &str, get: &str) -> Result<(), String> {
+    std::process::Command::new(tool).arg(arg).output().map(|_| ()).map_err(|e| format!("use {lang}: can't run {tool}: {e} ({get})"))
 }
 
 /// builds an import with the instances of its generics programs asked for (OUT/instances: voltc

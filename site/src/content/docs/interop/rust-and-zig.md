@@ -48,6 +48,11 @@ the language outright (`use zig` and `use go` too). bolt reads `$CARGO` for carg
 the PATH. Each Volt fn has the declaration it calls in a comment above it
 (`// Rust: pub fn mean(xs: &[f64]) -> f64`), which an editor's hover shows; Zig's and Go's do too.
 
+Names are kept, but for those Volt can't write, in every language `use` imports: a Volt keyword gets
+a `_` after it (`move` is `move_`), and a letter past ASCII is its code (`größe` is
+`gr_u00f6_u00dfe`). Two types of one name in two modules stay two types, each in its module's
+namespace.
+
 The API is the crate's as rustdoc sees it: what macros make, the side of each `#[cfg]` that holds
 for the build, each `const`'s value as rustc works it out, and what `pub use` re-exports, by its
 public path (`pub use inner::helper as renamed;` is `renamed`; `pub use extra::*;` brings `extra`'s
@@ -79,7 +84,7 @@ re-exports, or, when rustc can't write that either, the source as written, witho
 | any other `Result<T, E>` | `rust_error!T`; the `Err`'s text (`Display`, else `Debug`) is in `rust_error::ERROR` |
 | a struct whose fields are all `pub` numbers, `bool`s, `char`s, fieldless enums or such structs (and not `#[non_exhaustive]`) | a Volt struct with those fields, passed by value |
 | a type's `std` impls | a method each, the shim calling Rust's: `Display` is `to_string()` (and `{}` prints it), `Debug` `debug_string()`, and for a struct or an enum with data `PartialEq` is `eq` (Volt's `==`), `Ord` `cmp` (an `i32`, as `std::compare` has it) and `Hash` `hash` (a `u64`, so it keys a `std::map`); a method of the type's own of the name wins |
-| any other struct, or an enum with data | an owned handle: deleting it drops the Rust value, `copy` clones it (when it's `Clone`); a method taking `self` (or `self: Box<Self>`, `Rc<Self>`, `Arc<Self>`) empties it, one taking `&Rc<Self>`, `&Arc<Self>`, `Pin<&mut Self>` or `Pin<&Self>` borrows it |
+| any other struct, or an enum with data | an owned handle: deleting it drops the Rust value, `copy` clones it (when it's `Clone`); a method taking `self` (or `self: Box<Self>`, `Rc<Self>`, `Arc<Self>`) empties it, one taking `&Rc<Self>`, `&Arc<Self>`, `Pin<&mut Self>` or `Pin<&Self>` borrows it. A struct's public field `f` is `f()` (text and lists copied, a handle lent) and `set_f(v)`, unless it has methods of those names |
 | a `&mut T`, or a `&T` of a type that isn't `Clone` (an `Option` of one too), as a result | a lent handle: a reference into Rust's value, which deleting doesn't free; giving it away (a by-value call) stops the program. A `Clone` type's `&T` is a clone |
 | `&[T]`, `Vec<T>` of the crate's types, as a result | `std::vec<T>`: of lent handles from a slice, of owned ones from a `Vec`; plain structs and enums copied |
 | `async fn f() -> T`, or a result of `impl Future<Output = T>` | a Volt `async fn f() -> T`: `await` it, or call it to run it to the end; each poll of Rust's future that finds it not done suspends the frame: `await` sleeps until Rust's waker fires (no polling), `resume` returns at once, and `std::exec::run_all` runs several such frames, sleeping while all of them wait. A crate that depends on tokio has its futures polled in a tokio runtime |
@@ -232,7 +237,7 @@ fn main() -> !void {
 | `comptime T: type`, `x: anytype` (and `@TypeOf(x)`), `comptime n: usize` | a generic fn: `<T: type>`, `<T_x: type>`, `<n: usize>` |
 | `pub fn Name(comptime T: type) type { return struct { ... }; }` | a generic struct, `Name<T>`, with its fields and methods |
 | a struct whose fields are all numbers, `bool`s, enums or such structs (a `packed struct` too) | a Volt struct with those fields, passed by value; a field of an odd width (`u3`, `i7`, `u24`) is Volt's own `u3`, `i7`, `u24` |
-| any other struct, or one with a `deinit` | an owned handle: deleting it calls `deinit` (with the allocator when it takes one) and frees it; `copy` copies it when it has no `deinit` |
+| any other struct, or one with a `deinit` | an owned handle: deleting it calls `deinit` (with the allocator when it takes one) and frees it; `copy` copies it when it has no `deinit`. A field `f` is `f()` and, for a number, `set_f(v)`, unless it has methods of those names. A method taking `self` by value empties the handle when the struct has a `deinit`, but for one that only reads (it frees nothing, and gives a number, `bool`, text or plain struct), which borrows it |
 | `union(enum)` | an owned handle (as a struct is), made per variant (`Shape::circle(2.0)`, `Shape::none()`), with `tag()` and `as_circle()` ([more](#unions)) |
 | a bare, `extern` or `packed` union | an owned handle made per field (`Bits::i(7)`), with `i()` reading a field and `set_f(1.5)` making `f` the active field ([more](#unions)) |
 | `opaque {}` | a handle Volt borrows: `*T`, `*const T` and `?*T` results give one and `*T` parameters take one, and Volt never frees it (Zig's functions do; using it after that is the same mistake as in C) |
@@ -322,7 +327,7 @@ a program that links Go this way stops as it starts, for now (Go calling Volt wo
 | `(T, bool)` | `T?` |
 | several results; with an `error` last | a tuple, its elements named as Go names them (`(lo: isize, hi: isize)`); `go_error!(A, B)` |
 | a struct whose fields are all exported numbers, `bool`s, enums or such structs | a Volt struct with those fields, passed by value |
-| any other struct | an owned handle (a cgo `Handle`): Go's collector keeps the value until Volt deletes it. `T::new()` is Go's zero value, `copy` copies it as Go's assignment does, an exported field `F` is `F()` and `set_F(v)`. A `*T` result is a handle to that same value, a `T` one to a copy |
+| any other struct | an owned handle (a cgo `Handle`): Go's collector keeps the value until Volt deletes it. `T::new()` is Go's zero value, `copy` copies it as Go's assignment does, an exported field `F` is `F()` and `set_F(v)`. A `*T` result is a handle to that same value (`is_null()` when it's `nil`), a `T` one to a copy |
 | `*T` of one of the package's structs, as a parameter | `T&` (Go's change to a plain struct comes back) |
 | `*int` and other pointers to numbers | `isize&` in (Go's change comes back); out, a `ptr<isize>` handle with `get()` and `put(v)` |
 | `type T int` with constants of type `T` | a Volt enum with the same values |
@@ -573,7 +578,8 @@ const mathlib = @import("mathlib");
 ```
 
 Both take voltc from `$VOLTC`, else the PATH, and std from `$VOLT_STD`, else voltc's own
-(`volt_build::Package::new(...).std(dir)` names it in Rust). Python and Node projects get the same
+(`volt_build::Package::new(...).std(dir)` names it in Rust). The Volt library is optimized when the
+program is, and built for the machine voltc runs on: a program for another is an error. Python and Node projects get the same
 from pip and npm: see
 [pip install and npm install](/volt/interop/other-languages/#pip-install-and-npm-install). The
 bindings' types are in [They call Volt](/volt/interop/other-languages/#they-call-volt): `Result` for

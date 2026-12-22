@@ -24,6 +24,11 @@ try:
     m.ml_sqrt(-1)
 except m.math_error as e:
     print("error", "negative" if e.code == m.math_error.NEGATIVE else "?")
+word = "word %d %d" % (m.mathlib_ml_word(m.ml_word.None_), m.mathlib_ml_word(m.ml_word.HUGE))
+try:
+    m.mathlib_ml_word(m.ml_word.self)
+except m.ml_odd as e:
+    print(word, "class" if e.code == m.ml_odd.class_ else "?")
 print("greet", m.ml_greet("volt"))
 print("repeat", m.ml_repeat("ab", 2))
 try:

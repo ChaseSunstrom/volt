@@ -335,6 +335,9 @@ first; the other languages' own forms are on their pages or below ([Go](#go),
   itself: Volt's value has its own `close`, so a trait fn `close` is `close_` in Python, Java,
   Kotlin, Dart, Swift, Lua, Ruby and JavaScript (`Close_` in Go), and your own objects implement it
   under that name.
+  An export struct's method does too: `session_close` is `s.close_()`, since `s.close()` frees the
+  session. So does a type the language keeps the name of or the generated file uses (`record_` in
+  C#, `lambda_` in Python, `Error_` in Rust and Go).
 - **Closures given back.** A fn returning `fn(A) -> R` gives a struct of the function, its data and
   what frees it; in C++ a `std::function`, which frees it with its last copy; in Rust a
   `Box<dyn FnMut(A) -> R>`, which frees it when dropped; in Zig a struct with `call` and `deinit()`;

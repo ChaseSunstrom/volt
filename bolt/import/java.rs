@@ -59,7 +59,7 @@ pub fn import(r: &Req) -> Result<(), String> {
         let classes = out.join("classes");
         let _ = std::fs::remove_dir_all(&classes);
         let mut c = Command::new(tool("javac"));
-        c.arg("-parameters").arg("-d").arg(&classes);
+        c.args(["-parameters", "-encoding", "UTF-8", "-d"]).arg(&classes);
         if !paths.is_empty() {
             c.arg("-cp").arg(paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(sep));
         }
@@ -87,21 +87,23 @@ pub fn import(r: &Req) -> Result<(), String> {
     }
 
     let (classes, left) = read(&desc);
-    let volt = generate(&r.alias, &classes, left, &cp, &jni.join("jni.h"));
+    let volt = generate(&r.alias, &classes, left, &cp, &jni.join("jni.h"), &home.join("bin").join("server").join("jvm.dll"));
     let lib = home.join("lib").join("server");
-    let flags = vec![format!("-L{}", lib.display()), format!("-Wl,-rpath,{}", lib.display()), "-ljvm".to_string()];
+    // (Windows has no rpath: the glue loads the JDK's jvm.dll by its path)
+    let flags = if cfg!(windows) { Vec::new() } else { vec![format!("-L{}", lib.display()), format!("-Wl,-rpath,{}", lib.display()), "-ljvm".to_string()] };
     save(r, &Made { volt, flags, deps: files }, &st)
 }
 
 /// the JDK: $JAVA_HOME, else the one whose javac is on PATH
 fn jdk() -> Result<PathBuf, String> {
-    let ok = |h: &Path| h.join("bin").join("javac").is_file() && h.join("include").join("jni.h").is_file();
+    let javac = format!("javac{}", std::env::consts::EXE_SUFFIX);
+    let ok = |h: &Path| h.join("bin").join(&javac).is_file() && h.join("include").join("jni.h").is_file();
     if let Some(h) = std::env::var_os("JAVA_HOME").map(PathBuf::from) {
         return if ok(&h) { Ok(h) } else { Err(format!("use java: $JAVA_HOME ({}) isn't a JDK: it needs bin/javac and include/jni.h", h.display())) };
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
-        .map(|d| d.join("javac"))
+        .map(|d| d.join(&javac))
         .filter(|j| j.is_file())
         .filter_map(|j| super::canonicalize(j).ok()?.parent()?.parent().map(Path::to_path_buf))
         .find(|h| ok(h))
@@ -110,6 +112,10 @@ fn jdk() -> Result<PathBuf, String> {
 
 /// a command's output, or an error saying what went wrong
 fn run(c: &mut Command, what: &str) -> Result<String, String> {
+    // (a C locale has Java read class files' names past ASCII as ?)
+    if cfg!(target_os = "linux") {
+        c.env("LC_ALL", "C.UTF-8");
+    }
     let o = c.output().map_err(|e| format!("use java: can't run {:?}: {e}", c.get_program()))?;
     if !o.status.success() {
         return Err(format!("use java: {what}:\n{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout)));
@@ -258,6 +264,8 @@ public class Describe {
     }
 
     public static void main(String[] a) throws Exception {
+        // (names past ASCII, whatever the system's encoding)
+        System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8"));
         String[] cp = a[0].split(File.pathSeparator);
         URL[] urls = new URL[cp.length];
         for (int i = 0; i < cp.length; i++) {
@@ -398,7 +406,8 @@ fn read(desc: &str) -> (Vec<Class>, Vec<String>) {
     (classes, left)
 }
 
-/// a class's Volt name: geo/Point is Point, geo/Outer$Inner Outer_Inner
+/// a class's Volt name: geo/Point is Point, geo/Outer$Inner Outer_Inner (type_names tells two
+/// packages' Points apart)
 fn volt_class(bin: &str) -> String {
     bin.rsplit('/').next().unwrap_or(bin).replace('$', "_")
 }
@@ -824,21 +833,10 @@ impl Gen<'_> {
 }
 
 /// the Volt side: java_rt, the error type, a struct (or enum) per class with its functions
-fn generate(alias: &str, classes: &[Class], mut left: Vec<String>, cp: &[String], jni_h: &Path) -> String {
-    // two classes with one Volt name: neither is used
-    let mut count: BTreeMap<String, usize> = BTreeMap::new();
-    for c in classes {
-        *count.entry(volt_class(&c.bin)).or_default() += 1;
-    }
-    let mut names = BTreeMap::new();
-    for c in classes {
-        let v = volt_class(&c.bin);
-        if count[&v] > 1 || v == "java_rt" || v == "java_error" || v == "java_object" {
-            left.push(format!("{} (another class is called {v})", c.bin.replace('/', ".")));
-        } else {
-            names.insert(c.bin.clone(), (v, c.kind == "enum"));
-        }
-    }
+fn generate(alias: &str, classes: &[Class], mut left: Vec<String>, cp: &[String], jni_h: &Path, jvm_dll: &Path) -> String {
+    let bins: Vec<&str> = classes.iter().map(|c| c.bin.as_str()).collect();
+    let volt = super::type_names(&bins, '/', volt_class, &["java_rt", "java_error", "java_object"]);
+    let names = classes.iter().map(|c| (c.bin.clone(), (volt[&c.bin].clone(), c.kind == "enum"))).collect();
     let mut g = Gen { alias, names, slots: String::new(), n: 0, left: Vec::new() };
     let mut decls = String::new();
     let mut helpers = String::new();
@@ -914,7 +912,7 @@ fn generate(alias: &str, classes: &[Class], mut left: Vec<String>, cp: &[String]
     left.extend(g.left);
 
     let cps = cp.iter().map(|p| format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>();
-    let mut rt = RUNTIME.replace("{JNI}", &jni_h.display().to_string().replace('\\', "\\\\")).replace("{N}", &cps.len().to_string()).replace("{CP}", &cps.join(", "));
+    let mut rt = RUNTIME.replace("{JNI}", &jni_h.display().to_string().replace('\\', "\\\\")).replace("{N}", &cps.len().to_string()).replace("{CP}", &cps.join(", ")).replace("{JVM}", &jvm_dll.display().to_string().replace('\\', "\\\\"));
     rt.push_str(&kinds());
     rt.push_str(&boxes());
     rt.push_str(COPIES);
@@ -1110,6 +1108,39 @@ const COPIES: &str = r#"    fn box(e: jni::JNIEnv*, x: str&) -> jni::jobject {
 /// java_rt's fixed part: the JVM, references, exceptions, strings, the class loader
 const RUNTIME: &str = r#"    use { "{JNI}" } as jni;
 
+    // JNI's two functions of libjvm: linked, or on Windows (whose programs name no directory to find
+    // a DLL in) from the JDK's jvm.dll by its path
+    extern "C" fn LoadLibraryExW(path: u16*, file: void*, flags: u32) -> void*;
+    extern "C" fn GetProcAddress(lib: void*, name: cstr) -> void*;
+
+    fn jvm_fn(name: cstr) -> void* {
+        var w = wide("{JVM}");
+        w.push(0) catch @panic("out of memory");
+        // (LOAD_WITH_ALTERED_SEARCH_PATH: what it needs is next to it)
+        val lib = LoadLibraryExW(w.items().ptr, null, 8);
+        val f = GetProcAddress(lib, name);
+        if (f == null) {
+            @panic("Java: the JDK's jvm.dll didn't load ({JVM})");
+        }
+        return f;
+    }
+
+    fn jvms(vms: jni::JavaVM**, size: i32, n: i32*) -> i32 {
+        comptime if (@cfg("os", "windows")) {
+            return @cast<extern "C" fn(jni::JavaVM**, i32, i32*) -> i32>(jvm_fn("JNI_GetCreatedJavaVMs"))(vms, size, n);
+        } else {
+            return jni::JNI_GetCreatedJavaVMs(vms, size, n);
+        }
+    }
+
+    fn new_jvm(vm: jni::JavaVM**, envp: void**, args: jni::JavaVMInitArgs*) -> i32 {
+        comptime if (@cfg("os", "windows")) {
+            return @cast<extern "C" fn(jni::JavaVM**, void**, void*) -> i32>(jvm_fn("JNI_CreateJavaVM"))(vm, envp, @cast<void*>(args));
+        } else {
+            return jni::JNI_CreateJavaVM(vm, envp, args);
+        }
+    }
+
     // the process's JVM: the one already running (another use java started it), else a new one
     var jvm: jni::JavaVM* = null;
 
@@ -1117,11 +1148,11 @@ const RUNTIME: &str = r#"    use { "{JNI}" } as jni;
         var envp: void* = null;
         if (jvm == null) {
             var n: i32 = 0;
-            jni::JNI_GetCreatedJavaVMs(&jvm, 1, &n);
+            jvms(&jvm, 1, &n);
             if (n == 0) {
                 jvm = null;
                 var args: jni::JavaVMInitArgs = { version: jni::JNI_VERSION_10, nOptions: 0, options: null, ignoreUnrecognized: 1 };
-                if (jni::JNI_CreateJavaVM(&jvm, &envp, &args) != jni::JNI_OK) {
+                if (new_jvm(&jvm, &envp, &args) != jni::JNI_OK) {
                     @panic("Java: the JVM didn't start");
                 }
                 return @cast<jni::JNIEnv*>(envp);
@@ -1222,20 +1253,50 @@ const RUNTIME: &str = r#"    use { "{JNI}" } as jni;
         }
     }
 
-    fn jstr(e: jni::JNIEnv*, s: str) -> jni::jobject {
-        var n = std::string::from(s);
-        return (fns(e)->NewStringUTF ?? @panic("JNI"))(e, n.c_str());
+    // s as UTF-16, Java's own (JNI's UTF functions take and give a UTF-8 of their own, whose
+    // characters past U+FFFF, and zeros, are other bytes)
+    fn wide(s: str) -> std::vec<u16> {
+        var out: std::vec<u16> = {};
+        var i: usize = 0;
+        while (i < s.len) {
+            val c = s.char_at(i) ?? (0xFFFD, 1);
+            i += c.1;
+            if (c.0 >= 0x10000) {
+                out.push(@cast<u16>(0xD800 | ((c.0 - 0x10000) >> 10))) catch @panic("out of memory");
+                out.push(@cast<u16>(0xDC00 | ((c.0 - 0x10000) & 0x3FF))) catch @panic("out of memory");
+            } else {
+                out.push(@cast<u16>(c.0)) catch @panic("out of memory");
+            }
+        }
+        return out;
     }
 
+    fn jstr(e: jni::JNIEnv*, s: str) -> jni::jobject {
+        val w = wide(s);
+        return (fns(e)->NewString ?? @panic("JNI"))(e, w.items().ptr, @cast<i32>(w.len));
+    }
+
+    // a String's text as UTF-8 (half of a surrogate pair on its own is U+FFFD)
     fn take_str(e: jni::JNIEnv*, s: jni::jobject) -> std::string {
+        var out = std::string::from("");
         if (s == null) {
-            return std::string::from("");
+            return out;
         }
         val t = fns(e);
-        val chars = (t->GetStringUTFChars ?? @panic("JNI"))(e, s, null) ?? return std::string::from("");
-        val n = (t->GetStringUTFLength ?? @panic("JNI"))(e, s);
-        val out = std::string::from(@cast<str>(@slice(@cast<u8*>(chars), @cast<usize>(n))));
-        (t->ReleaseStringUTFChars ?? @panic("JNI"))(e, s, chars);
+        val n = @cast<usize>((t->GetStringLength ?? @panic("JNI"))(e, s));
+        val p = (t->GetStringChars ?? @panic("JNI"))(e, s, null) ?? return out;
+        val w = @slice(@cast<u16*>(p), n);
+        var i: usize = 0;
+        while (i < n) {
+            var c = @cast<u32>(w[i]);
+            i += 1;
+            if (c >= 0xD800 && c < 0xDC00 && i < n && w[i] >= 0xDC00 && w[i] < 0xE000) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (@cast<u32>(w[i]) - 0xDC00);
+                i += 1;
+            }
+            out.push_char(c);
+        }
+        (t->ReleaseStringChars ?? @panic("JNI"))(e, s, p);
         return out;
     }
 

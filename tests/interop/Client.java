@@ -34,6 +34,12 @@ public class Client {
         } catch (mathlib.math_error e) {
             System.out.println("error " + (e.code == mathlib.math_error.NEGATIVE ? "negative" : "?"));
         }
+        String word = "word " + mathlib.mathlib_ml_word(mathlib.ml_word.None).value + " " + mathlib.mathlib_ml_word(mathlib.ml_word.HUGE).value;
+        try {
+            mathlib.mathlib_ml_word(mathlib.ml_word.self);
+        } catch (mathlib.ml_odd e) {
+            System.out.println(word + " " + (e.code == mathlib.ml_odd.class_ ? "class" : "?"));
+        }
         System.out.println("greet " + mathlib.ml_greet("volt"));
         System.out.println("repeat " + mathlib.ml_repeat("ab", 2));
         try {

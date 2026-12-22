@@ -51,7 +51,7 @@ pub fn import(r: &Req) -> Result<(), String> {
     let holds = probe_ifs(&swiftc, &conds, &r.out);
     let mut p = Parser::default();
     for t in &texts {
-        p.decls(&lex(&resolve_ifs(t, &holds)), None, false);
+        p.decls(&tokens(&resolve_ifs(t, &holds)), None, false);
     }
     let (model, swift) = p.finish();
     let (shim, volt) = Gen::new(&model, &r.alias, &swift).write(if files.len() == 1 { "the file" } else { "the files" });
@@ -234,8 +234,8 @@ impl Parser {
                 continue;
             }
             if rename.contains(&i) {
-                let n = self.info(&s).map(|c| format!("{}_{}", c.swift, c.labels.join("_"))).unwrap_or_default();
-                if !spellable(&n) || !self.taken.insert((owner.to_string(), n.clone())) {
+                let n = self.info(&s).map(|c| format!("{}_{}", c.swift, c.labels.join("_")).replace('`', "")).unwrap_or_default();
+                if !self.taken.insert((owner.to_string(), n.clone())) {
                     self.m.left_out.push(format!("{who} (an overload whose labels make a name already taken)"));
                     continue;
                 }
@@ -449,10 +449,6 @@ impl Parser {
             Some(o) => format!("{o}.{}", s.name),
             None => s.name.clone(),
         };
-        if !spellable(&s.name) {
-            self.m.left_out.push(format!("{who} (its name isn't one Volt can spell)"));
-            return;
-        }
         if owner.is_some() && (s.name == "drop" || s.name == "clone") {
             self.m.left_out.push(format!("{who} (the glue's own name for the handle)"));
             return;
@@ -497,7 +493,7 @@ impl Parser {
                 [n] => (n.to_string(), n.to_string()),
                 _ => ("_".to_string(), String::new()),
             };
-            let pname = if name.is_empty() || name == "_" || !spellable(&name) { format!("a{n}") } else { name };
+            let pname = if name.is_empty() || name == "_" { format!("a{n}") } else { name };
             // its type, up to a default value
             // (a variadic Int... isn't a type parse_ty knows)
             let mut c = Cur { t: &p[colon + 1..], i: 0 };
@@ -670,8 +666,8 @@ impl Parser {
             self.m.left_out.push(format!("{name} ({why})"));
             return;
         }
-        if !spellable(&name) {
-            self.m.left_out.push(format!("{name} (its name isn't one Volt can spell)"));
+        if name.contains('`') {
+            self.m.left_out.push(format!("{name} (a type named in backticks)"));
             return;
         }
         match kw {
@@ -787,14 +783,18 @@ impl Parser {
         let lit = literal(tt, value);
         let ty = if tt.is_empty() { lit.as_ref().map(|l| l.0.clone()) } else { parse_ty(tt, owner) };
         let Some(o) = owner else {
-            if is_let && !m.private && spellable(&name) {
-                if let Some((t, text)) = lit {
+            if m.private {
+                return;
+            }
+            match lit.filter(|_| is_let) {
+                Some((t, text)) => {
                     let vt = match t {
                         Ty::Prim(p) => p.to_string(),
                         _ => "str".to_string(),
                     };
                     self.m.consts.push((Vec::new(), name, vt, text));
                 }
+                None => self.m.left_out.push(format!("{name} (a top-level {})", if is_let { "let that isn't a literal" } else { "var" })),
             }
             return;
         };
@@ -802,6 +802,7 @@ impl Parser {
             return;
         }
         let Some(&at) = self.at.get(o) else { return };
+        let stored_ty = ty.clone();
         let is_class = self.classes.contains(o);
         if !computed && !ext && !self.m.types[at].is_enum {
             // a stored property; a let with a value isn't in the memberwise init
@@ -818,9 +819,16 @@ impl Parser {
             }
             self.stored.entry(o.to_string()).or_default().push((name.clone(), ty.clone(), has_value, is_let, m.private));
             if let Some(fields) = &mut self.m.types[at].fields {
-                fields.push((name.clone(), !m.private && spellable(&name), ty.clone()));
+                fields.push((name.clone(), !m.private, ty.clone()));
             }
             if !is_class {
+                // (read as a class's is when the struct turns out a handle; a plain one has the
+                // field itself)
+                if !m.private {
+                    let s = Sig { name: name.clone(), recv: Recv::Ref, params: Vec::new(), ret: stored_ty, skip: m.barred, src: String::new(), generics: Vec::new(), thread_bounds: Vec::new(), call: Some(self.calls.len().to_string()) };
+                    self.calls.push(CallInfo { swift: name, prop: true, owner: o.to_string(), own_main: m.main || self.scope_main, nonisolated: m.nonisolated || self.scope_nonisolated, ..CallInfo::default() });
+                    self.m.fields.entry(o.to_string()).or_default().push(s);
+                }
                 return;
             }
         }
@@ -841,10 +849,8 @@ impl Parser {
             let Some(n) = c.id() else { break };
             let next = self.m.types[at].variants.as_ref().map_or(0, |vs| vs.last().map_or(0, |l| l.1 + 1));
             let mut value = next;
-            if c.is("(") || !spellable(&n) {
-                if c.is("(") {
-                    c.skip_group();
-                }
+            if c.is("(") {
+                c.skip_group();
                 self.m.types[at].variants = None;
             }
             if c.eat("=") {
@@ -1011,9 +1017,10 @@ fn resolve_lines(lines: &[&str], i: &mut usize, holds: &BTreeMap<String, bool>, 
     }
 }
 
-/// whether a Swift name is one Volt can spell (ASCII letters, digits and _)
-fn spellable(n: &str) -> bool {
-    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !n.as_bytes()[0].is_ascii_digit()
+/// Swift's source as tokens, without the `;` between two declarations on a line: like a new line,
+/// what comes next says where one ends
+fn tokens(src: &str) -> Vec<Tok> {
+    lex(src).into_iter().filter(|t| !matches!(t, Tok::P(p) if p == ";")).collect()
 }
 
 /// Swift's source with each string bolt's lexer can't read whole made one it can: a multi-line
@@ -1696,6 +1703,7 @@ func __voltMainAsyncThrows<T>(_ what: String, _ f: @escaping @MainActor () async
 
 #[cfg(test)]
 mod tests {
+    use super::super::volt_name;
     use super::*;
 
     /// the call info of TYPE.NAME ("" for a top-level fn)
@@ -1770,7 +1778,7 @@ protocol Drawable { func draw() }
 extension Point { func dot(_ o: Point) -> Double { x * o.x + y * o.y } }
 "#;
         let mut p = Parser::default();
-        p.decls(&lex(src), None, false);
+        p.decls(&tokens(src), None, false);
         let (m, sw) = p.finish();
         let types: Vec<&str> = m.types.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(types, ["Point", "Counter", "Color", "Shape", "ParseError"]);
@@ -1793,7 +1801,7 @@ extension Point { func dot(_ o: Point) -> Double { x * o.x + y * o.y } }
         assert_eq!(fns, [("parse", Some(Ty::Res(Box::new(Ty::Prim("isize"))))), ("add", Some(Ty::Prim("isize"))), ("add", Some(Ty::Prim("f64"))), ("pick", Some(Ty::Named("T".into())))], "add's overloads, both");
         assert_eq!(m.fns[3].1.skip, Some("it's generic"));
         assert_eq!(m.consts, [(vec![], "LIMIT".to_string(), "isize".to_string(), "10".to_string()), (vec![], "NAME".to_string(), "str".to_string(), "\"geom\"".to_string())]);
-        assert_eq!(m.left_out, ["Drawable (a protocol)"]);
+        assert_eq!(m.left_out, ["GREETING (a top-level let that isn't a literal)", "Drawable (a protocol)"]);
     }
 
     #[test]
@@ -1828,7 +1836,7 @@ func after() {}
         p.decls(&lex(&plain_strings(src)), None, false);
         let (m, _) = p.finish();
         let consts: Vec<(&str, &str, &str)> = m.consts.iter().map(|c| (c.1.as_str(), c.2.as_str(), c.3.as_str())).collect();
-        assert_eq!(consts, [("BIG", "f64", "1000.0")]);
+        assert_eq!(consts, [("π", "f64", "3.14"), ("BIG", "f64", "1000.0")]);
         let fields = |t: &str| m.types.iter().find(|x| x.name == t).and_then(|x| x.fields.clone()).unwrap_or_default().into_iter().map(|f| f.0).collect::<Vec<_>>();
         assert_eq!(fields("Pair"), ["x", "y", "n"]);
         let methods = |t: &str| m.methods.get(t).map(|v| v.iter().map(|s| (s.name.clone(), s.skip)).collect::<Vec<_>>()).unwrap_or_default();
@@ -1845,11 +1853,25 @@ func after() {}
         assert!(m.left_out.iter().any(|l| l.contains("#if DEBUG")), "{:?}", m.left_out);
     }
 
+    /// two declarations on a line, and names in backticks or in letters past ASCII
+    #[test]
+    fn import_swift_names() {
+        let src = "struct Pt { var x: Int32; var y: Int32 }\nlet a = 1; let b = \"two\"\nfunc `match`(`in` k: Int) -> Int { k }\nfunc größe() -> Int { 1 }\nenum Kind { case `default`, open }\n";
+        let mut p = Parser::default();
+        p.decls(&tokens(src), None, false);
+        let (m, _) = p.finish();
+        assert_eq!(m.types[0].fields, Some(vec![("x".into(), true, Some(Ty::Prim("i32"))), ("y".into(), true, Some(Ty::Prim("i32")))]));
+        assert_eq!(m.consts.iter().map(|c| format!("{} {}", c.1, c.3)).collect::<Vec<_>>(), ["a 1", "b \"two\""]);
+        assert_eq!(m.fns.iter().map(|f| volt_name(&f.1.name)).collect::<Vec<_>>(), ["match_", "gr_u00f6_u00dfe"]);
+        assert_eq!(m.types[1].variants, Some(vec![("`default`".into(), 0), ("open".into(), 1)]));
+        assert!(m.left_out.is_empty(), "{:?}", m.left_out);
+    }
+
     #[test]
     fn import_swift_overloads_actors() {
         let src = "func move(by k: Int) -> Int { k }\nfunc move(to k: Int) -> Int { k }\nfunc move(_ x: Double) -> Double { x }\nfunc f() -> Int { 1 }\nfunc f() -> String { \"\" }\nactor Tally {\n    var n = 0\n    func add(_ k: Int) -> Int { n += k; return n }\n    nonisolated func name() -> String { \"t\" }\n    static func make() -> Int { 1 }\n}\n@MainActor final class Screen {\n    func draw() -> Int { 1 }\n    nonisolated func id() -> Int { 2 }\n}\n@MainActor func later() async throws -> Int { 1 }\nstruct G {\n    var x = 1\n    var slow: Int { get async throws { 1 } }\n    mutating func bump() async {}\n}\n@globalActor actor BackgroundActor { static let shared = BackgroundActor() }\n@BackgroundActor func elsewhere() {}\nstruct Pt2 {\n    var x = 1\n    func f(_ v: Int) -> Int { v }\n    func f(_ v: Double) -> Double { v }\n    func g(a: Int) -> Int { a }\n    func g(b: Int) -> Int { b }\n}\nextension Late { func hi() -> Int { 1 } }\nactor Late {}\n@MainActor extension Plain { func m() -> Int { 1 } }\nstruct Plain { var y = 2 }\n@MainActor class Base {}\nclass Sub: Base { func s() -> Int { 1 } }\n@MainActor struct MP { var x: Double }\nactor Cache: Sendable { var n = 0 }\n";
         let mut p = Parser::default();
-        p.decls(&lex(src), None, false);
+        p.decls(&tokens(src), None, false);
         let (m, sw) = p.finish();
         let fns: Vec<&str> = m.fns.iter().map(|(_, s)| s.name.as_str()).collect();
         assert_eq!(fns, ["move_by", "move_to", "move", "f", "later", "elsewhere"], "labels name the overloads Volt can't tell apart");

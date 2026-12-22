@@ -39,6 +39,8 @@ fn main() {
     println!("sqrt {} 1", ml_sqrt(9.0).unwrap());
     let e = ml_sqrt(-1.0).unwrap_err();
     println!("error {}", if e.code == math_error::NEGATIVE { "negative" } else { "?" });
+    let word = |w| mathlib_ml_word(w).map(|w| w as i64);
+    println!("word {} {} {}", word(ml_word::None).unwrap(), word(ml_word::HUGE).unwrap(), word(ml_word::self_).unwrap_err().name());
     println!("greet {}", ml_greet("volt"));
     println!("repeat {}", ml_repeat("ab", 2).unwrap());
     println!("repeat {}", ml_repeat("ab", -1).unwrap_err().name().to_lowercase());

@@ -1,0 +1,161 @@
+// names: a package whose types, methods, fields and comments are named like what other languages
+// keep, or have already (tests/interop.rs, bindings_names): its bindings have to compile in each
+use std::string;
+
+// types named like keywords
+public enum lambda: u8 { off, on }
+public struct event { at: i64; kind: lambda; }
+public struct range { lo: i32; hi: i32; }
+public struct record { name: str; id: u32; }
+public struct union_ { x: i32; }
+public struct package { size: u64; }
+public struct interface { n: i32; }
+public struct function { n: i32; }
+public struct end { n: i32; }
+public struct def { n: i32; }
+public struct map { n: i32; }
+public struct box { n: i32; }
+public struct text { n: i32; }
+// and like types the bindings use themselves
+public struct Array { n: i32; }
+public struct List { n: i32; }
+public struct Error { n: i32; }
+public struct Result { n: i32; }
+public struct Option { n: i32; }
+public struct Vec { n: i32; }
+public struct Pointer { n: i32; }
+public struct String { n: i32; }
+public struct Int { n: i32; }
+public struct Long { n: i32; }
+public error Exception { lost, None, init, self, name, test, Unknown }
+// a field named like its struct, or like another
+public struct size { size: u64; range: range; }
+
+public trait object {
+    fn type(this, x: i32) -> i32;
+    fn size(this) -> u64;
+}
+
+struct seven {
+    n: i32;
+}
+
+attach object -> seven {
+    fn type(this, x: i32) -> i32 {
+        return x + this.n;
+    }
+    fn size(this) -> u64 {
+        return 7;
+    }
+}
+
+// an export struct, with the methods a class has in one language or another
+export struct session { text: std::string; count: i32; }
+export struct token { n: i32; }
+export struct client { name: std::string; }
+
+// how many of the sessions made aren't freed
+var live_count: i32 = 0;
+attach fn delete(this: session&) -> void { live_count -= 1; }
+export fn names_live() -> i32 { return live_count; }
+
+export fn session_new(text: str) -> session {
+    live_count += 1;
+    return { text: std::string::from(text), count: 0 };
+}
+// (a method of a type's name, giving that type)
+export fn session_token(s: session&) -> token { return { n: s.count }; }
+export fn session_client(s: session&) -> client { return { name: copy s.text }; }
+export fn client_session(c: client&) -> session { return session_new(c.name.as_str()); }
+export fn session_from(n: i32) -> session {
+    live_count += 1;
+    return { text: std::string::from("from"), count: n };
+}
+export fn session_close(s: session&) -> i32 { s.count += 1; return s.count; }
+export fn session_session(s: session&) -> i32 { return s.count + 1; }
+export fn session_wait(s: session&) -> i32 { return s.count + 2; }
+export fn session_in(s: session&, x: i32) -> bool { return s.count == x; }
+export fn session_self(s: session&) -> i32 { return s.count + 3; }
+export fn session_toString(s: session&) -> str { return s.text.as_str(); }
+export fn session_hashCode(s: session&) -> i32 { return 7; }
+export fn session_equals(s: session&, o: session&) -> bool { return s.count == o.count; }
+export fn session_finalize(s: session&) -> i32 { return s.count + 4; }
+export fn session_dispose(s: session&) -> i32 { return s.count + 5; }
+export fn session_constructor(s: session&) -> i32 { return s.count + 7; }
+export fn session_runtimeType(s: session&) -> i32 { return s.count + 8; }
+export fn session_getClass(s: session&) -> i32 { return s.count + 9; }
+export fn session_init(s: session&) -> i32 { return s.count + 10; }
+export fn session_deinit(s: session&) -> i32 { return s.count + 11; }
+export fn session_drop(s: session&) -> i32 { return s.count + 12; }
+export fn session_release(s: session&) -> i32 { return s.count + 13; }
+export fn session_handle(s: session&) -> i32 { return s.count + 14; }
+export fn session_from_raw(s: session&) -> i32 { return s.count + 15; }
+export fn session_get(s: session&) -> i32 { return s.count + 16; }
+
+// a comment that ends one, or starts one: */ /* and "quotes" """three""" 'one' \u0041 \users {@code}
+// <b> & ${x} #{y} %d ]] --[[ on two lines, naïve
+export fn names_event(e: event) -> event { return e; }
+export fn names_range(r: range) -> i32 { return r.hi - r.lo; }
+export fn names_ranges(rs: range[..]) -> i32 {
+    var t = 0;
+    for (r) in rs {
+        t += r.hi - r.lo;
+    }
+    return t;
+}
+export fn names_record(r: record) -> u32 { return r.id + @cast<u32>(r.name.len); }
+export fn names_lambda(x: lambda?) -> lambda? { return x; }
+export fn names_union(x: union_) -> union_ { return x; }
+export fn names_package(x: package) -> package { return x; }
+export fn names_interface(x: interface) -> interface { return x; }
+export fn names_function(x: function) -> function { return x; }
+export fn names_end(x: end) -> end { return x; }
+export fn names_def(x: def) -> def { return x; }
+export fn names_map(x: map) -> map { return x; }
+export fn names_box(x: box) -> box { return x; }
+export fn names_text(x: text) -> text { return x; }
+export fn names_Array(x: Array) -> Array { return x; }
+export fn names_List(x: List) -> List { return x; }
+export fn names_Error(x: Error) -> Error { return x; }
+export fn names_Result(x: Result) -> Result { return x; }
+export fn names_Option(x: Option) -> Option { return x; }
+export fn names_Vec(x: Vec) -> Vec { return x; }
+export fn names_Pointer(x: Pointer) -> Pointer { return x; }
+export fn names_String(x: String) -> String { return x; }
+export fn names_Int(x: Int) -> Int { return x; }
+export fn names_Long(x: Long) -> Long { return x; }
+export fn names_size(x: size) -> size { return x; }
+export fn names_object(o: object&) -> i32 { return o.type(1) + @cast<i32>(o.size()); }
+export fn names_seven() -> object {
+    val s: seven = { n: 7 };
+    var o: object = move s;
+    return move o;
+}
+export fn names_fail(x: i32) -> Exception!i32 {
+    if (x == 0) {
+        return Exception::lost;
+    }
+    if (x == 1) {
+        return Exception::None;
+    }
+    return x;
+}
+export fn names_say(x: str) -> std::string { return std::string::from(x); }
+export fn names_list(xs: i32[..]) -> std::vec<i32> {
+    var v: std::vec<i32> = {};
+    for (x) in xs {
+        v.push(x) catch @panic("out of memory");
+    }
+    return v;
+}
+export fn names_each(f: fn(event, str) -> lambda) -> lambda { return f({ at: 1, kind: lambda::on }, "é"); }
+// parameters and types of one name, and functions named like what the wrappers call
+export fn names_params(range: range, event: event, size: size, lambda: lambda, record: record, session: session&) -> range {
+    if (lambda == lambda::on && record.id == 1 && session.count == 0 && event.at == 0) {
+        return size.range;
+    }
+    return range;
+}
+export fn len(x: str) -> usize { return x.len; }
+export fn print(x: i32) -> i32 { return x + 1; }
+export fn enumerate(x: i32) -> i32 { return x + 2; }
