@@ -8,6 +8,9 @@
 // expect: volt 1 9
 // expect: 13 1
 // expect: 2031
+// expect: true 17 15 row 2
+// expect: true 36 true
+// expect: kept
 use std::io;
 use std::string;
 use { "odd" } as odd;
@@ -50,4 +53,13 @@ fn main() -> !void {
     std::println("{} {}", p.size(), p.flag());
     val pawn_at: pawn = { at: 0 };
     std::println("{}", odd::play(&pawn_at));
+    val row = odd::row();
+    std::println("{} {} {} {} {}", row.has(16), row.top() ?? 0, row.first(), row.name(), row.count(|| (x: i32&) -> bool {
+        return *x > 15;
+    }));
+    var n: i32 = 18;
+    odd::double(&n);
+    std::println("{} {} {}", odd::starts("volt", 'v'), n, odd::odd(3));
+    val kept = odd::Boxed<odd::Tag>::new(odd::tag());
+    std::println("{}", kept.value().text());
 }

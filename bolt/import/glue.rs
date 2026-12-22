@@ -79,6 +79,9 @@ pub enum Ty {
     Map(Box<Ty>, Box<Ty>),
     /// a set (Rust's HashSet and BTreeSet): a Volt std::set<T>, copied each way
     Set(Box<Ty>),
+    /// a number, char or String behind a reference (Rust's &i32, &String): the value itself in Volt,
+    /// which the shim lends going in and reads through coming out
+    Lent(Box<Ty>),
     /// a boxed value (Rust's Box<T> of a type that isn't a trait): the T itself, which the shim
     /// boxes going in and unboxes coming out
     Boxed(Box<Ty>),
@@ -736,7 +739,7 @@ impl<'a> Gen<'a> {
         };
         match t {
             // the boxed value itself (the other side boxes it)
-            Ty::Boxed(x) | Ty::Shared(x, _) => return self.volt_param_at(name, x, &a, i),
+            Ty::Boxed(x) | Ty::Shared(x, _) | Ty::Lent(x) => return self.volt_param_at(name, x, &a, i),
             Ty::Cow(x) => return self.volt_param_at(name, x, &a, i),
             // a map or set the call may change (Rust's &mut HashMap): passed as a lent one is, its
             // keys and values (elements) coming back in out lists that replace Volt's when the call
@@ -1087,7 +1090,11 @@ impl<'a> Gen<'a> {
         let ns = self.shim_ns();
         Some(match t {
             // the boxed value itself (the other side unboxes it)
-            Ty::Boxed(x) | Ty::Shared(x, _) => return self.volt_out(x, o),
+            Ty::Boxed(x) | Ty::Shared(x, _) | Ty::Lent(x) => return self.volt_out(x, o),
+            Ty::Opt(x) if matches!(**x, Ty::Lent(_)) => {
+                let Ty::Lent(x) = &**x else { return None };
+                return self.volt_out(&Ty::Opt(x.clone()), o);
+            }
             // (a reference to a Vec: as a slice of it)
             Ty::Ref(l, false) if matches!(**l, Ty::Vec(_)) => {
                 let Ty::Vec(e) = &**l else { return None };

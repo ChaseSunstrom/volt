@@ -16,6 +16,10 @@ impl Tag {
     }
 }
 
+pub fn tag() -> Tag {
+    Tag { text: "kept".into(), id: 19 }
+}
+
 /// Not Clone either, but plain: Volt copies it field by field.
 #[derive(Debug, PartialEq)]
 pub struct Spot {
@@ -118,4 +122,61 @@ pub trait Piece {
 
 pub fn play(p: &dyn Piece) -> i32 {
     p.r#move(2) * 100 + p.r#match(3)
+}
+
+/// References to numbers, chars and Strings, which aren't the values themselves.
+pub struct Row {
+    ints: Vec<i32>,
+    name: String,
+}
+
+pub fn row() -> Row {
+    Row { ints: vec![15, 17, 16], name: "row".into() }
+}
+
+impl Row {
+    pub fn has(&self, x: &i32) -> bool {
+        self.ints.contains(x)
+    }
+
+    pub fn top(&self) -> Option<&i32> {
+        self.ints.iter().max()
+    }
+
+    pub fn first(&self) -> &i32 {
+        &self.ints[0]
+    }
+
+    pub fn name(&self) -> &String {
+        &self.name
+    }
+
+    pub fn count(&self, f: impl Fn(&i32) -> bool) -> i32 {
+        self.ints.iter().filter(|x| f(x)).count() as i32
+    }
+}
+
+pub fn starts(word: &String, c: &char) -> bool {
+    word.starts_with(*c)
+}
+
+pub fn double(x: &mut i32) {
+    *x *= 2;
+}
+
+/// Named as the crate (and the import) is.
+pub fn odd(x: i32) -> bool {
+    x % 2 != 0
+}
+
+/// Its instances can be copied when T can.
+#[derive(Clone)]
+pub struct Boxed<T> {
+    pub value: T,
+}
+
+impl<T> Boxed<T> {
+    pub fn new(value: T) -> Self {
+        Boxed { value }
+    }
 }

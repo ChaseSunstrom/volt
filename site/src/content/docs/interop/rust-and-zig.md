@@ -69,6 +69,7 @@ re-exports, or, when rustc can't write that either, the source as written, witho
 | `impl T { pub fn m(&self) }` | `attach fn m(this: T&)`; without `self`, `T::f(...)` (so `T::new(...)`) |
 | `i8`…`u64`, `isize`, `usize`, `f32`, `f64`, `bool` | the same; `char` is `u32` |
 | `&str`, `String` | `str` in, `std::string` out (a copy) |
+| `&i32` and the like, `&char`, `&String` | the value itself, in and out (an `Option<&i32>` result is `i32?`); `&mut i32` is `i32&` |
 | `Cow<str>`, `Cow<[T]>` of a number | `str`, `T[..]` in (Rust gets it borrowed); `std::string`, `std::vec<T>` out (a copy) |
 | `&[T]`, `&mut [T]`, `Vec<T>`, `&Vec<T>` | `T[..]` in (a `&Vec<T>` gets a `Vec` made for the call), `std::vec<T>` out; `&[&str]`, `Vec<String>`: `str[..]`, `std::vec<std::string>` |
 | `&mut Vec<T>` of a number | `std::vec<T>&` (`geom::push_evens(&pv, 3)`): Rust gets a `Vec` of its items, and the `Vec`'s items replace them when the call ends (a panic leaves Volt's as it was); of anything else it's left out |

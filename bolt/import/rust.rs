@@ -290,6 +290,8 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
             d.generic = false;
             d.params.clear();
             d.rust_name = Some(format!("{}<{}>", raw(name), rust.join(", ")));
+            // (a derived Clone asks it of T too)
+            d.clone = d.clone && subst.values().all(|t| cloneable(t, m));
             d.fields = d.fields.map(|fs| fs.into_iter().map(|(n, p, t)| (n, p, t.map(|t| substitute(&t, &subst)))).collect());
             subst.insert(format!("type {}", gt.name), Ty::Named(inst.clone()));
             let put = |mut s: Sig| {
@@ -375,6 +377,30 @@ fn instances(m: &mut Model, lines: &[String], alias: &str, lib: &str, skip: &BTr
         }
     }
     made
+}
+
+/// a lent number as a closure or a Volt type's method takes it: by reference (none: a char or a
+/// String, which Volt has nothing to refer to)
+fn number_ref(t: Ty) -> Option<Ty> {
+    match t {
+        Ty::Lent(x) if matches!(*x, Ty::Prim(_)) => Some(Ty::Ref(x, false)),
+        Ty::Lent(_) => None,
+        t => Some(t),
+    }
+}
+
+/// is t Clone, as far as its own types say?
+fn cloneable(t: &Ty, m: &Model) -> bool {
+    match t {
+        Ty::Named(n) => m.types.iter().find(|t| t.name == *n).is_none_or(|t| t.clone),
+        Ty::Opt(x) | Ty::Vec(x) | Ty::Array(x, _) | Ty::Boxed(x) => cloneable(x, m),
+        _ => true,
+    }
+}
+
+/// a path's first type argument (Option<T>'s T)
+fn first_arg(t: &Json) -> Option<&Json> {
+    t.get("resolved_path")?.get("args")?.get("angle_bracketed")?.get("args")?.arr().first()?.get("type")
 }
 
 /// &Vec<T> or &mut Vec<T> (both readers): a borrowed Vec the shim makes from Volt's T[..] (a slice,
@@ -1024,7 +1050,7 @@ impl<'a> Doc<'a> {
             // a pattern (a tuple, _) is no name
             let named = !pname.is_empty() && pname != "_" && pname.chars().all(|c| c.is_alphanumeric() || c == '_');
             let pname = if named { pname.to_string() } else { format!("a{n}") };
-            let mut ty = self.ty(pt);
+            let mut ty = self.lent(pt).or_else(|| self.ty(pt));
             if ty.is_none() && pt.get("impl_trait").is_some() {
                 // (each call's argument type, rustc checking the bound; the shim's call leaves it
                 // to inference, as Rust names no impl Trait argument)
@@ -1036,7 +1062,13 @@ impl<'a> Doc<'a> {
         }
         s.ret = match sig.get("output") {
             None | Some(Json::Null) => Some(Ty::Unit),
-            Some(t) => self.ty(t),
+            // (Option<&i32> and Result<&i32, E> too)
+            Some(t) => self.lent(t).or_else(|| match (self.ty(t)?, first_arg(t).and_then(|a| self.lent(a))) {
+                (Ty::Opt(_), Some(x @ Ty::Lent(_))) => Some(Ty::Opt(Box::new(x))),
+                (Ty::Res(_), Some(x @ Ty::Lent(_))) => Some(Ty::Res(Box::new(x))),
+                (Ty::Fails(_, e), Some(x @ Ty::Lent(_))) => Some(Ty::Fails(Box::new(x), e)),
+                (t, _) => Some(t),
+            }),
         };
         // an async fn's result comes from a future
         if is_async {
@@ -1069,15 +1101,30 @@ impl<'a> Doc<'a> {
             let pa = tr.get("args").and_then(|a| a.get("parenthesized"))?;
             let mut ps = Vec::new();
             for i in pa.get("inputs").map_or(&[][..], Json::arr) {
-                ps.push(self.ty(i)?);
+                ps.push(match self.lent(i) {
+                    Some(t) => number_ref(t)?,
+                    None => self.ty(i)?,
+                });
             }
             let r = match pa.get("output") {
                 None | Some(Json::Null) => Ty::Unit,
+                Some(o) if self.lent(o).is_some() => return None,
                 Some(o) => self.ty(o)?,
             };
             return Some(Ty::Fn(ps, Box::new(r), pass, kind == "FnOnce"));
         }
         None
+    }
+
+    /// a &i32, &char or &String (and a &mut i32), when t is one
+    fn lent(&self, t: &Json) -> Option<Ty> {
+        let r = t.get("borrowed_ref")?;
+        let mutable = r.get("is_mutable").and_then(Json::bool) == Some(true);
+        match self.ty(r.get("type")?)? {
+            x @ Ty::Prim(_) if mutable => Some(Ty::Ref(Box::new(x), true)),
+            x @ (Ty::Prim(_) | Ty::Char | Ty::String) if !mutable => Some(Ty::Lent(Box::new(x))),
+            _ => None,
+        }
     }
 
     /// the crate's trait a bound list names, when that's all it asks (Send, Sync and Sized aside)
@@ -1138,6 +1185,12 @@ impl<'a> Doc<'a> {
             let mname = it.get("name").and_then(Json::str).unwrap_or("_");
             if let Some(f) = inner.get("function") {
                 let mut s = self.sig(it, f, mname);
+                // (a Volt type's method, which Rust calls: &i32 is an i32&, as a closure's is)
+                for (_, t) in &mut s.params {
+                    if let Some(Ty::Lent(_)) = t {
+                        *t = t.take().and_then(number_ref);
+                    }
+                }
                 s.call = Some(format!("{path}::{}", raw(mname)));
                 td.methods.push((s, f.get("has_body").and_then(Json::bool) == Some(true)));
             } else if inner.get("assoc_type").is_some() {
@@ -2259,6 +2312,18 @@ impl Lang for Rust {
                 q.arg = format!("&{}", q.arg);
                 return Some(q);
             }
+            // &i32, &String: the value, made for the call
+            Ty::Lent(x) => {
+                let mut q = self.param(g, x, a)?;
+                q.arg = format!("&{}", q.arg);
+                return Some(q);
+            }
+            // &mut i32: Volt's, where it is
+            Ty::Ref(x, true) if matches!(**x, Ty::Prim(_)) => {
+                let Ty::Prim(x) = **x else { return None };
+                p.params.push(format!("{a}: *mut {x}"));
+                p.arg = format!("&mut *{a}");
+            }
             // Rc<T> or Arc<T> of a value (&Rc<T>: lent): one made for the call
             Ty::Shared(x, arc) if shared_value(g, x) => {
                 let mut q = self.param(g, x, a)?;
@@ -2642,6 +2707,17 @@ impl Lang for Rust {
             Ty::Shared(x, _) if shared_value(g, x) => {
                 let mut q = self.out(g, x, o, owned)?;
                 q.store = q.store.replace("$v", "(*$v)");
+                q
+            }
+            Ty::Lent(x) => {
+                let mut q = self.out(g, x, o, owned)?;
+                q.store = q.store.replace("$v", "(*$v)");
+                q
+            }
+            Ty::Opt(x) if matches!(**x, Ty::Lent(_)) => {
+                let Ty::Lent(x) = &**x else { return None };
+                let mut q = self.out(g, &Ty::Opt(x.clone()), o, owned)?;
+                q.store = q.store.replace("$v", "$v.cloned()");
                 q
             }
             // the value out of its box
