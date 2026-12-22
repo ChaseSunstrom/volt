@@ -138,6 +138,9 @@ attach fn is_ct_expr(this: checker&, e: expr&) -> bool {
                     if (p.is_single() && this.lookup_local(p.segs.at(0).name) != null) {
                         return false;
                     }
+                    if (f == null && args.len == 0 && !p.is_single()) {
+                        return this.is_ct_static(p);
+                    }
                     match (f ?? found::NS(0)) {
                         .DECLS(l) => {
                             val ds = this.list(l);
@@ -179,6 +182,37 @@ attach fn is_ct_expr(this: checker&, e: expr&) -> bool {
         },
         default => { return false; },
     }
+}
+
+// does p name a comptime fn attached to a type, i32::max_value? One called with no arguments is worked
+// out now; one given some may have been given the running fn's values, and is called like any other
+attach fn is_ct_static(this: checker&, p: path&) -> bool {
+    var any = false;
+    for (d&) in this.named(&this.attached, p.last()).items() {
+        val fd = this.fn_decl_of(*d) ?? continue;
+        any = any || fd.is_comptime;
+    }
+    if (!any) {
+        return false;
+    }
+    val m = (this.member_path(p) catch null) ?? return false;
+    match (m) {
+        .OF(t, name) => {
+            val fd = this.fn_decl_of(this.static_of(t, name, 0) ?? return false) ?? return false;
+            return fd.is_comptime;
+        },
+        default => { return false; },
+    }
+}
+
+// the fn called name with n arguments that belongs to type t itself (static this: T), t::name
+attach fn static_of(this: checker&, t: u32, name: str, n: usize) -> u32? {
+    for (d&) in this.named(&this.attached, name).items() {
+        if (this.arity_fits(*d, n) && this.cpp_dyn_fits(*d, null, t)) {
+            return *d;
+        }
+    }
+    return null;
 }
 
 // a comptime local visible from the running function
@@ -2748,10 +2782,18 @@ attach fn ct_call_expr(this: checker&, callee: expr&, args: std::vec<expr>&, wan
         default => {},
     }
     if (decls.len == 0) {
-        val m = try this.member_path(p);
+        val was = this.cx.env;
+        this.cx.env = env; // (named from where the code is)
+        val mr = this.member_path(p);
+        this.cx.env = was;
+        val m = try mr;
         if (m) {
             match (m) {
                 .OF(t, name) => {
+                    val sd = this.static_of(t, name, args.len);
+                    if (sd) {
+                        return this.ct_static(sd, t, p, args, span);
+                    }
                     if (this.enum_of(t) != null) {
                         val payload = try this.ct_payload(args);
                         return cval::VARIANT(t, name, move payload);
@@ -2851,7 +2893,7 @@ attach fn ct_method(this: checker&, b: expr&, name: str, gargs: std::vec<garg>&,
     }
     var pick: u32? = null;
     var by_ref = false;
-    var wants: std::vec<u32?> = {};
+    var got = none_binds(0);
     for (dp&) in this.named(&this.attached, name).items() {
         val d = *dp;
         val fd = this.fn_decl_of(d) ?? continue;
@@ -2871,15 +2913,52 @@ attach fn ct_method(this: checker&, b: expr&, name: str, gargs: std::vec<garg>&,
             .REF => { by_ref = true; },
             default => {},
         }
-        for (q&) in fd.params.items() {
-            if (q.name != "this" && q.ty != null) {
-                put(&wants, this.resolve_partial(&q.ty.value, gps, &binds, ns));
-            }
-        }
+        got = move binds;
         break;
     }
     val d = pick ?? return fail(span, fmt2("{} has no method '{}' to run at compile time", this.ty_name(t), S(name)));
     try this.visible(d, span);
+    val vals = try this.ct_args(d, &got, args);
+    var self: cval? = copy recv;
+    val out = try this.ct_run(d, gargs, move vals, &self, span);
+    if (by_ref && self != null && !cval_eq(&recv, &self.value)) {
+        try this.ct_store(b, null, copy self.value, span);
+    }
+    return out;
+}
+
+// T::name(args) at compile time: d, a static fn of type t's
+attach fn ct_static(this: checker&, d: u32, t: u32, p: path&, args: std::vec<expr>&, span: span) -> compile_error!cval {
+    try this.visible(d, span);
+    val gps = this.fn_generics(d);
+    var binds = none_binds(gps.len);
+    match (this.recv_of(d)) {
+        .STATIC(pat) => { this.infer(pat ?? return fails(span, ""), t, gps, &binds, this.dl(d).ns); },
+        default => {},
+    }
+    val vals = try this.ct_args(d, &binds, args);
+    var self: cval? = cval::TYPE(t);
+    val none: std::vec<garg> = {};
+    val last = p.segs.at(p.segs.len - 1);
+    if (last.args) {
+        return this.ct_run(d, &last.args, move vals, &self, span);
+    }
+    return this.ct_run(d, &none, move vals, &self, span);
+}
+
+// the arguments of a call of d, attached to a type that gave binds, each typed from its parameter
+attach fn ct_args(this: checker&, d: u32, binds: std::vec<gval?>&, args: std::vec<expr>&) -> compile_error!std::vec<cval> {
+    val gps = this.fn_generics(d);
+    val ns = this.dl(d).ns;
+    var wants: std::vec<u32?> = {};
+    val fd = this.fn_decl_of(d);
+    if (fd) {
+        for (q&) in fd.params.items() {
+            if (q.name != "this" && q.ty != null) {
+                put(&wants, this.resolve_partial(&q.ty.value, gps, binds, ns));
+            }
+        }
+    }
     var vals: std::vec<cval> = {};
     for (i) in 0..args.len {
         var w: u32? = null;
@@ -2888,12 +2967,7 @@ attach fn ct_method(this: checker&, b: expr&, name: str, gargs: std::vec<garg>&,
         }
         put(&vals, try this.ct_expr(args.at(i), w));
     }
-    var self: cval? = copy recv;
-    val out = try this.ct_run(d, gargs, move vals, &self, span);
-    if (by_ref && self != null && !cval_eq(&recv, &self.value)) {
-        try this.ct_store(b, null, copy self.value, span);
-    }
-    return out;
+    return vals;
 }
 
 // a variant's payload args: none, one value, or a tuple of several
@@ -2919,8 +2993,8 @@ attach fn ct_call(this: checker&, decl: u32, explicit: std::vec<garg>&, args: st
     return this.ct_run(decl, explicit, move args, &self, span);
 }
 
-// ct_call for a method too: self is what it's called on (none for a plain fn), and what its body left
-// in `this` after
+// ct_call for a method too: self is what it's called on (a static one's type, none for a plain fn), and
+// what its body left in `this` after
 attach fn ct_run(this: checker&, decl: u32, explicit: std::vec<garg>&, args: std::vec<cval>, self: cval?&, span: span) -> compile_error!cval {
     if (this.ct.len > MAX_DEPTH) {
         return fails(span, "compile-time calls nest too deep (over 256); is there endless recursion?");
@@ -2939,6 +3013,12 @@ attach fn ct_run(this: checker&, decl: u32, explicit: std::vec<garg>&, args: std
             .VAL(pat) => {
                 val p = pat ?? return fails(span, "");
                 this.match_recv(p, this.ct_type_of(&(*self).value), gps, &binds, ns);
+            },
+            .STATIC(pat) => {
+                match ((*self).value) {
+                    .TYPE(t) => { this.infer(pat ?? return fails(span, ""), t, gps, &binds, ns); },
+                    default => {},
+                }
             },
             default => {},
         }
