@@ -361,8 +361,9 @@ namespace json {
     // ---------- looking inside ----------
 
     // what get and at give for a member or element that isn't there: null, so lookups chain,
-    // v.get("a").get("b").as_str() ?? "none". One buffer serves every value<A> (a null has no
+    // v.get("a").get("b").as_str() ?? "none". One buffer a thread serves every value<A> (a null has no
     // payload); it's made null again on each use, so assigning through it changes nothing
+    @attributes([@thread_local])
     var missing_bytes: u64[32];
 
     <A: std::mem::allocator>
