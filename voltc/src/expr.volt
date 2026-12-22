@@ -653,9 +653,62 @@ attach fn coerce(this: checker&, v: tval, to: u32, span: span) -> compile_error!
     return type_diff(fail(span, fmt2("expected {}, found {}", this.ty_name(to), this.ty_name(v.ty))));
 }
 
-// Make impure values temps (left to right) when more than one might have side effects, since C
-// leaves argument/operand order unspecified. Returns statements to run first.
+// Make the values run left to right: C leaves argument/operand order unspecified, so when more than
+// one might have side effects each goes in a temp, and so does a variable's value read before one
+// that does (`f(x, next(&x))` passes the x of before the call). Returns statements to run first.
 attach fn seq_vals(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
+    var last: usize = 0;
+    for (i) in 0..vals.len {
+        val v = vals.at(i);
+        if (!v.pure && v.ty != VOID && v.ty != NEVER) {
+            last = i;
+        }
+    }
+    for (i) in 0..last {
+        val v = vals.at(i);
+        if (v.pure && !this.steady(v)) {
+            v.pure = false;
+        }
+    }
+    return this.seq_impure(vals);
+}
+
+// is v the same whenever it's read: a constant, a val, or the address of a variable?
+attach fn steady(this: checker&, v: tval&) -> bool {
+    if (v.lit != null || v.ty == VOID || v.ty == NEVER) {
+        return true;
+    }
+    match (this.ir.at(v.c).kind) {
+        .LOCAL(l) => { return v.lv && !v.mutable; },
+        .ADDR(p) => { return this.fixed_place(p); },
+        .INT(n) => { return true; },
+        .FLOAT(x) => { return true; },
+        .QUAD(b) => { return true; },
+        .BOOL(b) => { return true; },
+        .STR(s) => { return true; },
+        .CSTR(s) => { return true; },
+        .NULLPTR => { return true; },
+        .ZERO => { return true; },
+        .FN(f) => { return true; },
+        .RT(name) => { return true; },
+        .SIZEOF(t) => { return true; },
+        .ALIGNOF(t) => { return true; },
+        default => { return false; },
+    }
+}
+
+// is place p always at the same address: a variable or a field of one?
+attach fn fixed_place(this: checker&, p: u32) -> bool {
+    match (this.ir.at(p).kind) {
+        .LOCAL(l) => { return true; },
+        .GLOBAL(g) => { return true; },
+        .FIELD(b, n) => { return this.fixed_place(b); },
+        default => { return false; },
+    }
+}
+
+// the values with side effects in temps, in order, when there's more than one
+attach fn seq_impure(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
     var impure: usize = 0;
     for (v&) in vals.items() {
         if (!v.pure && v.ty != VOID && v.ty != NEVER) {

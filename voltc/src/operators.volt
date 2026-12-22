@@ -1356,7 +1356,7 @@ attach fn op_pair(this: checker&, op: binop, a: tval, b: tval, ae: expr&, be: ex
     var pair: std::vec<tval> = {};
     put(&pair, a);
     put(&pair, b);
-    var pre = this.seq_vals(&pair);
+    var pre = this.seq_impure(&pair); // (an operand passed by reference must stay the variable itself)
     var recv = *pair.at(0);
     var arg = *pair.at(1);
     var args: std::vec<expr> = {};
