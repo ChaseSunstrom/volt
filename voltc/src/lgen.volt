@@ -902,6 +902,24 @@ attach fn coerce_slot(this: lg&, p: abi_part&) -> llvm::LLVMOpaqueValue* {
     return a;
 }
 
+// memory for a PIECES value, with room for its pieces: the last can be wider than what it carries
+// (three f16s cross as a vector of four)
+attach fn pieces_slot(this: lg&, p: abi_part&) -> llvm::LLVMOpaqueValue* {
+    val l = this.lt(p.ty);
+    if (this.pieces_fit(p)) {
+        return this.alloca(l);
+    }
+    val a = this.alloca(llvm::LLVMArrayType2(this.i8t(), @cast<u64>(p.pieces.len) * 8));
+    llvm::LLVMSetAlignment(a, this.align_of(l));
+    return a;
+}
+
+// do p's pieces end where its type does, or before?
+attach fn pieces_fit(this: lg&, p: abi_part&) -> bool {
+    val last = p.pieces.len - 1;
+    return @cast<u64>(last) * 8 + this.size_of(*p.pieces.at(last)) <= this.size_of(this.lt(p.ty));
+}
+
 // the INTEGER registers a PIECES value needs (an i128 two), and its SSE pieces
 fn int_pieces(p: abi_part&) -> (u32, u32) {
     var ints: u32 = 0;
@@ -2754,7 +2772,7 @@ attach fn call(this: lg&, f: u32, args: std::vec<u32>&, t: u32) -> llvm::LLVMOpa
         return this.load(t, ret_slot ?? @panic("sret"));
     }
     if (a.ret.how == pass::PIECES) {
-        val slot = this.alloca(this.lt(t));
+        val slot = this.pieces_slot(&a.ret);
         this.store_pieces(&a.ret, c, slot);
         return this.load(t, slot);
     }
@@ -2784,11 +2802,12 @@ attach fn pass_arg(this: lg&, p: abi_part&, v: llvm::LLVMOpaqueValue*, vals: std
         put(vals, llvm::LLVMBuildLoad2(this.b, p.cty, slot, ""));
         return;
     }
-    val mem = this.spill(v, p.ty);
     if (p.how == pass::MEMORY) {
-        put(vals, mem);
+        put(vals, this.spill(v, p.ty));
         return;
     }
+    val mem = this.pieces_slot(p);
+    this.store(v, mem);
     for (k) in 0..p.pieces.len {
         val pt = *p.pieces.at(k);
         val l = llvm::LLVMBuildLoad2(this.b, pt, this.byte_gep(mem, @cast<u64>(k) * 8), "");
@@ -2954,7 +2973,8 @@ attach fn ret(this: lg&, v: u32?) -> void {
         this.store(x, slot);
         llvm::LLVMBuildRet(this.b, llvm::LLVMBuildLoad2(this.b, a.ret.cty, slot, ""));
     } else {
-        val mem = this.spill(x, f.ret);
+        val mem = this.pieces_slot(&a.ret);
+        this.store(x, mem);
         if (a.ret.pieces.len == 1) {
             val l = llvm::LLVMBuildLoad2(this.b, *a.ret.pieces.at(0), mem, "");
             llvm::LLVMSetAlignment(l, 1);
@@ -3031,6 +3051,9 @@ attach fn fn_body(this: lg&, i: u32) -> void {
             *this.locals.at(li) = slot;
             pi += 1;
         } else if (p.how == pass::PIECES) {
+            if (!this.pieces_fit(p)) {
+                *this.locals.at(li) = this.pieces_slot(p);
+            }
             val mem = *this.locals.at(li);
             for (j) in 0..p.pieces.len {
                 val s = llvm::LLVMBuildStore(this.b, llvm::LLVMGetParam(this.f, pi), this.byte_gep(mem, @cast<u64>(j) * 8));
