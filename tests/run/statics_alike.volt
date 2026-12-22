@@ -10,6 +10,6 @@ attach fn size(static this: b, x: a&) -> i32 { return x.n * 2; }
 
 fn main() -> i32 {
     var x: a = { n: 10 };
-    return a::count("") + b::count("") + x.size() + b::size(x);
+    return a::count("") + b::count("") + x.size() + b::size(&x);
 }
 // exit: 33
