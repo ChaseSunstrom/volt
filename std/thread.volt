@@ -64,9 +64,16 @@ namespace thread {
         allocator: A;
     }
 
-    // on the new thread: move the closure and the allocator out, free the job, run the closure
+    // on the new thread: the closure, then what the thread leaves behind
     <F: type, A: std::mem::allocator>
     fn run_job(p: void*) -> void {
+        run_closure<F, A>(p);
+        std::mem::thread_done(); // (last: deleting the closure frees memory)
+    }
+
+    // move the closure and the allocator out, free the job, run the closure
+    <F: type, A: std::mem::allocator>
+    fn run_closure(p: void*) -> void {
         val jp = @cast<job<F, A>*>(p);
         val f: F = @read(&jp->f);
         var allocator: A = @read(&jp->allocator);
