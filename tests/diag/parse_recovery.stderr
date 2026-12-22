@@ -22,4 +22,31 @@ error: expected an expression, found ';'
 24 │     val x = ;
    │             ^
 
-error: aborting due to 4 errors
+error: expected a type, found ';'
+   ┌─ tests/diag/parse_recovery.volt:28:15
+   │
+28 │ type broken = ;
+   │               ^
+
+error: expected a type, found number 1
+   ┌─ tests/diag/parse_recovery.volt:29:20
+   │
+29 │ type also_broken = 1 +;
+   │                    ^
+
+error: expected an expression, found ';'
+   ┌─ tests/diag/parse_recovery.volt:32:13
+   │
+32 │     val y = ;
+   │             ^
+
+error: this '{' is never closed
+   ┌─ tests/diag/parse_recovery.volt:36:15
+   │
+36 │     if (true) {
+   │               ^
+   ·
+38 │ type after = u32;
+   │ ---- the next item starts here
+
+error: aborting due to 8 errors

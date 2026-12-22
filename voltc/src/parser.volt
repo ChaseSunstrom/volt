@@ -514,12 +514,20 @@ attach fn line_col(this: parser&, i: usize) -> usize? {
     return lo - line;
 }
 
+// `type name = T;` or `test "name" { ... }`: words that are names anywhere else
+attach fn is_type_or_test(this: parser&) -> bool {
+    match (*this.tok_at(1)) {
+        .STR(s) => { return this.is_kw("test"); },
+        default => { return this.is_kw("type") && this.is_ident_at(1); },
+    }
+}
+
 attach fn starts_item(this: parser&) -> bool {
     match (*this.tok()) {
         .BUILTIN(b) => { return true; },
         default => {},
     }
-    if (this.is("<")) {
+    if (this.is("<") || this.is_type_or_test()) {
         return true;
     }
     val starts: str[] = { "fn", "struct", "enum", "error", "trait", "attach", "use", "namespace", "val", "var", "static", "internal", "public", "async", "comptime", "export", "extern" };

@@ -48,7 +48,7 @@ attach fn runs_into_item(this: parser&) -> bool {
     }
     // (these three start statements too)
     val is_fn = (this.is_kw("async") || this.is_kw("comptime")) && this.is_kw_at(1, "fn");
-    return is_fn || this.is("<") || (this.is_kw("error") && this.is_ident_at(1));
+    return is_fn || this.is("<") || this.is_type_or_test() || (this.is_kw("error") && this.is_ident_at(1));
 }
 
 // a block opened at `open` reaches the next item or the end of the file. The brace most likely
