@@ -101,6 +101,9 @@ fun lists() {
     println("close_if ${close_if(c)} ${close_if(null)}")
     println("close_all ${close_all(ab)}")
     println("some ${count_some(listOf(1L, null, 3L))}")
+    val pier = stop("pier", 4)
+    val next = stop_after(pier, 3)!!
+    println("stop ${next.name} ${next.at} ${if (stop_after(null, 3) == null) 1 else 0} total ${stops_total(listOf(pier, null, pier))}")
     println("rows ${total_rows(listOf(longArrayOf(1, 2), longArrayOf(3)))}")
     val rot = rotated(longArrayOf(11, 12, 13))
     val sw = swapped(doubleArrayOf(1.5, 2.5))

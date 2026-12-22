@@ -147,6 +147,9 @@ void lists() {
   // given to Volt: a and b let their handles go
   print('close_all ${close_all(both)}');
   print('some ${count_some([1, null, 3])}');
+  final pier = stop(name: 'pier', at: 4);
+  final next = stop_after(pier, 3)!;
+  print('stop ${next.name} ${next.at} ${stop_after(null, 3) == null ? 1 : 0} total ${stops_total([pier, null, pier])}');
   print('rows ${total_rows([[1, 2], [3]])}');
   final rot = rotated([11, 12, 13]), sw = swapped([1.5, 2.5]), bu = bumped([1, 2, 3]);
   print('arrays ${rot.join(' ')} ${sw.join(' ')} ${bu.join(' ')}');

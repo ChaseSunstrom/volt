@@ -84,6 +84,9 @@ def lists
   puts "close_if #{S.close_if(c)} #{S.close_if(nil)}"
   puts "close_all #{S.close_all(both)}"
   puts "some #{S.count_some([1, nil, 3])}"
+  pier = S::Stop.new("pier", 4)
+  after = S.stop_after(pier, 3)
+  puts "stop #{after.name} #{after.at} #{S.stop_after(nil, 3).nil? ? 1 : 0} total #{S.stops_total([pier, nil, pier])}"
   puts "rows #{S.total_rows([[1, 2], [3]])}"
   puts "arrays #{(S.rotated([11, 12, 13]) + S.swapped([1.5, 2.5]) + S.bumped([1, 2, 3])).join(' ')}"
   t0 = Class.new do

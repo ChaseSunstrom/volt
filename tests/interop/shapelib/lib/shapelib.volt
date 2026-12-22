@@ -379,6 +379,26 @@ export fn count_some(xs: i64?[..]) -> i64 {
     return n;
 }
 
+// an optional struct with text: alone, given back, and in a slice
+public struct stop {
+    name: str;
+    at: i32;
+}
+
+export fn stop_after(s: stop?, by: i32) -> stop? {
+    val x = s ?? return null;
+    return { name: x.name, at: x.at + by };
+}
+
+export fn stops_total(xs: stop?[..]) -> i64 {
+    var t: i64 = 0;
+    for (x) in xs {
+        val s = x ?? continue;
+        t += @cast<i64>(s.name.len) + s.at;
+    }
+    return t;
+}
+
 // a callback while the call lends handles (one after it, a slice of them), and a handle lent and one
 // given in one call: what a call lends can't be closed or given away until it's back
 export fn visit_then(f: fn(account&) -> i64, a: account&) -> i64 {

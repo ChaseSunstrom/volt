@@ -185,6 +185,10 @@ static void lists(void) {
     shapelib_opt_i64 some[] = {{1, true}, {0, false}, {3, true}};
     shapelib_slice_opt_i64 ss = {some, 3};
     printf("some %lld\n", (long long)count_some(ss));
+    shapelib_opt_stop pier = {{S("pier"), 4}, true}, no_stop = {{{0}, 0}, false};
+    shapelib_opt_stop next = stop_after(pier, 3);
+    shapelib_opt_stop stops[] = {pier, no_stop, pier};
+    printf("stop %.*s %d %d total %lld\n", TEXT(next.value.name), next.value.at, !stop_after(no_stop, 3).has, (long long)stops_total((shapelib_slice_opt_stop){stops, 3}));
     int64_t r1[] = {1, 2}, r2[] = {3};
     shapelib_slice_i64 rr[] = {{r1, 2}, {r2, 1}};
     printf("rows %lld\n", (long long)total_rows((shapelib_slice_slice_i64){rr, 2}));
