@@ -106,8 +106,8 @@ Some mistakes with references are warnings: the program still builds, and the wa
 change. Volt has no lifetimes to write and no borrow errors; it looks at each function on its own.
 
 - **A view used after its container changed.** A slice, `str`, reference or iterator a method gave
-  out of a local container (`xs.items()`, `name.as_str()`, `m.get(k)`) looks into the container's
-  storage. A call that may move or free that storage (`push`, `insert`, `reserve`, `append`,
+  out of a local container (`xs.items()`, `name.as_str()`, `m.get(k)`), or a reference to one of its
+  elements (`&xs[0]`), looks into the container's storage. A call that may move or free that storage (`push`, `insert`, `reserve`, `append`,
   `clear`, `remove` and the like, marked `@invalidates` in std) leaves the view looking at what
   may be gone:
 

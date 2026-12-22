@@ -352,6 +352,9 @@ struct tval {
     loan: place_at? = null;
     loan_uses: str? = null;
     loan_uses_at: u32? = null;
+    // a place in a container's storage (xs[0], *r and r.id of a view r): the container, so &xs[0] is
+    // a view of it
+    inside: place_at? = null;
     at: place_at? = null; // a method call's receiver: the local or field chain it names (borrows.volt)
     wraps: bool = false; // a literal a wrapping operator (+% -% *%) gave: it wraps in the type it gets
 }

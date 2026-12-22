@@ -128,6 +128,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
     // what the struct's references point at: through b, one depth further than b's own
     var fro = b.ro;
     var fvia = b.via;
+    var inside = b.inside;
     val inner = this.t.ref_inner(b.ty);
     if (inner) {
         own = null;
@@ -139,6 +140,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
         pvia = b.via;
         fro = b.ro >> 1;
         fvia = deeper(b.via, 1);
+        inside = b.loan;
     }
     match (*this.t.get(t)) {
         .STRUCT(sid) => {
@@ -162,6 +164,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
                     r.via = fvia;
                     r.root = b.root;
                     r.own = own;
+                    r.inside = inside;
                     return r;
                 }
             }
@@ -189,6 +192,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
                 r.via = fvia;
                 r.root = b.root;
                 r.own = own;
+                r.inside = inside;
                 return r;
             }
         },
@@ -381,6 +385,10 @@ attach fn index(this: checker&, be: expr&, ie: expr&, span: span) -> compile_err
         r.mutable = true;
         r.pure = v.pure;
         through(&r, v);
+        r.inside = this.place_at_of(be);
+        if (r.inside == null) {
+            r.inside = b.inside;
+        }
         return r;
     }
     val i = this.c_enum_view(try this.expr(ie, USIZE)); // a C enum indexes by its number
@@ -475,6 +483,7 @@ attach fn index(this: checker&, be: expr&, ie: expr&, span: span) -> compile_err
         through(&r, b);
     } else {
         r.mutable = lv && b.mutable;
+        r.inside = b.inside;
         r.rop = b.rop;
         r.pvia = b.pvia;
         r.ro = b.ro;

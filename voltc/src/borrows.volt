@@ -1,14 +1,15 @@
 // The borrow warnings, which never stop a build. A view is a local holding a slice, str, reference,
 // pointer or iterator that a method gave out of a container it took by reference, a local or a
-// chain of its fields (`val s = xs.items()`, `this.items.items()`): the view has a loan on that
-// place. A change at a place reaches the views into it and its fields: a call to a method std marks
-// @invalidates (push, insert, reserve, clear...), which may move or free the storage, or a new value
-// (`xs = ys`) when the old value had something to delete. The views it reaches go stale; using a
-// stale view warns. A fn not attached to a container lends its result the same way out of its
-// first reference parameter (`str_views(&names)`), and a result holding views counts too when it's
-// an owned container of them (std::vec<str>). The end of a block is a change at each local it
-// deletes. A view is stale on the paths where such a change came after it: its id with
-// STALE set rides in cx.moved, so every merge the move checker does (ifs, matches, loops, breaks)
+// chain of its fields (`val s = xs.items()`, `this.items.items()`), or a reference to an element of
+// one (`&xs[0]`, `&xs[0].name`): the view has a loan on that place. A change at a place reaches the
+// views into it and its fields: a call to a method std marks @invalidates (push, insert, reserve,
+// clear...), which may move or free the storage, or a new value (`xs = ys`) when the old value had
+// something to delete. The views it reaches go stale; using a stale view warns. A fn not attached to
+// a container lends its result the same way out of its first reference parameter
+// (`str_views(&names)`), and a result holding views counts too when it's an owned container of them
+// (std::vec<str>). The end of a block is a change at each local it deletes. A view is stale on the
+// paths where such a change came after it: its id with STALE set rides in cx.moved, so every merge
+// the move checker does (ifs, matches, loops, breaks)
 // applies to stale views too. A closure held in a
 // local is followed where it's called by that name: one that captured a view has the view's loan,
 // and one whose body changes a captured container makes that change at each call.
