@@ -1944,7 +1944,7 @@ fn has_type(lang: str, n: str) -> bool {
     }
     if (lang == "csharp") {
         // (the first line's are words C# reads specially where a type is named)
-        val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "global",
+        val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "union", "closed", "global",
             "System", "Action", "Api", "ArgumentException", "Callback", "Callbacks", "Dictionary", "Encoding", "Exception", "Func", "GC", "GCHandle", "IDisposable", "IEnumerable", "IntPtr", "Interlocked", "InvalidOperationException", "LayoutKind", "LibraryImport", "List", "Marshal", "Math", "Native", "NativeMemory", "ObjectDisposedException", "SafeHandle", "Span", "StructLayout", "UnmanagedCallersOnly", "Volt*" };
         return cs_keyword(n) || has_word(words, n) || has_prefix(words, n);
     }
@@ -17171,6 +17171,15 @@ fn kt_keyword(s: str) -> bool {
     return false;
 }
 
+// an enum's member in Kotlin: as kt_ident, but init(1L) in an enum is its initializer, and
+// constructor(1L) and context(1L) begin declarations too
+fn kt_entry(s: str) -> std::string {
+    if (s == "init" || s == "constructor" || s == "context") {
+        return fmt("`{}`", S(s));
+    }
+    return kt_ident(s);
+}
+
 fn kt_ident(s: str) -> std::string {
     if (kt_keyword(s)) {
         return fmt("`{}`", S(s));
@@ -18199,7 +18208,7 @@ attach fn kt_text(this: bind&) -> std::string {
         val tag = S(kt_int(info.tag));
         out.append(fmt2("\nenum class {}(val value: {}) {{\n", copy n, copy tag).as_str());
         val own: str[] = { "name", "ordinal", "entries", "value", "Companion" };
-        val ms = this.members(info, kt_ident, own);
+        val ms = this.members(info, kt_entry, own);
         for (i) in 0..ms.len {
             var sep = ",";
             if (i + 1 == ms.len) {

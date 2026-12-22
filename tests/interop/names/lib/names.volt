@@ -3,7 +3,7 @@
 use std::string;
 
 // types named like keywords
-public enum lambda: u8 { off, on }
+public enum lambda: u8 { off, on, init, constructor, context }
 // (values that need all the tag's bits, and none that is 0)
 public enum level: i64 { low = -5, high = 9000000000 }
 public enum huge: u64 { one = 1, most = 18446744073709551615 }
@@ -14,6 +14,7 @@ public struct event { at: i64; kind: lambda; }
 public struct range { lo: i32; hi: i32; }
 public struct record { name: str; id: u32; }
 public struct union_ { x: i32; }
+public struct closed { x: i32; }
 public struct package { size: u64; }
 public struct interface { n: i32; }
 public struct function { n: i32; }
@@ -111,6 +112,7 @@ export fn names_ranges(rs: range[..]) -> i32 {
 }
 export fn names_record(r: record) -> u32 { return r.id + @cast<u32>(r.name.len); }
 export fn names_lambda(x: lambda?) -> lambda? { return x; }
+export fn names_closed(x: closed) -> closed { return x; }
 export fn names_union(x: union_) -> union_ { return x; }
 export fn names_package(x: package) -> package { return x; }
 export fn names_interface(x: interface) -> interface { return x; }
