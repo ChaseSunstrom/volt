@@ -215,7 +215,8 @@ attach fn match_arm(this: checker&, a: arm&, m: u32, st: u32, result_ty: u32?&, 
                 *result_ty = body.ty;
             }
             val t = (*result_ty).value;
-            val b = try this.coerce(body, t, a.body.span);
+            // the arm's value is the match's: an owned local moves out, a payload it only borrows can't
+            val b = try this.take_into(body, t, a.body.span);
             merge_prov(outp, &b);
             if ((*r).none) {
                 *r = this.tmp_local("mr", t);

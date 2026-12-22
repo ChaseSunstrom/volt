@@ -202,7 +202,7 @@ attach fn catch_inner(this: checker&, v: tval, e: u32, t: u32, cap: catch_cap*, 
     if (h.ty == VOID) {
         return fails(handler.span, "catch needs a value here, or a block that leaves (return/break)");
     }
-    val hv = try this.coerce(h, t, handler.span);
+    val hv = try this.take_into(h, t, handler.span); // (an owned local moves, only where the handler runs)
     val r = this.tmp_local("r", t);
     put(&arm, this.ir.assign(r.c, hv.c));
     extend(&arm, try this.scope_exit_code(top, top, false));

@@ -756,7 +756,13 @@ attach fn brk(this: checker&, label: str?, v: expr*, span: span) -> compile_erro
             return fails(e.span, "only loop and labeled blocks can break with a value");
         }
         val g = try this.expr(e, this.cx.loops.at(li).break_ty);
-        var value = try this.take(g, e.span);
+        val known = this.cx.loops.at(li).break_ty;
+        var value = vnew(0, 0);
+        if (known != null && g.ty != NEVER) {
+            value = try this.take_into(g, known ?? VOID, e.span); // (a box where a T& is wanted is lent)
+        } else {
+            value = try this.take(g, e.span);
+        }
         // a value that leaves first (break :l return x, an if value's arm that's continue) never gets
         // to break: it gives the block no value and no type
         if (value.ty == NEVER) {

@@ -1221,7 +1221,7 @@ attach fn cast(this: checker&, x: expr&, to: u32, span: span) -> compile_error!t
         r.pure = v.pure;
         return r;
     }
-    return this.coerce(v, to, span);
+    return this.take_into(v, to, span); // (into a trait value or an optional: an owned one moves in)
 }
 
 // ---------- operators of structs and enums ----------
