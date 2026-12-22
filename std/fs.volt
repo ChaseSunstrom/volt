@@ -192,17 +192,21 @@ namespace fs {
 
     // struct statx in st's words, by the kernel's call for 32-bit Linux
     fn statx(fd: i32, path: cstr, flags: i32, st: file_info&) -> i32 {
-        var number = 291;
-        comptime if (@cfg("arch", "x86")) {
-            number = 383;
-        } else if (@cfg("arch", "arm")) {
-            number = 397;
+        comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
+            var number = 291;
+            comptime if (@cfg("arch", "x86")) {
+                number = 383;
+            } else if (@cfg("arch", "arm")) {
+                number = 397;
+            }
+            val rc = platform::syscall(@cast<isize>(number), fd, @cast<void*>(path), flags, 0x7ff, @cast<void*>(&st.words)); // STATX_BASIC_STATS
+            // the device and the inode first, where the other systems' struct stat has them
+            st.words[0] = st.words[17];
+            st.words[1] = st.words[4];
+            return @cast<i32>(rc);
+        } else {
+            return -1; // (nothing calls it elsewhere, but a library of std has every fn)
         }
-        val rc = platform::syscall(@cast<isize>(number), fd, @cast<void*>(path), flags, 0x7ff, @cast<void*>(&st.words)); // STATX_BASIC_STATS
-        // the device and the inode first, where the other systems' struct stat has them
-        st.words[0] = st.words[17];
-        st.words[1] = st.words[4];
-        return @cast<i32>(rc);
     }
 
     // the fields of a file_info, from its words
@@ -461,6 +465,8 @@ namespace fs {
             val ent = room.ptr + *at;
             *at += @cast<usize>(room[*at + 16]) | @cast<usize>(room[*at + 17]) << 8; // d_reclen
             return ent;
+        } else if (@cfg("os", "windows")) {
+            return null; // (scan has Windows' own)
         } else {
             return readdir(d);
         }

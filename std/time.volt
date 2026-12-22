@@ -97,6 +97,8 @@ namespace time {
     fn c_sleep(want: timespec*, left: timespec*) -> i32 {
         comptime if (@cfg("os", "linux") && @cfg("pointer_bits", "32")) {
             return @cast<i32>(platform::syscall(407, 1, 0, @cast<void*>(want), @cast<void*>(left))); // clock_nanosleep_time64, CLOCK_MONOTONIC
+        } else if (@cfg("os", "windows")) {
+            return 0; // (sleep has Windows' own)
         } else {
             return nanosleep(want, left);
         }
