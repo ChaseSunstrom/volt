@@ -27,6 +27,12 @@ begin
 rescue Mathlib::MathError => e
   puts "error #{e.code == Mathlib::MathError::NEGATIVE ? "negative" : "?"}"
 end
+word = "word #{Mathlib.mathlib_ml_word(Mathlib::MlWord::None)} #{Mathlib.mathlib_ml_word(Mathlib::MlWord::HUGE)}"
+begin
+  Mathlib.mathlib_ml_word(Mathlib::MlWord::Self)
+rescue Mathlib::MlOdd => e
+  puts "#{word} #{e.code == Mathlib::MlOdd::Class ? "class" : "?"}"
+end
 puts "greet #{Mathlib.ml_greet("volt")}"
 puts "repeat #{Mathlib.ml_repeat("ab", 2)}"
 begin

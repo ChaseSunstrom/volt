@@ -29,6 +29,12 @@ do {
 } catch math_error.NEGATIVE {
     print("error", "negative")
 }
+do {
+    print("word", try mathlib_ml_word(.None).rawValue, try mathlib_ml_word(.HUGE).rawValue, terminator: " ")
+    _ = try mathlib_ml_word(.self_)
+} catch ml_odd.class {
+    print("class")
+}
 print("greet", ml_greet("volt"))
 print("repeat", try ml_repeat("ab", 2))
 do {

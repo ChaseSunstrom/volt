@@ -31,6 +31,8 @@ pub fn main() void {
     print("next {d}\n", .{@intFromEnum(m.ml_next(m.color.GREEN))});
     print("sqrt {d} 1\n", .{m.ml_sqrt(9) catch unreachable});
     if (m.ml_sqrt(-1)) |_| {} else |e| print("error {s}\n", .{if (e == error.NEGATIVE) "negative" else "?"});
+    print("word {d} {d} ", .{ @intFromEnum(m.mathlib_ml_word(m.ml_word.None) catch unreachable), @intFromEnum(m.mathlib_ml_word(m.ml_word.HUGE) catch unreachable) });
+    if (m.mathlib_ml_word(m.ml_word.self)) |_| {} else |e| print("{s}\n", .{if (e == error.class) "class" else "?"});
     const g = m.ml_greet("volt");
     defer g.deinit();
     print("greet {s}\n", .{g.bytes()});

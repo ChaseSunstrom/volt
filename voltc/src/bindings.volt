@@ -66,6 +66,8 @@ fn plain(s: shape) -> bool {
 struct bind {
     c: checker&;
     pkg: str;
+    // the language being written (see has_type), "" when it's voltc lib's shims
+    lang: str = "";
     // struct and enum ids, error set types and result types in the order they're first needed
     structs: std::vec<u32> = {};
     enums: std::vec<u32> = {};
@@ -86,6 +88,8 @@ struct bind {
     // declares them in)
     layout: std::vec<u32> = {};
     uses_str: bool = false;
+    // the export fns' C names, once c_named has asked
+    exported: std::vec<str> = {};
     // structs whose fields are being looked at (a pointer back to one is fine: C declares them first)
     visiting: std::vec<u32> = {};
     // the type that had no C form, when shape_of fails
@@ -738,7 +742,7 @@ attach fn declares_of(this: bind&, name: str, made: bool) -> bool {
         put(&ns, this.local(this.c.ei(*e).name));
     }
     for (e&) in this.codes.items() {
-        put(&ns, this.short(*e));
+        put(&ns, this.tname(*e));
     }
     for (r&) in this.results.items() {
         put(&ns, this.result_name(*r));
@@ -761,7 +765,7 @@ attach fn declares_of(this: bind&, name: str, made: bool) -> bool {
         put(&ns, this.cb_name(@cast<u32>(i), true));
     }
     for (t&) in this.traits.items() {
-        val tr = this.short(*t);
+        val tr = this.tname(*t);
         put(&ns, fmt("volt_{}", copy tr));
         val suffixes: str[] = { "_table", "_lend", "_give", "_obj", "_vt" };
         for (suffix) in suffixes {
@@ -909,7 +913,7 @@ attach fn exports(this: bind&) -> std::vec<u32> {
 
 // X_free's name for export struct s
 attach fn free_name(this: bind&, s: u32) -> std::string {
-    var n = this.local(this.c.si(s).name);
+    var n = this.plain(this.c.si(s).name);
     n.append("_free");
     return n;
 }
@@ -1911,9 +1915,86 @@ attach fn relay_shim(this: bind&, k: u32, out: std::string&) -> void {
     out.append(this.relay_fn(fmt2("{}_cb{}_relay", S(this.pkg), copy kk), fmt("relay_{}", copy kk), "call", "data", &ps, r).as_str());
 }
 
-// a declared name as bindings spell it: without the package's own namespace, and as an identifier
-// (mathlib::geo::point<i32> becomes geo_point_i32)
+// a declared type's name in the language being written: as plain, but one that language can't have
+// (has_type) gets a _
 attach fn local(this: bind&, name: str) -> std::string {
+    var n = this.plain(name);
+    if (has_type(this.lang, n.as_str())) {
+        n.push('_');
+    }
+    return n;
+}
+
+// can't a type of the package's be called n in lang's bindings: a word lang keeps, or a type (or a
+// module, or a helper) their code names, which would then mean the package's?
+fn has_type(lang: str, n: str) -> bool {
+    if (lang == "cpp") {
+        return c_taken(n) || has_word(CPP_OWN, n);
+    }
+    if (lang == "rust") {
+        val words: str[] = { "Self", "std", "raw", "TABLE", "AsRef", "Box", "Drop", "Error", "Fn", "FnMut", "Option", "Result", "String", "Vec", "Volt*" };
+        return rust_keyword(n) || has_word(words, n) || has_prefix(words, n);
+    }
+    if (lang == "zig") {
+        return zig_keyword(n) || has_word(ZIG_OWN, n);
+    }
+    if (lang == "python" || lang == "pyi") {
+        return py_keyword(n) || has_word(PY_OWN, n) || has_prefix(PY_OWN, n);
+    }
+    if (lang == "csharp") {
+        // (the first line's are words C# reads specially where a type is named)
+        val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "global",
+            "System", "Action", "Api", "ArgumentException", "Callback", "Callbacks", "Dictionary", "Encoding", "Exception", "Func", "GC", "GCHandle", "IDisposable", "IEnumerable", "IntPtr", "Interlocked", "InvalidOperationException", "LayoutKind", "LibraryImport", "List", "Marshal", "Math", "Native", "NativeMemory", "ObjectDisposedException", "SafeHandle", "Span", "StructLayout", "UnmanagedCallersOnly", "Volt*" };
+        return cs_keyword(n) || has_word(words, n) || has_prefix(words, n);
+    }
+    if (lang == "java") {
+        val words: str[] = { "java", "permits", "sealed", "Arena", "AtomicLong", "AutoCloseable", "Boolean", "Byte", "Callback#", "Cleaner", "Closure#", "ConcurrentHashMap", "Double", "Error", "Exception", "Float", "FunctionDescriptor", "FunctionalInterface", "IllegalArgumentException", "IllegalStateException", "Integer", "Linker", "Long", "Math", "MemoryLayout", "MemorySegment", "MethodHandle", "MethodHandles", "MethodType", "Object", "Override", "ReflectiveOperationException", "RuntimeException", "SegmentAllocator", "Short", "StandardCharsets", "String", "StructLayout", "SuppressWarnings", "SymbolLookup", "System", "ThreadLocal", "Throwable", "UnsatisfiedLinkError", "Void", "Volt*" };
+        return java_keyword(n) || has_word(words, n) || has_prefix(words, n);
+    }
+    if (lang == "go") {
+        val words: str[] = { "Error", "Closure#", "C", "Volt*" };
+        val g = go_name(n);
+        return has_word(words, g.as_str()) || has_prefix(words, g.as_str());
+    }
+    if (lang == "node" || lang == "js" || lang == "ts") {
+        val words: str[] = { "any", "unknown", "never", "number", "bigint", "boolean", "string", "symbol", "object", "void", "undefined", "null", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "while", "with", "yield", "let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "Error", "Symbol", "voltError", "Volt*" };
+        return has_word(words, n) || has_prefix(words, n);
+    }
+    if (lang == "dart") {
+        val words: str[] = { "abstract", "as", "covariant", "deferred", "export", "extension", "external", "factory", "get", "implements", "import", "interface", "late", "library", "mixin", "operator", "part", "required", "set", "static", "typedef", "DynamicLibrary", "Finalizable", "NativeFinalizer", "Platform" };
+        return dart_keyword(n) || has_word(DART_TAKEN, n) || has_prefix(DART_TAKEN, n) || has_word(words, n);
+    }
+    if (lang == "swift") {
+        val words: str[] = { "Type", "Protocol", "any", "some", "Swift", "AnyObject", "Array", "Bool", "CChar", "CustomStringConvertible", "Double", "Error", "Float", "Int", "Int8", "Int16", "Int32", "Int64", "Never", "OpaquePointer", "Optional", "RawRepresentable", "Result", "String", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "UTF8", "Unmanaged", "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeMutablePointer", "UnsafeMutableRawPointer", "UnsafePointer", "UnsafeRawPointer", "Void", "Volt*" };
+        return swift_keyword(n) || has_word(words, n) || has_prefix(words, n);
+    }
+    if (lang == "kotlin") {
+        val words: str[] = { "kotlin", "kotlinx", "platform", "Any", "Arena", "Array", "ArrayList", "AutoCloseable", "AutofreeScope", "Boolean", "Byte", "CFunction", "COpaquePointer", "COpaquePointerVar", "CPointer", "CPointerVar", "CStructVar", "CValue", "Closure#", "Double", "Exception", "ExperimentalUnsignedTypes", "Float", "IllegalStateException", "Int", "List", "Long", "MemScope", "Nothing", "Result", "Short", "StableRef", "String", "ThreadLocal", "Throwable", "UByte", "UInt", "ULong", "UShort", "Unit", "Volt*" };
+        val made: str[] = { "Array", "Var" };
+        var base = n;
+        for (suffix) in made {
+            // (IntArray, ULongVar)
+            if (n.len > suffix.len && ends_with(n, suffix)) {
+                base = n[0..n.len - suffix.len];
+            }
+        }
+        return kt_keyword(n) || has_word(words, n) || has_prefix(words, n) || has_word(words, base);
+    }
+    if (lang == "ruby") {
+        val words: str[] = { "Error", "Pointer", "Fn" };
+        return has_word(words, rb_const(n).as_str());
+    }
+    return false;
+}
+
+// trait t's (see trait_of) name in the language being written
+attach fn tname(this: bind&, t: u32) -> std::string {
+    return this.local(this.short(t).as_str());
+}
+
+// a declared name as bindings spell it: without the package's own namespace, and as an identifier
+// (mathlib::geo::point<i32> becomes geo_point_i32, event_ event)
+attach fn plain(this: bind&, name: str) -> std::string {
     if (name.len > this.pkg.len + 2 && name[0..this.pkg.len] == this.pkg && name[this.pkg.len..this.pkg.len + 2] == "::") {
         return ident_of(name[this.pkg.len + 2..name.len]);
     }
@@ -1959,10 +2040,10 @@ attach fn short(this: bind&, t: u32) -> std::string {
                 // its C name (E!std::vec<T> is E_or_list_T)
                 return fmt("list_{}", this.short(this.list_elem(t)));
             }
-            return this.local(this.c.si(s).name);
+            return this.plain(this.c.si(s).name);
         },
-        .ENUM(e) => { return this.local(this.c.ei(e).name); },
-        .TRAIT_UNION(u) => { return this.local(this.c.ty_name(t).as_str()); },
+        .ENUM(e) => { return this.plain(this.c.ei(e).name); },
+        .TRAIT_UNION(u) => { return this.plain(this.c.ty_name(t).as_str()); },
         .ANYERR => { return S("error"); },
         // (a slice of optionals isn't a slice of their values, nor one of slices a slice of their
         // elements)
@@ -2007,8 +2088,30 @@ attach fn c_named(this: bind&, name: str, cpp: bool) -> std::string {
     }
     var n = S(this.pkg);
     n.push('_');
-    n.append(this.local(name).as_str());
+    n.append(this.plain(name).as_str());
+    // (C has one of each name: a type named as an export fn is, geo_shape, gets a _)
+    if (this.exported.len == 0) {
+        for (f) in this.exports().items() {
+            put(&this.exported, this.c.fi(f).c_name);
+        }
+    }
+    while (has_word(this.exported.items(), n.as_str())) {
+        n.push('_');
+    }
     return n;
+}
+
+// the table of trait t's fns: pkg_T_vt in C, T_vt in C++
+attach fn vt_named(this: bind&, t: u32, cpp: bool) -> std::string {
+    if (cpp) {
+        return fmt("{}_vt", this.tname(t));
+    }
+    return this.c_named(fmt("{}_vt", this.short(t)).as_str(), false);
+}
+
+// what a type's constants start with in C: GEO_COLOR (its name alone, whatever c_named adds)
+attach fn c_prefix(this: bind&, name: str) -> std::string {
+    return upper(fmt2("{}_{}", S(this.pkg), this.plain(name)).as_str());
 }
 
 // an export struct's handle type: a pointer to pkg_X in C, to raw::X in C++
@@ -2325,6 +2428,64 @@ attach fn field_names(this: bind&, s: u32, keep: str[..]) -> std::vec<std::strin
     return ns;
 }
 
+// ns, export struct s's field names, for a language whose classes can't name a type where a field has
+// its name (range: range, in Java and Dart): a field that has the name of a field's type gets a _
+attach fn unhide_types(this: bind&, s: u32, ns: std::vec<std::string>&) -> void {
+    for (f&) in this.c.si(s).fields.items() {
+        var t = f.ty;
+        loop {
+            match (*this.c.t.get(t)) {
+                .ARRAY(e, n) => { t = e; },
+                default => { break; },
+            }
+        }
+        val name = match (*this.c.t.get(t)) {
+            .STRUCT(x) => this.local(this.c.si(x).name),
+            .ENUM(x) => this.local(this.c.ei(x).name),
+            default => { continue; },
+        };
+        for (n&) in ns.items() {
+            if (n.as_str() == name.as_str()) {
+                n.push('_');
+            }
+        }
+    }
+}
+
+// n with a _ (or more) while used has it, and then used has it too: in Go, whose names here begin
+// with a capital, an export fn's can be another's (run_all, runAll) or a type's (make_list, MakeList)
+fn fresh(used: std::vec<std::string>&, n: std::string) -> std::string {
+    var out = move n;
+    loop {
+        var dup = false;
+        for (u&) in used.items() {
+            dup = dup || u.as_str() == out.as_str();
+        }
+        if (!dup) {
+            break;
+        }
+        out.push('_');
+    }
+    put(used, copy out);
+    return out;
+}
+
+// enum (or error set) info's members' names in a language: ident's spelling of each, with a _ (or
+// more) while it's a word in taken (what the language's own enums and classes have) or an earlier
+// one's
+attach fn members(this: bind&, info: enum_info&, ident: fn(str) -> std::string, taken: str[..]) -> std::vec<std::string> {
+    var ns: std::vec<std::string> = {};
+    for (name) in info.names.items() {
+        var n = ident(name);
+        while (has_word(taken, n.as_str())) {
+            n.push('_');
+        }
+        put(&ns, move n);
+    }
+    unique_names(&ns);
+    return ns;
+}
+
 // each of ns gets a _ (or more) while an earlier one has its name
 fn unique_names(ns: std::vec<std::string>&) -> void {
     for (i) in 0..ns.len {
@@ -2450,15 +2611,16 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
         val info = this.c.ei(*e);
         val n = this.c_named(info.name, cpp);
         if (cpp) {
+            val ms = this.members(info, cpp_enumerator, NO_WORDS);
             out.append(fmt2("\nenum class {} : {} {{\n", copy n, S(int_c(info.tag))).as_str());
-            for (i) in 0..info.names.len {
-                out.append(fmt2("    {} = {},\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+            for (i) in 0..ms.len {
+                out.append(fmt2("    {} = {},\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
             }
             out.append("};\n");
         } else {
             out.append(fmt2("\ntypedef {} {};\nenum {{\n", S(int_c(info.tag)), copy n).as_str());
             for (i) in 0..info.names.len {
-                out.append(fmt3("    {}_{} = {},\n", upper(n.as_str()), S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                out.append(fmt3("    {}_{} = {},\n", this.c_prefix(info.name), S(*info.names.at(i)), num(*info.values.at(i))).as_str());
             }
             out.append("};\n");
         }
@@ -2472,11 +2634,12 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
                 if (cpp) {
                     out.append(fmt("struct {} {{\n", copy n).as_str());
                 }
+                val ms = this.members(info, cpp_enumerator, NO_WORDS);
                 for (i) in 0..info.names.len {
                     if (cpp) {
-                        out.append(fmt2("    static constexpr uint32_t {} = {}u;\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                        out.append(fmt2("    static constexpr uint32_t {} = {}u;\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                     } else {
-                        out.append(fmt3("#define {}_{} {}u\n", upper(n.as_str()), S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                        out.append(fmt3("#define {}_{} {}u\n", this.c_prefix(info.name), S(*info.names.at(i)), num(*info.values.at(i))).as_str());
                     }
                 }
                 if (cpp) {
@@ -2489,6 +2652,7 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
     if (cpp) {
         this.cpp_errors(out);
     }
+    var vectors: std::string = {};
     for (x&) in this.slices.items() {
         val n = this.made_name("slice", *x, cpp);
         val elem = this.c_prim(*x, cpp);
@@ -2497,7 +2661,9 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
             out.append(fmt3("    {}({} *p, size_t n) : ptr(p), len(n) {{}}\n    template <size_t N> {}(", copy n, copy elem, copy n).as_str());
             out.append(fmt("{} (&a)[N]) : ptr(a), len(N) {{}}\n", copy elem).as_str());
             if (elem.as_str() != "bool") {
-                out.append(fmt2("    {}(std::vector<{}> &v) : ptr(v.data()), len(v.size()) {{}}\n", copy n, copy elem).as_str());
+                // (written after the structs: clang reads a vector's functions where they're named)
+                out.append(fmt2("    {}(std::vector<{}> &v);\n", copy n, copy elem).as_str());
+                vectors.append(fmt3("inline {}::{}(std::vector<{}> &v) : ptr(v.data()), len(v.size()) {{}}\n", copy n, copy n, copy elem).as_str());
             }
             out.append("};\n");
         } else {
@@ -2564,9 +2730,7 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
     // a trait's object: its fns' table, the object, and what frees it (null when it's only lent)
     for (t&) in this.traits.items() {
         val tn = this.c.ty_name(*t);
-        var vt = this.short(*t);
-        vt.append("_vt");
-        val vtn = this.c_named(vt.as_str(), cpp);
+        val vtn = this.vt_named(*t, cpp);
         var on = this.c_named(this.short(*t).as_str(), cpp);
         if (cpp) {
             on.append("_obj");
@@ -2620,11 +2784,13 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
             default => {},
         }
     }
+    if (vectors.len() > 0) {
+        out.append("\n");
+        out.append(vectors.as_str());
+    }
     // the traits' tables: each fn takes the object first
     for (t&) in this.traits.items() {
-        var vt = this.short(*t);
-        vt.append("_vt");
-        out.append(fmt2("\n// trait {}'s fns, each taking the object first\nstruct {} {{\n", this.c.ty_name(*t), this.c_named(vt.as_str(), cpp)).as_str());
+        out.append(fmt2("\n// trait {}'s fns, each taking the object first\nstruct {} {{\n", this.c.ty_name(*t), this.vt_named(*t, cpp)).as_str());
         for (f&) in this.fns_of(*t).items() {
             out.append(fmt("    {};\n", this.c_fn_decl(&f.params, f.ret, this.vt_member(*t, f.name, cpp).as_str(), cpp)).as_str());
         }
@@ -2682,6 +2848,14 @@ fn cpp_keyword(s: str) -> bool {
         }
     }
     return false;
+}
+
+// an enum's or an error set's member's name in C++: one C++ can't declare gets a _
+fn cpp_enumerator(s: str) -> std::string {
+    if (c_taken(s)) {
+        return fmt("{}_", S(s));
+    }
+    return S(s);
 }
 
 fn cpp_ident(s: str) -> std::string {
@@ -2794,7 +2968,7 @@ attach fn cpp_param(this: bind&, t: u32, name0: str, ty: std::string&, arg: std:
             arg.append(fmt("{}.release()", S(name)).as_str());
         },
         .TRAIT(i) => {
-            val cls = this.short(this.trait_of(t));
+            val cls = this.tname(this.trait_of(t));
             if (this.is_ref(t)) {
                 ty.append(fmt2("{} &{}", copy cls, S(name)).as_str());
                 arg.append(fmt2("{}_lend({})", copy cls, S(name)).as_str());
@@ -3033,7 +3207,7 @@ attach fn cpp_ret(this: bind&, t: u32) -> std::string {
             val r = this.fn_parts(t, &ps);
             return fmt("std::function<{}>", this.cpp_sig(&ps, r));
         },
-        .TRAIT(i) => { return fmt("std::unique_ptr<{}>", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("std::unique_ptr<{}>", this.tname(this.trait_of(t))); },
         default => { return this.c_prim(t, true); },
     }
 }
@@ -3072,7 +3246,7 @@ attach fn cpp_value(this: bind&, t: u32, r: str) -> std::string {
             return out;
         },
         .TRAIT(i) => {
-            val cls = this.short(this.trait_of(t));
+            val cls = this.tname(this.trait_of(t));
             return fmt3("std::unique_ptr<{}>(new volt_{}({}))", copy cls, copy cls, S(r));
         },
         default => { return S(r); },
@@ -3103,7 +3277,7 @@ attach fn cpp_body(this: bind&, f: u32, args: std::string) -> std::string {
 // it takes s as its first parameter, or makes one (returns s, or E!s)
 attach fn member_of(this: bind&, f: u32, s: u32) -> str? {
     val info = this.c.fi(f);
-    var prefix = this.local(this.c.si(s).name);
+    var prefix = this.plain(this.c.si(s).name);
     prefix.push('_');
     if (!starts_with(info.c_name, prefix.as_str()) || info.c_name.len == prefix.len()) {
         return null;
@@ -3138,6 +3312,108 @@ attach fn makes(this: bind&, f: u32) -> u32? {
     }
     return null;
 }
+
+// what method m (see member_of) of an export struct, export fn f, is called in class cls of the
+// language being written: m, with a _ after it when that's a word the language keeps, or what the
+// class has already (close, which frees it: one of the package's by that name would hide it)
+attach fn method_name(this: bind&, f: u32, m: str, cls: str) -> std::string {
+    val l = this.lang;
+    if (l == "zig") {
+        return this.zig_method(m);
+    }
+    var n = S(m);
+    if (l == "go") {
+        n = go_name(m);
+    } else if (l == "python" || l == "pyi") {
+        n = py_method(m);
+    }
+    var taken = has_word(own_methods(l), n.as_str()) || has_prefix(own_methods(l), n.as_str()) || n.as_str() == cls;
+    if (l == "cpp" || l == "dart" || l == "swift" || l == "kotlin") {
+        // (inside the class a method hides the type of its name: server.client() gives a client)
+        taken = taken || this.declares(n.as_str());
+    }
+    // (a toString giving text and Java's hashCode giving an int are the class's own, overridden)
+    if (this.c.fi(f).params.len == 1 && this.class_of(f) != null) {
+        val r = this.c.fi(f).ret;
+        if (m == "toString") {
+            taken = (l == "java" && this.java_ty(r, false).as_str() != "String") || (l == "dart" && this.dart_ret(r).as_str() != "String") || l == "kotlin";
+        } else if (m == "hashCode") {
+            taken = (l == "java" && this.java_ty(r, false).as_str() != "int") || l == "dart" || l == "kotlin";
+        }
+    }
+    if (taken) {
+        n.push('_');
+    }
+    if (l == "cpp") {
+        return cpp_ident(n.as_str());
+    }
+    if (l == "rust") {
+        return rust_ident(n.as_str());
+    }
+    if (l == "csharp") {
+        return cs_ident(n.as_str());
+    }
+    if (l == "java") {
+        return java_ident(n.as_str());
+    }
+    if (l == "dart") {
+        return dart_ident(n.as_str());
+    }
+    if (l == "swift") {
+        return swift_ident(n.as_str());
+    }
+    if (l == "kotlin") {
+        return kt_ident(n.as_str());
+    }
+    return n;
+}
+
+// the methods lang's class of an export struct has itself, whatever the struct (an entry ending in *
+// is what a name starts with)
+fn own_methods(lang: str) -> str[..] {
+    if (lang == "cpp") {
+        return CPP_HANDLE[..];
+    }
+    if (lang == "rust") {
+        return RUST_HANDLE[..];
+    }
+    if (lang == "python" || lang == "pyi") {
+        return PY_HANDLE[..];
+    }
+    if (lang == "csharp") {
+        return CS_HANDLE[..];
+    }
+    if (lang == "java") {
+        return JAVA_HANDLE[..];
+    }
+    if (lang == "go") {
+        return GO_MEMBERS[..];
+    }
+    if (lang == "node" || lang == "js" || lang == "ts") {
+        return JS_MEMBERS[..];
+    }
+    if (lang == "lua") {
+        return LUA_MEMBERS[..];
+    }
+    if (lang == "dart") {
+        return DART_MEMBERS[..];
+    }
+    if (lang == "swift") {
+        return SWIFT_MEMBERS[..];
+    }
+    if (lang == "kotlin") {
+        return KT_MEMBERS[..];
+    }
+    return RB_MEMBERS[..];
+}
+
+val CPP_HANDLE: str[] = { "get", "release", "borrow" };
+val RUST_HANDLE: str[] = { "from_raw", "as_raw", "into_raw" };
+val PY_HANDLE: str[] = { "close", "staticmethod", "_h", "_own", "_busy", "_wrap", "_lent", "_lend", "_lend_to", "_give", "__*" };
+val CS_HANDLE: str[] = { "h", "Make", "Dispose", "Finalize", "Equals", "GetHashCode", "GetType", "MemberwiseClone", "ReferenceEquals", "ToString" };
+val JAVA_HANDLE: str[] = { "make", "free", "idle", "handle", "release", "close", "clone", "finalize", "getClass", "notify", "notifyAll", "wait" };
+val SWIFT_MEMBERS: str[] = { "close" };
+val KT_MEMBERS: str[] = { "close", "toString", "hashCode", "equals" };
 
 // the class an export fn is a member of (and its member name)
 attach fn class_of(this: bind&, f: u32) -> u32? {
@@ -3193,7 +3469,7 @@ attach fn cpp_text(this: bind&) -> std::string {
     // the traits' and the handles' classes, declared for the handles' methods (one can give a list
     // of a class defined after it)
     for (t&) in this.traits.items() {
-        out.append(fmt("class {};\n", this.short(*t)).as_str());
+        out.append(fmt("class {};\n", this.tname(*t)).as_str());
     }
     for (s&) in this.handles.items() {
         out.append(fmt("class {};\n", this.local(this.c.si(*s).name)).as_str());
@@ -3232,9 +3508,9 @@ attach fn cpp_text(this: bind&) -> std::string {
             if (first == 0 && m == "new") {
                 out.append(fmt2("    {}({});\n", copy cls, move ps).as_str());
             } else if (first == 0) {
-                out.append(fmt3("    static {} {}({});\n", this.cpp_ret(info.ret), cpp_member(m), move ps).as_str());
+                out.append(fmt3("    static {} {}({});\n", this.cpp_ret(info.ret), this.method_name(e.f, m, cls.as_str()), move ps).as_str());
             } else {
-                out.append(fmt3("    {} {}({});\n", this.cpp_ret(info.ret), cpp_member(m), move ps).as_str());
+                out.append(fmt3("    {} {}({});\n", this.cpp_ret(info.ret), this.method_name(e.f, m, cls.as_str()), move ps).as_str());
             }
         }
         out.append("};\n");
@@ -3280,7 +3556,7 @@ attach fn cpp_text(this: bind&) -> std::string {
                     default => { out.append("    p_ = r;\n}\n"); },
                 }
             } else {
-                out.append(fmt4("\ninline {} {}::{}({}) {{\n", this.cpp_ret(info.ret), copy cls, cpp_member(m), move ps).as_str());
+                out.append(fmt4("\ninline {} {}::{}({}) {{\n", this.cpp_ret(info.ret), copy cls, this.method_name(e.f, m, cls.as_str()), move ps).as_str());
                 out.append(this.cpp_body(e.f, move args).as_str());
                 out.append("}\n");
             }
@@ -3292,15 +3568,6 @@ attach fn cpp_text(this: bind&) -> std::string {
     }
     out.append(fmt("\n}  // namespace {}\n", S(this.pkg)).as_str());
     return out;
-}
-
-// a method's name in its C++ class: get, release and borrow are the class's own
-fn cpp_member(m: str) -> std::string {
-    var n = cpp_ident(m);
-    if (n.as_str() == "get" || n.as_str() == "release" || n.as_str() == "borrow") {
-        n.push('_');
-    }
-    return n;
 }
 
 // an export fn's name in C++: a generic's instances are overloads of its name, unless two take the
@@ -3319,12 +3586,14 @@ attach fn cpp_fn_name(this: bind&, f: u32) -> std::string {
     return this.cpp_free_name(this.c.fn_decl_of(info.decl)->name);
 }
 
+// what a package's namespace has in its C++ bindings, whatever the package
+val CPP_OWN: str[] = { "std", "raw", "str", "text", "error", "error_name", "hold", "take_text", "give_text", "take_list", "volt_bits" };
+
 // a wrapper's name in the C++ namespace: one the header declares itself (raw, str, hold, a type of
 // the package's) gets a _
 attach fn cpp_free_name(this: bind&, name: str) -> std::string {
     var n = cpp_ident(name);
-    val words: str[] = { "raw", "str", "text", "error", "error_name", "hold", "take_text", "give_text", "take_list", "volt_bits" };
-    while (has_word(words, n.as_str()) || this.declares(n.as_str())) {
+    while (has_word(CPP_OWN, n.as_str()) || this.declares(n.as_str())) {
         n.push('_');
     }
     return n;
@@ -3344,7 +3613,7 @@ attach fn cpp_params_of(this: bind&, f: u32) -> std::string {
 // overrides, and volt_T, a T Volt gave out
 attach fn cpp_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val cls = this.short(t);
+    val cls = this.tname(t);
     val fns = this.fns_of(t);
     out.append(fmt3("\n// trait {}: subclass it to hand Volt a {} (an override mustn't throw: Volt code doesn't\n// unwind); one Volt gives back is a volt_{}\nclass ", this.c.ty_name(t), copy cls, copy cls).as_str());
     out.append(fmt2("{} {{\npublic:\n    virtual ~{}() = default;\n", copy cls, copy cls).as_str());
@@ -3451,7 +3720,7 @@ attach fn simple_value(this: bind&, t: u32) -> bool {
 // ---------- Rust ----------
 
 fn rust_keyword(s: str) -> bool {
-    val words: str[] = { "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try" };
+    val words: str[] = { "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "gen", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try" };
     for (w) in words {
         if (w == s) {
             return true;
@@ -3535,7 +3804,7 @@ attach fn rust_ty(this: bind&, t: u32) -> std::string {
         .HANDLE(s) => { return fmt("*mut raw::{}", this.local(this.c.si(s).name)); },
         .TEXT(x) => { return S("VoltText"); },
         .CLOSURE(i) => { return this.rust_fn_ty(t, true); },
-        .TRAIT(i) => { return fmt("{}_obj", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("{}_obj", this.tname(this.trait_of(t))); },
         .LIST(x) => { return fmt("VoltList<{}>", this.rust_ty(this.view_of(this.list_elem(x)))); },
     }
 }
@@ -3791,7 +4060,7 @@ attach fn rust_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std:
             arg.append(this.rust_give(t, n.as_str()).as_str());
         },
         .TRAIT(i) => {
-            val tr = this.short(this.trait_of(t));
+            val tr = this.tname(this.trait_of(t));
             if (this.is_ref(t)) {
                 // lent for the call
                 ty.append(fmt2("{}: &mut dyn {}", copy n, copy tr).as_str());
@@ -3911,7 +4180,7 @@ attach fn rust_ret(this: bind&, t: u32) -> std::string {
         .OPT(x) => { return fmt("Option<{}>", this.rust_elem(x)); },
         .LIST(x) => { return fmt("Vec<{}>", this.rust_elem(this.list_elem(t))); },
         .RESULT(e, x) => { return fmt("Result<{}, Error>", this.rust_ret(x)); },
-        .TRAIT(i) => { return fmt("Box<dyn {}>", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("Box<dyn {}>", this.tname(this.trait_of(t))); },
         .CLOSURE(i) => {
             var ps: std::vec<u32> = {};
             val r = this.fn_parts(t, &ps);
@@ -3943,7 +4212,7 @@ attach fn rust_value(this: bind&, t: u32, r: str) -> std::string {
                 default => { return fmt("{}.take(|x| *x)", S(r)); },
             }
         },
-        .TRAIT(i) => { return fmt2("Box::new(volt_{}({}))", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("Box::new(volt_{}({}))", this.tname(this.trait_of(t)), S(r)); },
         .CLOSURE(i) => {
             // a closure Volt gave out: freed when the Box goes (o, captured whole)
             var ps: std::vec<u32> = {};
@@ -3979,7 +4248,7 @@ attach fn rust_body(this: bind&, f: u32, args: std::string, pre: std::string) ->
 // Box<dyn T>), the table calling a Rust object's fns, and volt_T, a T Volt gave out
 attach fn rust_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tr = this.short(t);
+    val tr = this.tname(t);
     val fns = this.fns_of(t);
     out.append(fmt4("\n/// trait {}: implement it to hand Volt a {} (lent: &mut dyn {}; given: Box<dyn {}>,\n", this.c.ty_name(t), copy tr, copy tr, copy tr).as_str());
     out.append(fmt2("/// which Volt drops); one Volt gives back is a volt_{}\npub trait {} {{\n", copy tr, copy tr).as_str());
@@ -4043,7 +4312,8 @@ attach fn rust_text(this: bind&) -> std::string {
     var out: std::string = {};
     out.append(fmt("// {}: generated by voltc bindings; the Volt package for Rust. Link the library\n", S(this.pkg)).as_str());
     out.append("// yourself (-l NAME, or #[link] in a build script): shared or static. Module raw has the C\n// functions; the functions and types here wrap them (errors come back as Err(Error)).\n");
-    out.append("#![allow(non_camel_case_types, non_upper_case_globals, non_snake_case, dead_code, unused_mut, unused_unsafe, clippy::all)]\n");
+    // (an array by value crosses as C's struct of one does: rustc warns of it all the same)
+    out.append("#![allow(non_camel_case_types, non_upper_case_globals, non_snake_case, dead_code, unused_mut, unused_unsafe, unsafe_op_in_unsafe_fn, improper_ctypes, improper_ctypes_definitions, clippy::all)]\n");
     if (this.uses_str || this.texts.len > 0) {
         out.append("\n/// a Volt str: bytes and a length (no terminator)\n#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct VoltStr {\n    pub ptr: *const u8,\n    pub len: usize,\n}\n\nimpl VoltStr {\n    pub fn from(s: &str) -> VoltStr {\n        VoltStr { ptr: s.as_ptr(), len: s.len() }\n    }\n    /// the bytes (valid as long as what the str points into)\n    pub unsafe fn bytes<'a>(self) -> &'a [u8] {\n        if self.len == 0 {\n            return &[];\n        }\n        std::slice::from_raw_parts(self.ptr, self.len)\n    }\n    /// the text (valid as long as what the str points into; bytes that aren't UTF-8 end it)\n    pub unsafe fn as_str<'a>(self) -> &'a str {\n        let b = self.bytes();\n        match std::str::from_utf8(b) {\n            Ok(s) => s,\n            Err(e) => std::str::from_utf8_unchecked(&b[..e.valid_up_to()]),\n        }\n    }\n    /// a copy of the text\n    pub unsafe fn to_string(self) -> String {\n        String::from_utf8_lossy(self.bytes()).into_owned()\n    }\n}\n");
     }
@@ -4065,8 +4335,9 @@ attach fn rust_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         out.append(fmt2("\n#[repr({})]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum {} {{\n", S(info.tag.name()), this.local(info.name)).as_str());
-        for (i) in 0..info.names.len {
-            out.append(fmt2("    {} = {},\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+        val ms = this.members(info, rust_ident, NO_WORDS);
+        for (i) in 0..ms.len {
+            out.append(fmt2("    {} = {},\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
         }
         out.append("}\n");
     }
@@ -4076,8 +4347,9 @@ attach fn rust_text(this: bind&) -> std::string {
                 val info = this.c.ei(e);
                 out.append(fmt2("\n/// the codes of error set {} (0 means no error)\npub struct {};\n", S(info.name), this.local(info.name)).as_str());
                 out.append(fmt("impl {} {{\n", this.local(info.name)).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt2("    pub const {}: u32 = {};\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                val ms = this.members(info, rust_ident, NO_WORDS);
+                for (i) in 0..ms.len {
+                    out.append(fmt2("    pub const {}: u32 = {};\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
                 out.append("}\n");
             },
@@ -4123,7 +4395,7 @@ attach fn rust_text(this: bind&) -> std::string {
     }
     // a trait's object (its fns' table and the object; drop: None when it's lent) and table
     for (t&) in this.traits.items() {
-        val tr = this.short(*t);
+        val tr = this.tname(*t);
         out.append(fmt4("\n/// trait {}: a table of its fns and the object they're called on; drop frees the object\n/// (None: it's lent)\n#[repr(C)]\npub struct {}_obj {{\n    pub vt: *const {}_vt,\n{}", this.c.ty_name(*t), copy tr, copy tr, S("")).as_str());
         out.append("    pub self_: *mut std::os::raw::c_void,\n    pub drop: Option<extern \"C\" fn(*mut std::os::raw::c_void)>,\n}\n");
         out.append(fmt2("\n/// trait {}'s fns, each taking the object first\n#[repr(C)]\npub struct {}_vt {{\n", this.c.ty_name(*t), copy tr).as_str());
@@ -4148,7 +4420,7 @@ attach fn rust_text(this: bind&) -> std::string {
         out.append(fmt("\n    /// export struct {}, behind a handle\n    #[repr(C)]\n    pub struct ", S(this.c.si(*s).name)).as_str());
         out.append(fmt("{} {\n        _private: [u8; 0],\n    }\n", this.local(this.c.si(*s).name)).as_str());
     }
-    out.append("\n    extern \"C\" {\n");
+    out.append("\n    unsafe extern \"C\" {\n");
     for (e&) in ents.items() {
         var args: std::string = {};
         val s = e.free_of;
@@ -4222,7 +4494,7 @@ attach fn rust_text(this: bind&) -> std::string {
             if (gens.len() > 0) {
                 gens = fmt("<{}>", move gens);
             }
-            out.append(fmt4("    pub fn {}{}({}) -> {} {{\n", rust_ident(m), move gens, move ps, this.rust_ret(info.ret)).as_str());
+            out.append(fmt4("    pub fn {}{}({}) -> {} {{\n", this.method_name(e.f, m, ""), move gens, move ps, this.rust_ret(info.ret)).as_str());
             var body = this.rust_body(e.f, move args, move pre);
             out.append(indent(body.as_str()).as_str());
             out.append("    }\n");
@@ -4307,7 +4579,7 @@ attach fn zig_ty(this: bind&, t: u32) -> std::string {
         .HANDLE(s) => { return fmt("*raw.{}", this.local(this.c.si(s).name)); },
         .TEXT(x) => { return S("VoltText"); },
         .CLOSURE(i) => { return this.zig_fn_ty(t, true); },
-        .TRAIT(i) => { return fmt("{}_obj", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("{}_obj", this.tname(this.trait_of(t))); },
         .LIST(x) => { return fmt("VoltList({})", this.zig_ty(this.view_of(this.list_elem(x)))); },
     }
 }
@@ -4403,6 +4675,9 @@ fn zig_field(name: str) -> std::string {
     return S(name);
 }
 
+// what a package's Zig bindings declare, whatever the package
+val ZIG_OWN: str[] = { "std", "raw", "Error", "err_of", "code_of", "VoltStr", "VoltText", "VoltSlice", "VoltOpt", "VoltArray", "VoltList" };
+
 // an export fn's name in Zig: a keyword is @"name"; one the file declares itself (raw, std,
 // VoltStr, a type of the package's) gets a _
 attach fn zig_fn_name(this: bind&, name: str) -> std::string {
@@ -4410,11 +4685,20 @@ attach fn zig_fn_name(this: bind&, name: str) -> std::string {
         return zig_field(name);
     }
     var n = S(name);
-    val words: str[] = { "std", "raw", "Error", "err_of", "code_of", "print", "VoltStr", "VoltText", "VoltSlice", "VoltOpt", "VoltArray" };
-    while (has_word(words, n.as_str()) || this.declares_of(n.as_str(), false)) {
+    while (n.as_str() == "print" || has_word(ZIG_OWN, n.as_str()) || this.declares_of(n.as_str(), false)) {
         n.push('_');
     }
     return n;
+}
+
+// a method's name in its handle's Zig struct: a keyword is @"name"; one the struct has already (raw,
+// deinit), or that would make a name the struct's own code uses mean two things, gets a _
+attach fn zig_method(this: bind&, name: str) -> std::string {
+    var n = S(name);
+    while (n.as_str() == "deinit" || n.as_str() == "self" || has_word(ZIG_OWN, n.as_str()) || this.declares_of(n.as_str(), false)) {
+        n.push('_');
+    }
+    return zig_field(n.as_str());
 }
 
 // Zig doesn't let a parameter shadow a declaration: a name the file declares gets a _
@@ -4442,7 +4726,7 @@ attach fn zig_name(this: bind&, name: str) -> std::string {
         }
     }
     for (t&) in this.traits.items() {
-        val tr = this.short(*t);
+        val tr = this.tname(*t);
         val suffixes: str[] = { "_table", "_lend", "_give", "_obj", "_vt" };
         for (suffix) in suffixes {
             if (name == fmt2("{}{}", copy tr, S(suffix)).as_str()) {
@@ -4650,7 +4934,7 @@ attach fn zig_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std::
             arg.append(this.zig_give(t, name).as_str());
         },
         .TRAIT(i) => {
-            val tr = this.short(this.trait_of(t));
+            val tr = this.tname(this.trait_of(t));
             ty.append(fmt("{}: anytype", S(name)).as_str());
             if (this.is_ref(t)) {
                 // a pointer to any type with the trait's fns, lent for the call
@@ -4759,7 +5043,7 @@ attach fn zig_ret(this: bind&, t: u32) -> std::string {
             return this.zig_ty(t);
         },
         .RESULT(e, x) => { return fmt("Error!{}", this.zig_ret(x)); },
-        .TRAIT(i) => { return fmt("volt_{}", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("volt_{}", this.tname(this.trait_of(t))); },
         .CLOSURE(i) => { return fmt("fn{}", unum(@cast<u64>(i))); },
         default => { return this.zig_ty(t); },
     }
@@ -4782,7 +5066,7 @@ attach fn zig_value(this: bind&, t: u32, r: str) -> std::string {
                 default => { return S(r); },
             }
         },
-        .TRAIT(i) => { return fmt2("volt_{}{{ .o = {} }}", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("volt_{}{{ .o = {} }}", this.tname(this.trait_of(t)), S(r)); },
         .CLOSURE(i) => { return fmt2("fn{}{{ .c = {} }}", unum(@cast<u64>(i)), S(r)); },
         .ARRAY(e, n) => { return fmt("{}.v", S(r)); },
         default => { return S(r); },
@@ -4820,7 +5104,7 @@ val ZIG_MEMBERS: str[] = { "o", "deinit", "self", "r", "p", "q", "t", "d", "u", 
 
 attach fn zig_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tr = this.short(t);
+    val tr = this.tname(t);
     val fns = this.fns_of(t);
     var names: std::string = {};
     for (f&) in fns.items() {
@@ -4888,7 +5172,7 @@ attach fn zig_text(this: bind&) -> std::string {
         val info = this.c.ei(*e);
         out.append(fmt2("\npub const {} = enum({}) {{\n", this.local(info.name), S(info.tag.name())).as_str());
         for (i) in 0..info.names.len {
-            out.append(fmt2("    {} = {},\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+            out.append(fmt2("    {} = {},\n", zig_field(*info.names.at(i)), num(*info.values.at(i))).as_str());
         }
         out.append("};\n");
     }
@@ -4898,7 +5182,7 @@ attach fn zig_text(this: bind&) -> std::string {
                 val info = this.c.ei(e);
                 out.append(fmt2("\n/// the codes of error set {} (0 means no error)\npub const {} = struct {{\n", S(info.name), this.local(info.name)).as_str());
                 for (i) in 0..info.names.len {
-                    out.append(fmt2("    pub const {}: u32 = {};\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                    out.append(fmt2("    pub const {}: u32 = {};\n", zig_field(*info.names.at(i)), num(*info.values.at(i))).as_str());
                 }
                 out.append("};\n");
             },
@@ -4907,19 +5191,26 @@ attach fn zig_text(this: bind&) -> std::string {
     }
     if (this.codes.len > 0) {
         val codes = this.all_codes();
-        out.append("\n/// the errors Volt functions return (Unknown: a code this file doesn't know)\npub const Error = error{");
+        // (the package can have an Unknown of its own)
+        var unknown = S("Unknown");
         for (c&) in codes.items() {
-            out.append(fmt(" {},", S(c.name)).as_str());
+            if (c.name == "Unknown") {
+                unknown.push('_');
+            }
         }
-        out.append(" Unknown };\n\npub fn err_of(code: u32) Error {\n    return switch (code) {\n");
+        out.append(fmt("\n/// the errors Volt functions return ({}: a code this file doesn't know)\npub const Error = error{{", copy unknown).as_str());
         for (c&) in codes.items() {
-            out.append(fmt2("        {} => error.{},\n", num(c.code), S(c.name)).as_str());
+            out.append(fmt(" {},", zig_field(c.name)).as_str());
         }
-        out.append("        else => error.Unknown,\n    };\n}\n\n/// an error's code, for Volt (a callback's error)\npub fn code_of(e: Error) u32 {\n    return switch (e) {\n");
+        out.append(fmt(" {} }};\n\npub fn err_of(code: u32) Error {{\n    return switch (code) {{\n", copy unknown).as_str());
         for (c&) in codes.items() {
-            out.append(fmt2("        error.{} => {},\n", S(c.name), num(c.code)).as_str());
+            out.append(fmt2("        {} => error.{},\n", num(c.code), zig_field(c.name)).as_str());
         }
-        out.append("        error.Unknown => 0xffffffff,\n    };\n}\n");
+        out.append(fmt("        else => error.{},\n    }};\n}}\n\n/// an error's code, for Volt (a callback's error)\npub fn code_of(e: Error) u32 {{\n    return switch (e) {{\n", copy unknown).as_str());
+        for (c&) in codes.items() {
+            out.append(fmt2("        error.{} => {},\n", zig_field(c.name), num(c.code)).as_str());
+        }
+        out.append(fmt("        error.{} => 0xffffffff,\n    }};\n}}\n", move unknown).as_str());
     }
     for (s&) in this.structs.items() {
         val info = this.c.si(*s);
@@ -4962,7 +5253,7 @@ attach fn zig_text(this: bind&) -> std::string {
     }
     // a trait's object (its fns' table and the object; drop: null when it's lent) and table
     for (t&) in this.traits.items() {
-        val tr = this.short(*t);
+        val tr = this.tname(*t);
         out.append(fmt4("\n/// trait {}: a table of its fns and the object they're called on; drop frees the object\n/// (null: it's lent)\npub const {}_obj = extern struct {{\n    vt: *const {}_vt,\n{}", this.c.ty_name(*t), copy tr, copy tr, S("")).as_str());
         out.append("    self: ?*anyopaque,\n    drop: ?*const fn (?*anyopaque) callconv(.c) void,\n};\n");
         out.append(fmt2("\n/// trait {}'s fns, each taking the object first\npub const {}_vt = extern struct {{\n", this.c.ty_name(*t), copy tr).as_str());
@@ -5037,7 +5328,7 @@ attach fn zig_text(this: bind&) -> std::string {
                 }
                 this.zig_param(info.params.at(k).ty, ns.at(k - first).as_str(), &ps, &args, &pre);
             }
-            out.append(fmt3("\n    pub fn {}({}) {} {{\n", S(m), move ps, this.zig_ret(info.ret)).as_str());
+            out.append(fmt3("\n    pub fn {}({}) {} {{\n", this.zig_method(m), move ps, this.zig_ret(info.ret)).as_str());
             var body = this.zig_body(e.f, move args, move pre);
             out.append(indent(body.as_str()).as_str());
             out.append("    }\n");
@@ -5143,7 +5434,7 @@ attach fn py_ty(this: bind&, t: u32) -> std::string {
         .HANDLE(s) => { return S("ctypes.c_void_p"); },
         .TEXT(x) => { return S("VoltText"); },
         .CLOSURE(i) => { return this.py_fn_ty(t, true); },
-        .TRAIT(i) => { return fmt("{}_obj", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("{}_obj", this.tname(this.trait_of(t))); },
         .LIST(x) => { return this.made_name("list", this.list_elem(x), true); },
     }
 }
@@ -5247,7 +5538,7 @@ attach fn py_arg(this: bind&, t: u32, name: str, conv: std::string&, pre: std::s
             if (this.is_ref(t)) {
                 gift = S("None");
             }
-            pre.append(fmt5("    _{}_o, _{}_k = _as_{}({}, {})\n", S(name), S(name), this.short(this.trait_of(t)), S(name), move gift).as_str());
+            pre.append(fmt5("    _{}_o, _{}_k = _as_{}({}, {})\n", S(name), S(name), this.tname(this.trait_of(t)), S(name), move gift).as_str());
             conv.append(fmt("_{}_o", S(name)).as_str());
         },
         default => { conv.append(this.py_in(t, name).as_str()); },
@@ -5496,7 +5787,7 @@ attach fn py_value(this: bind&, t: u32, r: str) -> std::string {
             }
             return fmt2("_list({}, lambda _x: {})", S(r), move c);
         },
-        .TRAIT(i) => { return fmt2("_volt_{}({})", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("_volt_{}({})", this.tname(this.trait_of(t)), S(r)); },
         .CLOSURE(i) => { return fmt2("VoltFn({}, _call{})", S(r), unum(@cast<u64>(i))); },
         .ARRAY(e, n) => { return fmt("list({}.v)", S(r)); },
         .SLICE(x) => {
@@ -5677,7 +5968,7 @@ attach fn py_check(this: bind&) -> compile_error!void {
 // them, a result ctypes can't return going through the library's relay)
 attach fn py_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tr = this.short(t);
+    val tr = this.tname(t);
     val fns = this.fns_of(t);
     out.append(fmt4("\n\nclass {}(abc.ABC):\n    \"\"\"trait {}: subclass it to hand Volt a {} (lent, or given: Volt drops it); one Volt\n    gives out is a {} too\"\"\"\n", copy tr, this.c.ty_name(t), copy tr, copy tr).as_str());
     for (f&) in fns.items() {
@@ -5722,7 +6013,7 @@ attach fn py_trait(this: bind&, k: u32, out: std::string&) -> void {
         if (this.by_out(f.ret)) {
             fs.append(fmt3("_{}_out_{}(_{})", copy tr, S(f.name), S(f.name)).as_str());
             held.append(fmt("_fn(fs[{}]), ", copy jj).as_str());
-            vt.append(fmt3("ctypes.cast(_lib.{}_{}_relay, _{}_vt_", this.c_named(tr.as_str(), false), S(f.name), copy tr).as_str());
+            vt.append(fmt3("ctypes.cast(_lib.{}_{}_relay, _{}_vt_", this.c_named(this.short(t).as_str(), false), S(f.name), copy tr).as_str());
             vt.append(fmt("{})", S(f.name)).as_str());
         } else {
             fs.append(fmt3("_{}_vt_{}(_{})", copy tr, S(f.name), S(f.name)).as_str());
@@ -5762,7 +6053,7 @@ attach fn py_text(this: bind&) -> std::string {
     // the functions and classes first: the helpers they use come before them
     var body: std::string = {};
     for (t&) in this.traits.items() {
-        val tr = this.short(*t);
+        val tr = this.tname(*t);
         for (f&) in this.fns_of(*t).items() {
             body.append(fmt3("\n_{}_vt_{} = {}", copy tr, S(f.name), this.py_cfn(&f.params, f.ret, true, false)).as_str());
             if (this.by_out(f.ret)) {
@@ -5896,7 +6187,7 @@ attach fn py_text(this: bind&) -> std::string {
             if (!is_method) {
                 body.append("\n    @staticmethod");
             }
-            body.append(fmt2("\n    def {}({}):\n", S(m), move names).as_str());
+            body.append(fmt2("\n    def {}({}):\n", this.method_name(e.f, m, ""), move names).as_str());
             var b = this.py_body(e.f, move conv, move pre, move after);
             body.append(indent(b.as_str()).as_str());
         }
@@ -5979,8 +6270,9 @@ attach fn py_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         out.append(fmt("\n\nclass {}:\n", this.local(info.name)).as_str());
-        for (i) in 0..info.names.len {
-            out.append(fmt2("    {} = {}\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+        val ms = this.members(info, py_method, PY_ENUM);
+        for (i) in 0..ms.len {
+            out.append(fmt2("    {} = {}\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
         }
     }
     if (this.codes.len > 0) {
@@ -5991,8 +6283,9 @@ attach fn py_text(this: bind&) -> std::string {
             .ENUM(e) => {
                 val info = this.c.ei(e);
                 out.append(fmt2("\n\nclass {}(Error):\n    \"\"\"error set {}: its codes (0 means no error)\"\"\"\n", this.local(info.name), S(info.name)).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt2("    {} = {}\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                val ms = this.members(info, py_method, PY_ERROR);
+                for (i) in 0..ms.len {
+                    out.append(fmt2("    {} = {}\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
             },
             default => {},
@@ -6028,8 +6321,8 @@ attach fn py_text(this: bind&) -> std::string {
         put(&named, this.py_ty(*lt));
     }
     for (t&) in this.traits.items() {
-        put(&named, fmt("{}_vt", this.short(*t)));
-        put(&named, fmt("{}_obj", this.short(*t)));
+        put(&named, fmt("{}_vt", this.tname(*t)));
+        put(&named, fmt("{}_obj", this.tname(*t)));
     }
     for (rt&) in this.results.items() {
         put(&named, this.result_name(*rt));
@@ -6072,7 +6365,7 @@ attach fn py_text(this: bind&) -> std::string {
         out.append(fmt2("\n{}._fields_ = [(\"ptr\", ctypes.POINTER({})), (\"len\", ctypes.c_size_t), (\"owner\", ctypes.c_void_p), (\"drop\", ctypes.CFUNCTYPE(None, ctypes.c_void_p))]", this.py_ty(*lt), this.py_ty(this.view_of(this.list_elem(*lt)))).as_str());
     }
     for (t&) in this.traits.items() {
-        out.append(fmt2("\n{}_obj._fields_ = [(\"vt\", ctypes.POINTER({}_vt)), (\"self\", ctypes.c_void_p), (\"drop\", ctypes.CFUNCTYPE(None, ctypes.c_void_p))]", this.short(*t), this.short(*t)).as_str());
+        out.append(fmt2("\n{}_obj._fields_ = [(\"vt\", ctypes.POINTER({}_vt)), (\"self\", ctypes.c_void_p), (\"drop\", ctypes.CFUNCTYPE(None, ctypes.c_void_p))]", this.tname(*t), this.tname(*t)).as_str());
     }
     for (rt&) in this.results.items() {
         match (*this.c.t.get(*rt)) {
@@ -6291,9 +6584,7 @@ attach fn json_text(this: bind&) -> std::string {
         o.set("kind", std::json::string("trait"));
         o.set("name", std::json::string(this.short(*t).as_str()));
         o.set("c_name", std::json::string(this.c_named(this.short(*t).as_str(), false).as_str()));
-        var vt = this.short(*t);
-        vt.append("_vt");
-        o.set("table", std::json::string(this.c_named(vt.as_str(), false).as_str()));
+        o.set("table", std::json::string(this.vt_named(*t, false).as_str()));
         var fs = std::json::array();
         for (f&) in this.fns_of(*t).items() {
             var fo = std::json::object();
@@ -6427,7 +6718,7 @@ attach fn pyi_ty(this: bind&, t: u32, incoming: bool) -> std::string {
                 default => { return S("Callable[..., Any]"); },
             }
         },
-        .TRAIT(i) => { return this.short(this.trait_of(t)); },
+        .TRAIT(i) => { return this.tname(this.trait_of(t)); },
         .LIST(x) => {
             if (incoming) {
                 return fmt("Sequence[{}]", this.pyi_ty(this.list_elem(x), true));
@@ -6462,12 +6753,15 @@ attach fn py_fields(this: bind&, s: u32) -> std::vec<std::string> {
     return this.field_names(s, keep);
 }
 
+// what a package's Python bindings (and their stubs) name, whatever the package: the modules they
+// import, and Python's own functions and types
+val PY_OWN: str[] = { "abc", "ctypes", "os", "sys", "threading", "traceback", "int", "float", "bool", "str", "bytes", "bytearray", "memoryview", "len", "list", "tuple", "range", "enumerate", "type", "isinstance", "issubclass", "getattr", "setattr", "hasattr", "any", "super", "open", "object", "property", "staticmethod", "classmethod", "BaseException", "Exception", "ValueError", "TypeError", "OverflowError", "Error", "Any", "Callable", "Sequence", "builtins", "typing", "VoltStr", "VoltText", "VoltFn", "_*" };
+
 // an export fn's name in Python: a keyword, a name the module itself uses (its imports, the builtins
 // its code calls, its own _ helpers, its classes) gets a _ (from_, int_)
 attach fn py_fn_name(this: bind&, name: str) -> std::string {
     var n = S(name);
-    val words: str[] = { "abc", "ctypes", "os", "sys", "threading", "traceback", "int", "float", "bool", "str", "bytes", "len", "list", "range", "type", "isinstance", "getattr", "any", "super", "open", "object", "Exception", "ValueError", "TypeError", "OverflowError", "_*" };
-    while (py_keyword(n.as_str()) || has_word(words, n.as_str()) || (has_prefix(words, n.as_str()) && n.as_str() == name) || this.declares(n.as_str())) {
+    while (py_keyword(n.as_str()) || has_word(PY_OWN, n.as_str()) || (has_prefix(PY_OWN, n.as_str()) && n.as_str() == name) || this.declares(n.as_str())) {
         n.push('_');
     }
     return n;
@@ -6495,6 +6789,11 @@ fn py_method(name: str) -> std::string {
 // what a trait's methods in Python can't be called: Volt's value's close and _o, and a name like
 // Python's own (__init__, __del__, __enter__...)
 val PY_MEMBERS: str[] = { "close", "_o", "__*" };
+
+// what an enum's members can't be called: the type the stub gives them; and an error set's codes: that,
+// and an exception's own attributes
+val PY_ENUM: str[] = { "int" };
+val PY_ERROR: str[] = { "int", "code", "name", "args", "add_note", "with_traceback" };
 
 // o's attribute name (a ctypes field) as Python reaches it: o.f, or getattr(o, "from") for a keyword
 fn py_attr(o: str, name: str) -> std::string {
@@ -6625,8 +6924,8 @@ attach fn pyi_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         out.append(fmt("\n\nclass {}:\n", this.local(info.name)).as_str());
-        for (i) in 0..info.names.len {
-            out.append(fmt("    {}: int\n", S(*info.names.at(i))).as_str());
+        for (m&) in this.members(info, py_method, PY_ENUM).items() {
+            out.append(fmt("    {}: int\n", copy *m).as_str());
         }
     }
     if (this.codes.len > 0) {
@@ -6637,15 +6936,15 @@ attach fn pyi_text(this: bind&) -> std::string {
             .ENUM(e) => {
                 val info = this.c.ei(e);
                 out.append(fmt("\n\nclass {}(Error):\n", this.local(info.name)).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt("    {}: int\n", S(*info.names.at(i))).as_str());
+                for (m&) in this.members(info, py_method, PY_ERROR).items() {
+                    out.append(fmt("    {}: int\n", copy *m).as_str());
                 }
             },
             default => {},
         }
     }
     for (t&) in this.traits.items() {
-        out.append(fmt2("\n\nclass {}(abc.ABC):\n    \"\"\"trait {}: subclass it to hand Volt one\"\"\"\n\n", this.short(*t), this.c.ty_name(*t)).as_str());
+        out.append(fmt2("\n\nclass {}(abc.ABC):\n    \"\"\"trait {}: subclass it to hand Volt one\"\"\"\n\n", this.tname(*t), this.c.ty_name(*t)).as_str());
         for (f&) in this.fns_of(*t).items() {
             var ps = S("self");
             for (k) in 0..f.params.len {
@@ -6671,7 +6970,7 @@ attach fn pyi_text(this: bind&) -> std::string {
                     ps.append(", ");
                     ps.append(rest.as_str());
                 }
-                out.append(fmt4("    def {}({}) -> {}: {}\n", S(m), move ps, this.pyi_ty(info.ret, false), this.pyi_body(e.f)).as_str());
+                out.append(fmt4("    def {}({}) -> {}: {}\n", this.method_name(e.f, m, ""), move ps, this.pyi_ty(info.ret, false), this.pyi_body(e.f)).as_str());
             } else if (m == "new") {
                 var ps = S("self");
                 val rest = this.pyi_params(e.f, 0);
@@ -6681,7 +6980,7 @@ attach fn pyi_text(this: bind&) -> std::string {
                 }
                 out.append(fmt2("    def __init__({}) -> None: {}\n", move ps, this.pyi_body(e.f)).as_str());
             } else {
-                out.append(fmt4("    @staticmethod\n    def {}({}) -> {}: {}\n", S(m), this.pyi_params(e.f, 0), this.pyi_ty(info.ret, false), this.pyi_body(e.f)).as_str());
+                out.append(fmt4("    @staticmethod\n    def {}({}) -> {}: {}\n", this.method_name(e.f, m, ""), this.pyi_params(e.f, 0), this.pyi_ty(info.ret, false), this.pyi_body(e.f)).as_str());
             }
         }
     }
@@ -6807,7 +7106,7 @@ attach fn cs_raw(this: bind&, t: u32) -> std::string {
         },
         .FN(i) => { return S("IntPtr"); },
         .CLOSURE(i) => { return this.cs_fnptr(t); },
-        .TRAIT(i) => { return fmt("{}_obj", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("{}_obj", this.tname(this.trait_of(t))); },
         .LIST(x) => { return this.made_name("list", this.list_elem(x), true); },
     }
 }
@@ -6900,7 +7199,7 @@ attach fn cs_ty(this: bind&, t: u32) -> std::string {
         .LIST(x) => { return fmt("IEnumerable<{}>", this.cs_elem(this.list_elem(t))); },
         .OPT(x) => { return fmt("{}?", this.cs_elem(x)); },
         .RESULT(e, x) => { return this.cs_ty(x); },
-        .TRAIT(i) => { return this.short(this.trait_of(t)); },
+        .TRAIT(i) => { return this.tname(this.trait_of(t)); },
         .ARRAY(e, n) => { return fmt("{}[]", this.cs_ty(e)); },
         .STRUCT(s) => { return this.local(this.c.si(s).name); },
         .CLOSURE(i) => {
@@ -6938,7 +7237,7 @@ attach fn cs_ty(this: bind&, t: u32) -> std::string {
 attach fn cs_ret(this: bind&, t: u32) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .CLOSURE(i) => { return fmt("closure{}", unum(@cast<u64>(i))); },
-        .TRAIT(i) => { return fmt("volt_{}", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("volt_{}", this.tname(this.trait_of(t))); },
         .LIST(x) => { return fmt("List<{}>", this.cs_elem(this.list_elem(t))); },
         .SLICE(x) => { return this.cs_arr(t); },
         .RESULT(e, x) => { return this.cs_ret(x); },
@@ -7159,7 +7458,7 @@ attach fn cs_arg_of(this: bind&, t: u32, name0: str, a: cs_arg&) -> void {
         .TRAIT(i) => {
             // a C# object, reached through a GCHandle to it: lent for the call, or given (Volt drops
             // it, which disposes it); what it throws comes out of this call
-            val tn = this.short(this.trait_of(t));
+            val tn = this.tname(this.trait_of(t));
             a.decl = fmt2("{} {}", copy tn, S(name));
             a.open = fmt3("var {}_s = new Callback({});\nGCHandle {}_g = GCHandle.Alloc(", S(name0), S(name), S(name0));
             a.open.append(fmt("{}_s);\n", S(name0)).as_str());
@@ -7362,7 +7661,7 @@ attach fn cs_value(this: bind&, t: u32, r: str) -> std::string {
             return fmt5("VoltList.Take({}.ptr, {}.len, {}.owner, {}.drop, x => {})", S(r), S(r), S(r), S(r), this.cs_value(e, "x"));
         },
         .CLOSURE(i) => { return fmt2("new closure{}({})", unum(@cast<u64>(i)), S(r)); },
-        .TRAIT(i) => { return fmt2("new volt_{}({})", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("new volt_{}({})", this.tname(this.trait_of(t)), S(r)); },
         .ARRAY(e, n) => { return fmt("{}.ToArray()", S(r)); },
         // copied into an array (text copied)
         .SLICE(x) => { return fmt3("VoltSlice.Copy({}.ptr, {}.len, x => {})", S(r), S(r), this.cs_value(this.slice_elem(t), "x")); },
@@ -7642,7 +7941,7 @@ val CS_MEMBERS: str[] = { "o", "freed", "Dispose", "Free", "O", "Equals", "GetHa
 // C# object through, and volt_T, one Volt gave out
 attach fn cs_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tn = this.short(t);
+    val tn = this.tname(t);
     val fns = this.fns_of(t);
     out.append(fmt4("\n/// <summary>trait {}: implement it to hand Volt a {} (lent, or given: Volt disposes it when it's\n/// done, when it's IDisposable); one Volt gives back is a volt_{}</summary>\npublic interface {}\n{{\n", this.c.ty_name(t), copy tn, copy tn, copy tn).as_str());
     for (f&) in fns.items() {
@@ -7806,8 +8105,11 @@ attach fn cs_text(this: bind&) -> std::string {
                 val info = this.c.ei(e);
                 val n = this.local(info.name);
                 out.append(fmt3("\n/// <summary>error set {}: thrown for its errors; its codes</summary>\npublic class {} : VoltException\n{{\n    public {}(uint code, string name) : base(code, name) {{ }}\n\n", S(info.name), copy n, copy n).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt2("    public const uint {} = {}u;\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                // (an exception's own members, and the class's name)
+                val own: str[] = { n.as_str(), "Code", "Name", "Message", "Data", "Source", "StackTrace", "HResult", "HelpLink", "InnerException", "TargetSite", "ToString", "Equals", "GetHashCode", "GetType", "GetBaseException", "GetObjectData" };
+                val ms = this.members(info, cs_ident, own);
+                for (i) in 0..ms.len {
+                    out.append(fmt2("    public const uint {} = {}u;\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
                 out.append("}\n");
             },
@@ -7817,8 +8119,9 @@ attach fn cs_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         out.append(fmt2("\npublic enum {} : {}\n{{\n", this.local(info.name), S(cs_int(info.tag))).as_str());
-        for (i) in 0..info.names.len {
-            out.append(fmt2("    {} = {},\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+        val ms = this.members(info, cs_ident, NO_WORDS);
+        for (i) in 0..ms.len {
+            out.append(fmt2("    {} = {},\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
         }
         out.append("}\n");
     }
@@ -7965,7 +8268,7 @@ attach fn cs_text(this: bind&) -> std::string {
                 for (a&) in args.items() {
                     put(&all, copy *a);
                 }
-                out.append(fmt3("    public {} {}({})\n    {{\n", this.cs_ret(info.ret), cs_ident(m), cs_decls(&args)).as_str());
+                out.append(fmt3("    public {} {}({})\n    {{\n", this.cs_ret(info.ret), this.method_name(e.f, m, cls.as_str()), cs_decls(&args)).as_str());
                 out.append(indent_n(this.cs_body(e.f, &all, false).as_str(), 8).as_str());
                 out.append("    }\n");
             } else if (m == "new") {
@@ -7985,7 +8288,7 @@ attach fn cs_text(this: bind&) -> std::string {
                 out.append("    }\n");
             } else {
                 var args = this.cs_args(e.f, 0);
-                out.append(fmt3("    public static {} {}({})\n    {{\n", this.cs_ret(info.ret), cs_ident(m), cs_decls(&args)).as_str());
+                out.append(fmt3("    public static {} {}({})\n    {{\n", this.cs_ret(info.ret), this.method_name(e.f, m, cls.as_str()), cs_decls(&args)).as_str());
                 out.append(indent_n(this.cs_body(e.f, &args, false).as_str(), 8).as_str());
                 out.append("    }\n");
             }
@@ -8301,7 +8604,7 @@ attach fn java_ty(this: bind&, t: u32, boxed: bool) -> std::string {
         .LIST(x) => { return fmt("{}[]", this.java_ty(this.view_of(this.list_elem(x)), false)); },
         .OPT(x) => { return this.java_ty(x, true); },
         .RESULT(e, x) => { return this.java_ty(x, boxed); },
-        .TRAIT(i) => { return fmt("volt_{}", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("volt_{}", this.tname(this.trait_of(t))); },
         .CLOSURE(i) => { return fmt("Closure{}", unum(@cast<u64>(i))); },
         .ARRAY(e, n) => { return fmt("{}[]", this.java_ty(e, false)); },
         default => { return S("MemorySegment"); },
@@ -8382,7 +8685,7 @@ attach fn java_write(this: bind&, t: u32, seg: str, off: u64, v: str) -> std::st
             w.append(fmt(".set(JAVA_BOOLEAN, {}, true);\n}", unum(off + this.csize(x).size)).as_str());
             return w;
         },
-        .ENUM(e) => { return fmt4("{}.set({}, {}, {}.value);", S(seg), this.java_vl(t), unum(off), S(v)); },
+        .ENUM(e) => { return fmt5("{}.set({}, {}, ({}) {}.value);", S(seg), this.java_vl(t), unum(off), this.java_carrier(t), S(v)); },
         default => { return fmt4("{}.set({}, {}, {});", S(seg), this.java_vl(t), unum(off), S(v)); },
     }
 }
@@ -8506,7 +8809,7 @@ attach fn java_arg_of(this: bind&, t: u32, name: str, a: java_arg&) -> void {
         },
         .TRAIT(i) => {
             // a Java object (lent for the call, or given: Volt closes it when it's done), or Volt's own
-            val tr = this.short(this.trait_of(t));
+            val tr = this.tname(this.trait_of(t));
             var given = S("true");
             if (this.is_ref(t)) {
                 given = S("false");
@@ -8840,7 +9143,7 @@ attach fn java_value(this: bind&, t: u32, r: str) -> std::string {
         },
         .LIST(x) => { return fmt2("list_{}({})", index_of(&this.lists, t), S(r)); },
         .ARRAY(e, n) => { return fmt2("{}({})", this.made_name("array", t, true), S(r)); },
-        .TRAIT(i) => { return fmt2("new volt_{}({})", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("new volt_{}({})", this.tname(this.trait_of(t)), S(r)); },
         .CLOSURE(i) => { return fmt2("new Closure{}({})", unum(@cast<u64>(i)), S(r)); },
         .SLICE(x) => {
             val z = this.csize(x);
@@ -9068,7 +9371,7 @@ val JAVA_MEMBERS: str[] = { "close", "getClass", "hashCode", "equals", "toString
 
 attach fn java_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tr = this.short(t);
+    val tr = this.tname(t);
     val fns = this.fns_of(t);
     val cls = this.pkg;
     var iface: std::string = {};
@@ -9196,7 +9499,17 @@ attach fn java_doc(this: bind&, f: u32) -> std::string {
     if (d.len() == 0) {
         return {};
     }
-    return fmt("/** {} */\n", move d);
+    return fmt("/** {} */\n", block_text(d.as_str(), true));
+}
+
+// text d inside a /* */ comment: a */ in it (and a /*, which Kotlin counts) gets a space, and so does
+// the \u that Java would read as a character even there
+fn block_text(d: str, java: bool) -> std::string {
+    val s = replace_all(replace_all(d, "*/", "* /").as_str(), "/*", "/ *");
+    if (java) {
+        return replace_all(s.as_str(), "\\u", "\\ u");
+    }
+    return s;
 }
 
 attach fn java_text(this: bind&) -> std::string {
@@ -9240,8 +9553,11 @@ attach fn java_text(this: bind&) -> std::string {
                 val info = this.c.ei(e);
                 val n = this.local(info.name);
                 out.append(fmt3("\n    /** error set {}: thrown for its errors; its codes */\n    public static final class {} extends VoltException {{\n        private static final long serialVersionUID = 1L;\n\n        public {}(int code, String name) {{\n            super(code, name);\n        }}\n\n", S(info.name), copy n, copy n).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt2("        public static final int {} = (int) {}L;\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                // (a field of these names would hide the exception's own)
+                val own: str[] = { "code", "name", "serialVersionUID" };
+                val ms = this.members(info, java_ident, own);
+                for (i) in 0..ms.len {
+                    out.append(fmt2("        public static final int {} = (int) {}L;\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
                 out.append("    }\n");
             },
@@ -9252,15 +9568,29 @@ attach fn java_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         val n = this.local(info.name);
+        // the value is an int, or a long when an int can't hold one of them
+        var ty = "int";
+        var suffix = "";
+        for (v&) in info.values.items() {
+            if (*v < -2147483648 || *v > 2147483647) {
+                ty = "long";
+                suffix = "L";
+            }
+        }
         out.append(fmt("\n    public enum {} {{\n", copy n).as_str());
-        for (i) in 0..info.names.len {
+        val own: str[] = { "value", "$VALUES" };
+        val ms = this.members(info, java_ident, own);
+        for (i) in 0..ms.len {
             var sep = ",";
-            if (i + 1 == info.names.len) {
+            if (i + 1 == ms.len) {
                 sep = ";";
             }
-            out.append(fmt3("        {}({}){}\n", S(*info.names.at(i)), num(*info.values.at(i)), S(sep)).as_str());
+            out.append(fmt4("        {}({}{}){}\n", copy *ms.at(i), num(*info.values.at(i)), S(suffix), S(sep)).as_str());
         }
-        out.append(fmt2("\n        public final int value;\n\n        {}(int value) {{\n            this.value = value;\n        }}\n\n        static {} of(int v) {{\n            for (var x : values()) {{\n                if (x.value == v) {{\n                    return x;\n                }}\n            }}\n            throw new IllegalArgumentException(\"no such value: \" + v);\n        }}\n    }}\n", copy n, copy n).as_str());
+        // (of takes C's integer, whose sign differs from the value's when the tag is unsigned)
+        val raw = this.java_carrier(int_id(info.tag));
+        out.append(fmt3("\n        public final {} value;\n\n        {}({} value) {{\n            this.value = value;\n        }}\n", S(ty), copy n, S(ty)).as_str());
+        out.append(fmt3("\n        static {} of({} v) {{\n            for (var x : values()) {{\n                if (({}) x.value == v) {{\n                    return x;\n                }}\n            }}\n            throw new IllegalArgumentException(\"no such value: \" + v);\n        }}\n    }}\n", copy n, copy raw, copy raw).as_str());
     }
     // structs: mutable mirrors with their layouts
     for (s&) in this.structs.items() {
@@ -9288,6 +9618,7 @@ attach fn java_text(this: bind&) -> std::string {
         for (f&) in info.fields.items() {
             put(&fs, java_ident(f.name));
         }
+        this.unhide_types(*s, &fs);
         unique_names(&fs);
         for (k) in 0..fs.len {
             val f = info.fields.at(k);
@@ -9459,7 +9790,7 @@ attach fn java_text(this: bind&) -> std::string {
             out.append(indent(indent(this.java_doc(e.f).as_str()).as_str()).as_str());
             if (this.node_is_method(e.f, *s)) {
                 val args = this.java_args(e.f, 1);
-                out.append(fmt3("        public {} {}({}) {{\n", this.java_ty(info.ret, false), java_ident(m), java_decls(&args)).as_str());
+                out.append(fmt3("        public {} {}({}) {{\n", this.java_ty(info.ret, false), this.method_name(e.f, m, ""), java_decls(&args)).as_str());
                 out.append(indent(indent(indent(this.java_body(e.f, &args, "h").as_str()).as_str()).as_str()).as_str());
             } else if (m == "new") {
                 val args = this.java_args(e.f, 0);
@@ -9475,7 +9806,7 @@ attach fn java_text(this: bind&) -> std::string {
                 out.append(indent(indent(indent(this.java_body(e.f, &args, null).as_str()).as_str()).as_str()).as_str());
             } else {
                 val args = this.java_args(e.f, 0);
-                out.append(fmt3("        public static {} {}({}) {{\n", this.java_ty(info.ret, false), java_ident(m), java_decls(&args)).as_str());
+                out.append(fmt3("        public static {} {}({}) {{\n", this.java_ty(info.ret, false), this.method_name(e.f, m, ""), java_decls(&args)).as_str());
                 out.append(indent(indent(indent(this.java_body(e.f, &args, null).as_str()).as_str()).as_str()).as_str());
             }
             out.append("        }\n");
@@ -9539,8 +9870,14 @@ fn go_int(k0: int_ty) -> std::string {
     return s;
 }
 
+// a type's name in Go: Point for point (go_name drops the _ local adds to a name Go has: Error_)
 attach fn go_tname(this: bind&, name: str) -> std::string {
-    return go_name(this.local(name).as_str());
+    val n = this.plain(name);
+    var out = go_name(n.as_str());
+    if (has_type("go", n.as_str())) {
+        out.push('_');
+    }
+    return out;
 }
 
 // the Go type of a value of type t (plain types: as the wrappers take and give them)
@@ -9594,7 +9931,7 @@ attach fn go_ty(this: bind&, t: u32) -> std::string {
             return fmt("*{}", this.go_ty(x));
         },
         .RESULT(e, x) => { return this.go_ty(x); },
-        .TRAIT(i) => { return go_name(this.short(this.trait_of(t)).as_str()); },
+        .TRAIT(i) => { return this.go_tname(this.short(this.trait_of(t)).as_str()); },
         .CLOSURE(i) => {
             var ps: std::vec<u32> = {};
             val r = this.fn_parts(t, &ps);
@@ -10004,7 +10341,7 @@ attach fn go_arg_of(this: bind&, t: u32, name: str, a: go_arg&) -> void {
             if (this.is_ref(t)) {
                 given = S("false");
             }
-            a.before = fmt5("{}_o, {}_done := of{}({}, {})\n", copy n, copy n, go_name(this.short(this.trait_of(t)).as_str()), copy n, move given);
+            a.before = fmt5("{}_o, {}_done := of{}({}, {})\n", copy n, copy n, this.go_tname(this.short(this.trait_of(t)).as_str()), copy n, move given);
             a.before.append(fmt("defer {}_done()\n", copy n).as_str());
             a.pass = fmt("{}_o", copy n);
         },
@@ -10263,7 +10600,7 @@ attach fn go_results(this: bind&, t: u32) -> std::string {
 // the Go type of a value Volt gives back: a trait's as VoltT, a closure as ClosureN
 attach fn go_ret(this: bind&, t: u32) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
-        .TRAIT(i) => { return fmt("*Volt{}", go_name(this.short(this.trait_of(t)).as_str())); },
+        .TRAIT(i) => { return fmt("*Volt{}", this.go_tname(this.short(this.trait_of(t)).as_str())); },
         .CLOSURE(i) => { return fmt("*Closure{}", unum(@cast<u64>(i))); },
         default => { return this.go_ty(t); },
     }
@@ -10279,7 +10616,7 @@ attach fn go_value(this: bind&, t: u32, r: str) -> std::string {
         .CSTR => { return fmt("C.GoString({})", S(r)); },
         .TEXT(x) => { return fmt("takeText({})", S(r)); },
         .HANDLE(s) => { return fmt2("wrap{}({})", this.go_tname(this.c.si(s).name), S(r)); },
-        .TRAIT(i) => { return fmt2("wrapVolt{}({})", go_name(this.short(this.trait_of(t)).as_str()), S(r)); },
+        .TRAIT(i) => { return fmt2("wrapVolt{}({})", this.go_tname(this.short(this.trait_of(t)).as_str()), S(r)); },
         .CLOSURE(i) => { return fmt2("wrapClosure{}({})", unum(@cast<u64>(i)), S(r)); },
         .FN(i) => { return fmt("unsafe.Pointer({})", S(r)); },
         .LIST(x) => {
@@ -10477,10 +10814,8 @@ attach fn go_c_helpers(this: bind&) -> std::string {
     }
     for (t&) in this.traits.items() {
         val sh = this.short(*t);
-        val tn = go_name(sh.as_str());
-        var vt = copy sh;
-        vt.append("_vt");
-        val vtn = this.c_named(vt.as_str(), false);
+        val tn = this.go_tname(this.short(*t).as_str());
+        val vtn = this.vt_named(*t, false);
         val fns = this.fns_of(*t);
         var names: std::string = {};
         for (f&) in fns.items() {
@@ -10566,7 +10901,7 @@ val GO_MEMBERS: str[] = { "Close" };
 attach fn go_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
     val sh = this.short(t);
-    val tn = go_name(sh.as_str());
+    val tn = this.go_tname(this.short(t).as_str());
     val fns = this.fns_of(t);
     out.append(fmt3("\n// {} is Volt trait {}: any Go value with its methods passes where Volt takes one (lent for the call, or given: Volt calls its Close, if it has one, when it's done with it). One Volt gives back is a *Volt{}.\ntype ", copy tn, this.c.ty_name(t), copy tn).as_str());
     out.append(fmt("{} interface {{\n", copy tn).as_str());
@@ -10687,17 +11022,17 @@ attach fn go_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         val n = this.go_tname(info.name);
+        val ms = this.members(info, go_name, NO_WORDS);
         var w: usize = 0;
-        for (i) in 0..info.names.len {
-            val c = fmt2("{}{}", copy n, go_name(*info.names.at(i)));
-            if (c.len() > w) {
-                w = c.len();
+        for (m&) in ms.items() {
+            if (n.len() + m.len() > w) {
+                w = n.len() + m.len();
             }
         }
         g.append(fmt2("\n// {} is Volt enum {}.\n", copy n, S(info.name)).as_str());
         g.append(fmt2("type {} {}\n\nconst (\n", copy n, this.go_ty(int_id(info.tag))).as_str());
         for (i) in 0..info.names.len {
-            val c = fmt2("{}{}", copy n, go_name(*info.names.at(i)));
+            val c = fmt2("{}{}", copy n, copy *ms.at(i));
             g.append(fmt3("    {} {} = {}\n", pad_to(c.as_str(), w), copy n, num(*info.values.at(i))).as_str());
         }
         g.append(")\n");
@@ -10804,8 +11139,22 @@ attach fn go_text(this: bind&) -> std::string {
         g.append(fmt2("\n//export {}GoDrop\nfunc {}GoDrop(self unsafe.Pointer) {{\n    h := (*cgo.Handle)(self)\n    s := h.Value().(*callback)\n    h.Delete()\n    C.free(self)\n    defer func() {{\n        if v := recover(); v != nil {{\n            s.catch(v)\n        }}\n    }}()\n", S(p), S(p)).as_str());
         g.append("    switch c := s.f.(type) {\n    case interface{ Close() }:\n        c.Close()\n    case interface{ Close() error }:\n        c.Close()\n    }\n}\n");
     }
-    // classes
+    // classes, and the functions; used: the names the package has so far
+    var used: std::vec<std::string> = {};
+    for (s&) in this.structs.items() {
+        put(&used, this.go_tname(this.c.si(*s).name));
+    }
     for (s&) in this.handles.items() {
+        put(&used, this.go_tname(this.c.si(*s).name));
+    }
+    for (e&) in this.enums.items() {
+        put(&used, this.go_tname(this.c.ei(*e).name));
+    }
+    for (t&) in this.traits.items() {
+        put(&used, this.go_tname(this.short(*t).as_str()));
+    }
+    for (s&) in this.handles.items() {
+        var methods: std::vec<std::string> = {};
         val n = this.go_tname(this.c.si(*s).name);
         val cn = this.c_named(this.c.si(*s).name, false);
         var tpl = S("\n// $N is Volt export struct $V. Close frees it (or the garbage collector does).\ntype $N struct {\n    h    *C.$C\n    lent bool // Volt lent it: never freed here, and not Go's to give\n    busy int  // calls that haven't returned have it lent to Volt\n}\n\nfunc wrap$N(h *C.$C) *$N {\n    if h == nil {\n        return nil\n    }\n    o := &$N{h: h}\n    runtime.SetFinalizer(o, (*$N).Close)\n    return o\n}\n");
@@ -10828,8 +11177,9 @@ attach fn go_text(this: bind&) -> std::string {
             if (this.node_is_method(e.f, *s)) {
                 val args = this.go_args(e.f, 1);
                 g.append("\n");
-                g.append(this.go_doc(e.f, go_name(m).as_str()).as_str());
-                g.append(fmt4("func (o *{}) {}({}){} {{\n", copy n, go_name(m), go_decls(&args), this.go_results(info.ret)).as_str());
+                val gm = fresh(&methods, this.method_name(e.f, m, ""));
+                g.append(this.go_doc(e.f, gm.as_str()).as_str());
+                g.append(fmt4("func (o *{}) {}({}){} {{\n", copy n, copy gm, go_decls(&args), this.go_results(info.ret)).as_str());
                 g.append(indent(this.go_body(e.f, &args, "o.handle()").as_str()).as_str());
                 g.append("}\n");
             } else {
@@ -10838,6 +11188,7 @@ attach fn go_text(this: bind&) -> std::string {
                 if (m != "new") {
                     fname = fmt2("{}{}", copy n, go_name(m));
                 }
+                fname = fresh(&used, move fname);
                 val args = this.go_args(e.f, 0);
                 g.append("\n");
                 g.append(this.go_doc(e.f, fname.as_str()).as_str());
@@ -10854,7 +11205,7 @@ attach fn go_text(this: bind&) -> std::string {
         }
         val info = this.c.fi(e.f);
         val args = this.go_args(e.f, 0);
-        val gn = go_name(info.c_name);
+        val gn = fresh(&used, go_name(info.c_name));
         g.append("\n");
         g.append(this.go_doc(e.f, gn.as_str()).as_str());
         g.append(fmt3("func {}({}){} {{\n", copy gn, go_decls(&args), this.go_results(info.ret)).as_str());
@@ -11141,7 +11492,7 @@ attach fn node_put(this: bind&, t: u32, c: str, dst: str, d: u32) -> compile_err
             return out;
         },
         .CLOSURE(i) => { return fmt3("{} = vn_make_fn(env, &{}, vn_call_closure{});", S(dst), S(c), unum(@cast<u64>(i))); },
-        .TRAIT(i) => { return fmt3("{} = vn_wrap_obj(env, vn_class_volt_{}, &{});", S(dst), this.short(this.trait_of(t)), S(c)); },
+        .TRAIT(i) => { return fmt3("{} = vn_obj_wrap(env, vn_class_volt_{}, &{});", S(dst), this.tname(this.trait_of(t)), S(c)); },
         .PTR(x) => { return fmt2("{} = vn_from_external(env, (void *){});", S(dst), S(c)); },
         .FN(i) => { return fmt2("{} = vn_from_external(env, (void *){});", S(dst), S(c)); },
         .STRUCT(s) => {
@@ -11221,7 +11572,7 @@ attach fn node_arg_of(this: bind&, t: u32, js: str, c: str, a: node_arg&) -> com
         .TRAIT(i) => {
             // a JS object with the trait's fns (lent, or given: held until Volt drops it), or Volt's
             // own value (lent, or given back)
-            val tr = this.short(this.trait_of(t));
+            val tr = this.tname(this.trait_of(t));
             a.decl = fmt2("{} {};", this.c_prim(t, false), S(c));
             var lent = S("NULL");
             var g = S("&gives");
@@ -11233,7 +11584,7 @@ attach fn node_arg_of(this: bind&, t: u32, js: str, c: str, a: node_arg&) -> com
                 a.give = fmt4("if ({}.vt == &vn_vt_{}) {{ {}.self = vn_obj_new(env, {}); }}", S(c), copy tr, S(c), S(js));
                 a.gives = true;
             }
-            a.get = fmt5("if (!vn_get_obj(env, {}, vn_tags_volt_{}, &vn_vt_{}, vn_fns_{}, \"{}\", ", S(js), copy tr, copy tr, copy tr, copy tr);
+            a.get = fmt5("if (!vn_obj_get(env, {}, vn_tags_volt_{}, &vn_vt_{}, vn_fns_{}, \"{}\", ", S(js), copy tr, copy tr, copy tr, copy tr);
             a.get.append(fmt3("{}, {}, &{})) { goto fail; }", copy lent, copy g, S(c)).as_str());
             a.pass = S(c);
         },
@@ -11732,8 +12083,8 @@ attach fn node_standin(this: bind&, r: u32) -> std::string {
 // the codes (see node_text) of error set type e
 attach fn node_codes(this: bind&, e: u32) -> std::string {
     match (*this.c.t.get(e)) {
-        .ENUM(x) => { return fmt("vn_codes_{}", this.local(this.c.ei(x).name)); },
-        default => { return S("vn_codes_all"); },
+        .ENUM(x) => { return fmt("vn_codes_{}()", this.local(this.c.ei(x).name)); },
+        default => { return S("vn_all_codes"); },
     }
 }
 
@@ -11827,7 +12178,7 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
     out.append("    }\n    return \"ERROR\";\n}\n\n");
     out.append("// the Error for a Volt error code: its code and message are the error's name, its errno the code\nstatic inline napi_value vn_code_error(napi_env env, uint32_t code) {\n    napi_value msg = NULL, name = NULL, err = NULL, num = NULL;\n    napi_create_string_utf8(env, vn_error_name(code), NAPI_AUTO_LENGTH, &name);\n    napi_create_string_utf8(env, vn_error_name(code), NAPI_AUTO_LENGTH, &msg);\n    napi_create_error(env, name, msg, &err);\n    napi_create_uint32(env, code, &num);\n    napi_set_named_property(env, err, \"errno\", num);\n    return err;\n}\n\nstatic inline void vn_throw_code(napi_env env, uint32_t code) {\n    napi_throw(env, vn_code_error(env, code));\n}\n");
     // every error's code, then each error set's (each ends with 0)
-    out.append("\n// every error's code, then each error set's (each ends with 0)\nstatic const uint32_t vn_codes_all[] = {");
+    out.append("\n// every error's code, then each error set's (each ends with 0)\nstatic const uint32_t vn_all_codes[] = {");
     for (c&) in this.all_codes().items() {
         out.append(fmt("{}u, ", num(c.code)).as_str());
     }
@@ -11836,16 +12187,17 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
         match (*this.c.t.get(*et)) {
             .ENUM(e) => {
                 val info = this.c.ei(e);
-                out.append(fmt("static const uint32_t vn_codes_{}[] = {{", this.local(info.name)).as_str());
+                // (a function: cc warns of a constant no callback uses)
+                out.append(fmt("static inline const uint32_t *vn_codes_{}(void) {{\n    static const uint32_t cs[] = {{", this.local(info.name)).as_str());
                 for (i) in 0..info.names.len {
                     out.append(fmt("{}u, ", num(*info.values.at(i))).as_str());
                 }
-                out.append("0};\n");
+                out.append("0};\n    return cs;\n}\n");
             },
             default => {},
         }
     }
-    out.append("\n// the code of an error a callback threw (an Error whose code is the error's name), when it's one of\n// codes (they end with 0); else 0\nstatic inline uint32_t vn_code_of(napi_env env, napi_value e, const uint32_t *codes) {\n    napi_value c = NULL;\n    napi_valuetype t = napi_undefined;\n    char name[128];\n    size_t n = 0;\n    napi_typeof(env, e, &t);\n    if (t != napi_object || napi_get_named_property(env, e, \"code\", &c) != napi_ok) {\n        return 0;\n    }\n    napi_typeof(env, c, &t);\n    if (t != napi_string || napi_get_value_string_utf8(env, c, name, sizeof name, &n) != napi_ok) {\n        return 0;\n    }\n    for (; *codes; codes++) {\n        if (strcmp(vn_error_name(*codes), name) == 0) {\n            return *codes;\n        }\n    }\n    return 0;\n}\n\n// voltError(name): the Error a Volt function throws for that error (a callback throws one to give\n// Volt the error)\nstatic napi_value vn_volt_error(napi_env env, napi_callback_info info) {\n    size_t argc = 1, len = 0;\n    napi_value argv[1];\n    char *name = NULL;\n    char msg[160];\n    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || !vn_utf8(env, argv[0], &name, &len)) {\n        return NULL;\n    }\n    for (const uint32_t *c = vn_codes_all; *c; c++) {\n        if (strcmp(vn_error_name(*c), name) == 0) {\n            free(name);\n            return vn_code_error(env, *c);\n        }\n    }\n    snprintf(msg, sizeof msg, \"no error is named %.100s\", name);\n    free(name);\n    vn_throw(env, msg);\n    return NULL;\n}\n\n// ---------- calls back into JavaScript ----------\n\n// what a callback (or a trait fn a JavaScript object implements) threw while Volt called it: kept,\n// Volt gets a stand-in, and the Volt call it happened in throws it once it's back (an exception\n// never unwinds through Volt). Callbacks run on the JS thread that made the call\nstatic _Thread_local napi_value vn_thrown;\n\nstatic inline napi_value vn_null(napi_env env) {\n    napi_value v = NULL;\n    napi_get_null(env, &v);\n    return v;\n}\n\n// the exception pending (cleared), or an Error saying the call failed\nstatic inline napi_value vn_caught(napi_env env) {\n    napi_value e = NULL, msg = NULL;\n    bool pending = false;\n    napi_is_exception_pending(env, &pending);\n    if (pending) {\n        napi_get_and_clear_last_exception(env, &e);\n    }\n    if (!e) {\n        napi_create_string_utf8(env, \"a call from Volt into JavaScript failed\", NAPI_AUTO_LENGTH, &msg);\n        napi_create_error(env, NULL, msg, &e);\n    }\n    return e;\n}\n\n// keeps e (the first one) for the Volt call it happened in\nstatic inline void vn_keep(napi_env env, napi_escapable_handle_scope scope, napi_value e) {\n    if (!vn_thrown) {\n        napi_escape_handle(env, scope, e, &vn_thrown);\n    }\n}\n\n// a Volt call's error: what a callback threw, when that's why, else the error's own\nstatic inline void vn_throw_err(napi_env env, uint32_t code, napi_value thrown) {\n    if (thrown) {\n        napi_throw(env, thrown);\n    } else {\n        vn_throw_code(env, code);\n    }\n}\n\n// a callback that has to give Volt a handle threw: there's nothing to give, so the program stops, as\n// a Volt panic does\nstatic inline void vn_fatal(napi_env env, napi_value e, const char *what) {\n    char buf[512];\n    size_t n = 0;\n    napi_value s = NULL;\n    buf[0] = 0;\n    if (napi_coerce_to_string(env, e, &s) == napi_ok) {\n        napi_get_value_string_utf8(env, s, buf, sizeof buf, &n);\n    }\n    fprintf(stderr, \"panic: %s: %s\\n\", what, buf);\n    exit(101);\n}\n\nstatic inline int vn_call(napi_env env, napi_value f, size_t argc, const napi_value *argv, napi_value *ret) {\n    napi_value undef = NULL;\n    napi_get_undefined(env, &undef);\n    return napi_call_function(env, undef, f, argc, argv, ret) == napi_ok;\n}\n\nstatic inline int vn_call_method(napi_env env, napi_value o, const char *name, size_t argc, const napi_value *argv, napi_value *ret) {\n    napi_value f = NULL;\n    napi_valuetype t = napi_undefined;\n    char msg[160];\n    if (napi_get_named_property(env, o, name, &f) != napi_ok) {\n        return 0;\n    }\n    napi_typeof(env, f, &t);\n    if (t != napi_function) {\n        snprintf(msg, sizeof msg, \"the object has no %s()\", name);\n        return vn_throw(env, msg);\n    }\n    return napi_call_function(env, o, f, argc, argv, ret) == napi_ok;\n}\n\n// memory a call into Volt keeps until it's back: the bytes of text read into a struct, or of a str\n// or cstr a callback gives Volt. A call marks where it starts (vn_nheld) and frees back to it\nstatic _Thread_local void **vn_held;\nstatic _Thread_local size_t vn_nheld, vn_capheld;\n\nstatic inline int vn_hold(napi_env env, void *p) {\n    if (!p) {\n        return 1;\n    }\n    if (vn_nheld == vn_capheld) {\n        size_t cap = vn_capheld ? vn_capheld * 2 : 16;\n        void **n = realloc(vn_held, cap * sizeof *n);\n        if (!n) {\n            free(p);\n            return vn_throw(env, \"out of memory\");\n        }\n        vn_held = n;\n        vn_capheld = cap;\n    }\n    vn_held[vn_nheld++] = p;\n    return 1;\n}\n\nstatic inline void vn_release(size_t mark) {\n    while (vn_nheld > mark) {\n        free(vn_held[--vn_nheld]);\n    }\n}\n\nstatic inline int vn_cstr_kept(napi_env env, napi_value v, const char **out) {\n    char *buf = NULL;\n    if (!vn_cstr(env, v, out, &buf)) {\n        free(buf);\n        return 0;\n    }\n    return vn_hold(env, buf);\n}\n\n// what an export fn's call takes over (class instances given up, Volt's trait values given back):\n// each checked as it's added (open, owned, there once), then all given at once, when nothing can\n// fail any more\nstruct vn_give {\n    napi_value v;\n    void *p;\n    int box; // Volt's trait value: its box is freed (the call has its object)\n};\n\nstruct vn_gives {\n    struct vn_give *at;\n    size_t n, cap;\n};\n\n// ponytail: the twice check is O(n^2); a set if calls give thousands\nstatic inline int vn_add_give(napi_env env, struct vn_gives *g, napi_value v, void *p, int box) {\n    for (size_t i = 0; i < g->n; i++) {\n        if (g->at[i].p == p) {\n            return vn_throw(env, \"the same object is given twice\");\n        }\n    }\n    if (g->n == g->cap) {\n        size_t cap = g->cap ? g->cap * 2 : 4;\n        struct vn_give *at = realloc(g->at, cap * sizeof *at);\n        if (!at) {\n            return vn_throw(env, \"out of memory\");\n        }\n        g->at = at;\n        g->cap = cap;\n    }\n    g->at[g->n].v = v;\n    g->at[g->n].p = p;\n    g->at[g->n].box = box;\n    g->n++;\n    return 1;\n}\n\nstatic inline void vn_give_all(napi_env env, struct vn_gives *g) {\n    for (size_t i = 0; i < g->n; i++) {\n        vn_detach(env, g->at[i].v);\n        if (g->at[i].box) {\n            free(g->at[i].p);\n        }\n    }\n}\n\n// an array of class instances as their handles: lent for the call, or given up (g)\nstatic inline int vn_handles(napi_env env, napi_value v, const napi_type_tag *tags, const char *what, struct vn_gives *g, void ***out, uint32_t *n) {\n    if (!vn_array(env, v, n)) {\n        return 0;\n    }\n    *out = calloc(*n ? *n : 1, sizeof **out);\n    if (!*out) {\n        return vn_throw(env, \"out of memory\");\n    }\n    for (uint32_t i = 0; i < *n; i++) {\n        napi_value e = NULL;\n        napi_get_element(env, v, i, &e);\n        if (!vn_unwrap(env, e, tags, g != NULL, &(*out)[i], what) || (g && !vn_add_give(env, g, e, (*out)[i], 0))) {\n            return 0;\n        }\n    }\n    return 1;\n}\n");
+    out.append("\n// the code of an error a callback threw (an Error whose code is the error's name), when it's one of\n// codes (they end with 0); else 0\nstatic inline uint32_t vn_code_of(napi_env env, napi_value e, const uint32_t *codes) {\n    napi_value c = NULL;\n    napi_valuetype t = napi_undefined;\n    char name[128];\n    size_t n = 0;\n    napi_typeof(env, e, &t);\n    if (t != napi_object || napi_get_named_property(env, e, \"code\", &c) != napi_ok) {\n        return 0;\n    }\n    napi_typeof(env, c, &t);\n    if (t != napi_string || napi_get_value_string_utf8(env, c, name, sizeof name, &n) != napi_ok) {\n        return 0;\n    }\n    for (; *codes; codes++) {\n        if (strcmp(vn_error_name(*codes), name) == 0) {\n            return *codes;\n        }\n    }\n    return 0;\n}\n\n// voltError(name): the Error a Volt function throws for that error (a callback throws one to give\n// Volt the error)\nstatic napi_value vn_volt_error(napi_env env, napi_callback_info info) {\n    size_t argc = 1, len = 0;\n    napi_value argv[1];\n    char *name = NULL;\n    char msg[160];\n    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || !vn_utf8(env, argv[0], &name, &len)) {\n        return NULL;\n    }\n    for (const uint32_t *c = vn_all_codes; *c; c++) {\n        if (strcmp(vn_error_name(*c), name) == 0) {\n            free(name);\n            return vn_code_error(env, *c);\n        }\n    }\n    snprintf(msg, sizeof msg, \"no error is named %.100s\", name);\n    free(name);\n    vn_throw(env, msg);\n    return NULL;\n}\n\n// ---------- calls back into JavaScript ----------\n\n// what a callback (or a trait fn a JavaScript object implements) threw while Volt called it: kept,\n// Volt gets a stand-in, and the Volt call it happened in throws it once it's back (an exception\n// never unwinds through Volt). Callbacks run on the JS thread that made the call\nstatic _Thread_local napi_value vn_thrown;\n\nstatic inline napi_value vn_null(napi_env env) {\n    napi_value v = NULL;\n    napi_get_null(env, &v);\n    return v;\n}\n\n// the exception pending (cleared), or an Error saying the call failed\nstatic inline napi_value vn_caught(napi_env env) {\n    napi_value e = NULL, msg = NULL;\n    bool pending = false;\n    napi_is_exception_pending(env, &pending);\n    if (pending) {\n        napi_get_and_clear_last_exception(env, &e);\n    }\n    if (!e) {\n        napi_create_string_utf8(env, \"a call from Volt into JavaScript failed\", NAPI_AUTO_LENGTH, &msg);\n        napi_create_error(env, NULL, msg, &e);\n    }\n    return e;\n}\n\n// keeps e (the first one) for the Volt call it happened in\nstatic inline void vn_keep(napi_env env, napi_escapable_handle_scope scope, napi_value e) {\n    if (!vn_thrown) {\n        napi_escape_handle(env, scope, e, &vn_thrown);\n    }\n}\n\n// a Volt call's error: what a callback threw, when that's why, else the error's own\nstatic inline void vn_throw_err(napi_env env, uint32_t code, napi_value thrown) {\n    if (thrown) {\n        napi_throw(env, thrown);\n    } else {\n        vn_throw_code(env, code);\n    }\n}\n\n// a callback that has to give Volt a handle threw: there's nothing to give, so the program stops, as\n// a Volt panic does\nstatic inline void vn_fatal(napi_env env, napi_value e, const char *what) {\n    char buf[512];\n    size_t n = 0;\n    napi_value s = NULL;\n    buf[0] = 0;\n    if (napi_coerce_to_string(env, e, &s) == napi_ok) {\n        napi_get_value_string_utf8(env, s, buf, sizeof buf, &n);\n    }\n    fprintf(stderr, \"panic: %s: %s\\n\", what, buf);\n    exit(101);\n}\n\nstatic inline int vn_call(napi_env env, napi_value f, size_t argc, const napi_value *argv, napi_value *ret) {\n    napi_value undef = NULL;\n    napi_get_undefined(env, &undef);\n    return napi_call_function(env, undef, f, argc, argv, ret) == napi_ok;\n}\n\nstatic inline int vn_call_method(napi_env env, napi_value o, const char *name, size_t argc, const napi_value *argv, napi_value *ret) {\n    napi_value f = NULL;\n    napi_valuetype t = napi_undefined;\n    char msg[160];\n    if (napi_get_named_property(env, o, name, &f) != napi_ok) {\n        return 0;\n    }\n    napi_typeof(env, f, &t);\n    if (t != napi_function) {\n        snprintf(msg, sizeof msg, \"the object has no %s()\", name);\n        return vn_throw(env, msg);\n    }\n    return napi_call_function(env, o, f, argc, argv, ret) == napi_ok;\n}\n\n// memory a call into Volt keeps until it's back: the bytes of text read into a struct, or of a str\n// or cstr a callback gives Volt. A call marks where it starts (vn_nheld) and frees back to it\nstatic _Thread_local void **vn_held;\nstatic _Thread_local size_t vn_nheld, vn_capheld;\n\nstatic inline int vn_hold(napi_env env, void *p) {\n    if (!p) {\n        return 1;\n    }\n    if (vn_nheld == vn_capheld) {\n        size_t cap = vn_capheld ? vn_capheld * 2 : 16;\n        void **n = realloc(vn_held, cap * sizeof *n);\n        if (!n) {\n            free(p);\n            return vn_throw(env, \"out of memory\");\n        }\n        vn_held = n;\n        vn_capheld = cap;\n    }\n    vn_held[vn_nheld++] = p;\n    return 1;\n}\n\nstatic inline void vn_release(size_t mark) {\n    while (vn_nheld > mark) {\n        free(vn_held[--vn_nheld]);\n    }\n}\n\nstatic inline int vn_cstr_kept(napi_env env, napi_value v, const char **out) {\n    char *buf = NULL;\n    if (!vn_cstr(env, v, out, &buf)) {\n        free(buf);\n        return 0;\n    }\n    return vn_hold(env, buf);\n}\n\n// what an export fn's call takes over (class instances given up, Volt's trait values given back):\n// each checked as it's added (open, owned, there once), then all given at once, when nothing can\n// fail any more\nstruct vn_give {\n    napi_value v;\n    void *p;\n    int box; // Volt's trait value: its box is freed (the call has its object)\n};\n\nstruct vn_gives {\n    struct vn_give *at;\n    size_t n, cap;\n};\n\n// ponytail: the twice check is O(n^2); a set if calls give thousands\nstatic inline int vn_add_give(napi_env env, struct vn_gives *g, napi_value v, void *p, int box) {\n    for (size_t i = 0; i < g->n; i++) {\n        if (g->at[i].p == p) {\n            return vn_throw(env, \"the same object is given twice\");\n        }\n    }\n    if (g->n == g->cap) {\n        size_t cap = g->cap ? g->cap * 2 : 4;\n        struct vn_give *at = realloc(g->at, cap * sizeof *at);\n        if (!at) {\n            return vn_throw(env, \"out of memory\");\n        }\n        g->at = at;\n        g->cap = cap;\n    }\n    g->at[g->n].v = v;\n    g->at[g->n].p = p;\n    g->at[g->n].box = box;\n    g->n++;\n    return 1;\n}\n\nstatic inline void vn_give_all(napi_env env, struct vn_gives *g) {\n    for (size_t i = 0; i < g->n; i++) {\n        vn_detach(env, g->at[i].v);\n        if (g->at[i].box) {\n            free(g->at[i].p);\n        }\n    }\n}\n\n// an array of class instances as their handles: lent for the call, or given up (g)\nstatic inline int vn_handles(napi_env env, napi_value v, const napi_type_tag *tags, const char *what, struct vn_gives *g, void ***out, uint32_t *n) {\n    if (!vn_array(env, v, n)) {\n        return 0;\n    }\n    *out = calloc(*n ? *n : 1, sizeof **out);\n    if (!*out) {\n        return vn_throw(env, \"out of memory\");\n    }\n    for (uint32_t i = 0; i < *n; i++) {\n        napi_value e = NULL;\n        napi_get_element(env, v, i, &e);\n        if (!vn_unwrap(env, e, tags, g != NULL, &(*out)[i], what) || (g && !vn_add_give(env, g, e, (*out)[i], 0))) {\n            return 0;\n        }\n    }\n    return 1;\n}\n");
     if (strs) {
         out.append("\nstatic inline int vn_str_kept(napi_env env, napi_value v, volt_str *out) {\n    char *buf = NULL;\n    if (!vn_str(env, v, out, &buf)) {\n        free(buf);\n        return 0;\n    }\n    return vn_hold(env, buf);\n}\n\n// an array of strings as strs (each one's bytes its own, freed with vn_free_strs)\nstatic inline int vn_strs(napi_env env, napi_value v, volt_str **out, uint32_t *n) {\n    if (!vn_array(env, v, n)) {\n        return 0;\n    }\n    *out = calloc(*n ? *n : 1, sizeof **out);\n    if (!*out) {\n        return vn_throw(env, \"out of memory\");\n    }\n    for (uint32_t i = 0; i < *n; i++) {\n        napi_value e = NULL;\n        char *buf = NULL;\n        napi_get_element(env, v, i, &e);\n        if (!vn_str(env, e, &(*out)[i], &buf)) {\n            free(buf);\n            return 0;\n        }\n    }\n    return 1;\n}\n\nstatic inline void vn_free_strs(volt_str *s, uint32_t n) {\n    if (s) {\n        for (uint32_t i = 0; i < n; i++) {\n            free((void *)s[i].ptr);\n        }\n        free(s);\n    }\n}\n");
     }
@@ -11853,10 +12205,10 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
         out.append("\n// owned text Volt gave out: a string, then freed\nstatic inline napi_value vn_take_text(napi_env env, volt_text t) {\n    napi_value v = vn_from_str(env, t.ptr, t.len);\n    volt_text_free(t);\n    return v;\n}\n\n// a string as owned text for Volt (what a callback gives back), which frees it\nstatic inline int vn_text(napi_env env, napi_value v, volt_text *out) {\n    char *buf = NULL;\n    size_t len = 0;\n    if (!vn_utf8(env, v, &buf, &len)) {\n        free(buf);\n        return 0;\n    }\n    out->ptr = (const uint8_t *)buf;\n    out->len = len;\n    out->owner = buf;\n    out->drop = free;\n    return 1;\n}\n\n// what frees the empty text a callback that threw gives Volt: nothing\nstatic inline void vn_no_drop(void *owner) {\n    (void)owner;\n}\n");
     }
     if (this.traits.len > 0) {
-        out.append("\n// ---------- traits ----------\n\n// a trait's object as C passes it: its table, the object, and what frees it (null: it's lent)\nstruct vn_tobj {\n    const void *vt;\n    void *self;\n    void (*drop)(void *self);\n};\n\n// a JavaScript object Volt calls a trait's fns on: lent for a call (v), or given to Volt (a\n// reference, until Volt drops it)\nstruct vn_obj {\n    napi_env env;\n    napi_value v;\n    napi_ref ref;\n};\n\nstatic inline napi_value vn_obj_value(struct vn_obj *o) {\n    napi_value v = o->v;\n    if (!v) {\n        napi_get_reference_value(o->env, o->ref, &v);\n    }\n    return v;\n}\n\n// Volt drops a JavaScript object it was given: its [Symbol.dispose]() or close() runs, when it has one\nstatic inline void vn_obj_drop(void *self) {\n    struct vn_obj *o = self;\n    napi_env env = o->env;\n    napi_escapable_handle_scope scope = NULL;\n    napi_value v = NULL, g = NULL, sym = NULL, f = NULL, ret = NULL;\n    napi_valuetype t = napi_undefined;\n    napi_open_escapable_handle_scope(env, &scope);\n    v = vn_obj_value(o);\n    napi_get_global(env, &g);\n    napi_get_named_property(env, g, \"Symbol\", &sym);\n    napi_get_named_property(env, sym, \"dispose\", &sym);\n    napi_typeof(env, sym, &t);\n    if (t == napi_symbol) {\n        napi_get_property(env, v, sym, &f);\n    }\n    t = napi_undefined;\n    if (f) {\n        napi_typeof(env, f, &t);\n    }\n    if (t != napi_function) {\n        napi_get_named_property(env, v, \"close\", &f);\n        napi_typeof(env, f, &t);\n    }\n    if (t == napi_function && napi_call_function(env, v, f, 0, NULL, &ret) != napi_ok) {\n        vn_keep(env, scope, vn_caught(env));\n    }\n    napi_close_escapable_handle_scope(env, scope);\n    napi_delete_reference(env, o->ref);\n    free(o);\n}\n\n// a JavaScript object given to Volt: held until Volt drops it\nstatic inline struct vn_obj *vn_obj_new(napi_env env, napi_value v) {\n    struct vn_obj *o = malloc(sizeof *o);\n    if (!o) {\n        fprintf(stderr, \"panic: out of memory\\n\");\n        exit(101);\n    }\n    o->env = env;\n    o->v = NULL;\n    napi_create_reference(env, v, 1, &o->ref);\n    return o;\n}\n\n// a trait's object from v: Volt's own (tags: an instance of its class; given, the call takes it\n// over), or a JavaScript object with the trait's fns (their names end with NULL), called through vt:\n// lent for the call, or (no lent) given, which the call's give makes\nstatic inline int vn_get_obj(napi_env env, napi_value v, const napi_type_tag *tags, const void *vt, const char *const *fns, const char *what, struct vn_obj *lent, struct vn_gives *g, void *out) {\n    struct vn_tobj *o = out;\n    napi_valuetype t = napi_undefined;\n    bool is = false;\n    char msg[200];\n    napi_check_object_type_tag(env, v, &tags[0], &is);\n    if (is) {\n        struct vn_tobj *box = NULL;\n        if (napi_unwrap(env, v, (void **)&box) != napi_ok || !box) {\n            snprintf(msg, sizeof msg, \"this volt_%s is closed\", what);\n            return vn_throw(env, msg);\n        }\n        *o = *box;\n        if (lent) {\n            o->drop = NULL;\n            return vn_busy_add(env, box);\n        }\n        return vn_busy_check(env, box, what) && vn_add_give(env, g, v, box, 1);\n    }\n    napi_typeof(env, v, &t);\n    if (t == napi_object || t == napi_function) {\n        for (; *fns; fns++) {\n            napi_value f = NULL;\n            napi_valuetype ft = napi_undefined;\n            if (napi_get_named_property(env, v, *fns, &f) != napi_ok) {\n                return 0;\n            }\n            napi_typeof(env, f, &ft);\n            if (ft != napi_function) {\n                snprintf(msg, sizeof msg, \"expected a %s: the object has no %s()\", what, *fns);\n                return vn_throw(env, msg);\n            }\n        }\n        o->vt = vt;\n        if (lent) {\n            lent->env = env;\n            lent->v = v;\n            lent->ref = NULL;\n            o->self = lent;\n            o->drop = NULL;\n        } else {\n            o->self = NULL;\n            o->drop = vn_obj_drop;\n        }\n        return 1;\n    }\n    snprintf(msg, sizeof msg, \"expected a %s (an object with its methods)\", what);\n    return vn_throw(env, msg);\n}\n\nstatic void vn_finalize_obj(napi_env env, void *data, void *hint) {\n    struct vn_tobj *o = data;\n    (void)env;\n    (void)hint;\n    if (o->drop) {\n        o->drop(o->self);\n    }\n    free(o);\n}\n\n// frees Volt's trait value now (it's freed when the object is collected otherwise); data: the tags\nstatic napi_value vn_close_obj(napi_env env, napi_callback_info info) {\n    napi_value self = NULL, undef = NULL;\n    void *data = NULL, *o = NULL;\n    bool is = false;\n    napi_get_cb_info(env, info, NULL, NULL, &self, &data);\n    if (napi_check_object_type_tag(env, self, data, &is) == napi_ok && is && napi_unwrap(env, self, &o) == napi_ok && o) {\n        if (!vn_busy_check(env, o, \"value\")) {\n            return NULL;\n        }\n        napi_remove_wrap(env, self, &o);\n        vn_finalize_obj(env, o, NULL);\n    }\n    napi_get_undefined(env, &undef);\n    return undef;\n}\n\nstatic inline napi_value vn_obj_ctor(napi_env env, napi_callback_info info, const napi_type_tag *tags, const char *what) {\n    size_t argc = 1;\n    napi_value argv[1], self = NULL;\n    napi_valuetype t0 = napi_undefined;\n    void *o = NULL;\n    char msg[160];\n    if (napi_get_cb_info(env, info, &argc, argv, &self, NULL) != napi_ok) {\n        return NULL;\n    }\n    if (argc >= 1) {\n        napi_typeof(env, argv[0], &t0);\n    }\n    if (t0 != napi_external) {\n        snprintf(msg, sizeof msg, \"volt_%s is made by the library's functions\", what);\n        napi_throw_type_error(env, NULL, msg);\n        return NULL;\n    }\n    napi_get_value_external(env, argv[0], &o);\n    napi_wrap(env, self, o, vn_finalize_obj, NULL, NULL);\n    napi_type_tag_object(env, self, &tags[0]);\n    return self;\n}\n\n// an instance of class cls holding o, a trait's object Volt gave out (freed with it)\nstatic inline napi_value vn_wrap_obj(napi_env env, napi_ref cls, const void *o) {\n    napi_value c = NULL, ext = NULL, obj = NULL;\n    struct vn_tobj *box = malloc(sizeof *box);\n    if (!box) {\n        const struct vn_tobj *x = o;\n        if (x->drop) {\n            x->drop(x->self);\n        }\n        vn_throw(env, \"out of memory\");\n        return NULL;\n    }\n    memcpy(box, o, sizeof *box);\n    napi_get_reference_value(env, cls, &c);\n    napi_create_external(env, box, NULL, NULL, &ext);\n    napi_new_instance(env, c, 1, &ext, &obj);\n    return obj;\n}\n");
+        out.append("\n// ---------- traits ----------\n\n// a trait's object as C passes it: its table, the object, and what frees it (null: it's lent)\nstruct vn_tobj {\n    const void *vt;\n    void *self;\n    void (*drop)(void *self);\n};\n\n// a JavaScript object Volt calls a trait's fns on: lent for a call (v), or given to Volt (a\n// reference, until Volt drops it)\nstruct vn_obj {\n    napi_env env;\n    napi_value v;\n    napi_ref ref;\n};\n\nstatic inline napi_value vn_obj_value(struct vn_obj *o) {\n    napi_value v = o->v;\n    if (!v) {\n        napi_get_reference_value(o->env, o->ref, &v);\n    }\n    return v;\n}\n\n// Volt drops a JavaScript object it was given: its [Symbol.dispose]() or close() runs, when it has one\nstatic inline void vn_obj_drop(void *self) {\n    struct vn_obj *o = self;\n    napi_env env = o->env;\n    napi_escapable_handle_scope scope = NULL;\n    napi_value v = NULL, g = NULL, sym = NULL, f = NULL, ret = NULL;\n    napi_valuetype t = napi_undefined;\n    napi_open_escapable_handle_scope(env, &scope);\n    v = vn_obj_value(o);\n    napi_get_global(env, &g);\n    napi_get_named_property(env, g, \"Symbol\", &sym);\n    napi_get_named_property(env, sym, \"dispose\", &sym);\n    napi_typeof(env, sym, &t);\n    if (t == napi_symbol) {\n        napi_get_property(env, v, sym, &f);\n    }\n    t = napi_undefined;\n    if (f) {\n        napi_typeof(env, f, &t);\n    }\n    if (t != napi_function) {\n        napi_get_named_property(env, v, \"close\", &f);\n        napi_typeof(env, f, &t);\n    }\n    if (t == napi_function && napi_call_function(env, v, f, 0, NULL, &ret) != napi_ok) {\n        vn_keep(env, scope, vn_caught(env));\n    }\n    napi_close_escapable_handle_scope(env, scope);\n    napi_delete_reference(env, o->ref);\n    free(o);\n}\n\n// a JavaScript object given to Volt: held until Volt drops it\nstatic inline struct vn_obj *vn_obj_new(napi_env env, napi_value v) {\n    struct vn_obj *o = malloc(sizeof *o);\n    if (!o) {\n        fprintf(stderr, \"panic: out of memory\\n\");\n        exit(101);\n    }\n    o->env = env;\n    o->v = NULL;\n    napi_create_reference(env, v, 1, &o->ref);\n    return o;\n}\n\n// a trait's object from v: Volt's own (tags: an instance of its class; given, the call takes it\n// over), or a JavaScript object with the trait's fns (their names end with NULL), called through vt:\n// lent for the call, or (no lent) given, which the call's give makes\nstatic inline int vn_obj_get(napi_env env, napi_value v, const napi_type_tag *tags, const void *vt, const char *const *fns, const char *what, struct vn_obj *lent, struct vn_gives *g, void *out) {\n    struct vn_tobj *o = out;\n    napi_valuetype t = napi_undefined;\n    bool is = false;\n    char msg[200];\n    napi_check_object_type_tag(env, v, &tags[0], &is);\n    if (is) {\n        struct vn_tobj *box = NULL;\n        if (napi_unwrap(env, v, (void **)&box) != napi_ok || !box) {\n            snprintf(msg, sizeof msg, \"this volt_%s is closed\", what);\n            return vn_throw(env, msg);\n        }\n        *o = *box;\n        if (lent) {\n            o->drop = NULL;\n            return vn_busy_add(env, box);\n        }\n        return vn_busy_check(env, box, what) && vn_add_give(env, g, v, box, 1);\n    }\n    napi_typeof(env, v, &t);\n    if (t == napi_object || t == napi_function) {\n        for (; *fns; fns++) {\n            napi_value f = NULL;\n            napi_valuetype ft = napi_undefined;\n            if (napi_get_named_property(env, v, *fns, &f) != napi_ok) {\n                return 0;\n            }\n            napi_typeof(env, f, &ft);\n            if (ft != napi_function) {\n                snprintf(msg, sizeof msg, \"expected a %s: the object has no %s()\", what, *fns);\n                return vn_throw(env, msg);\n            }\n        }\n        o->vt = vt;\n        if (lent) {\n            lent->env = env;\n            lent->v = v;\n            lent->ref = NULL;\n            o->self = lent;\n            o->drop = NULL;\n        } else {\n            o->self = NULL;\n            o->drop = vn_obj_drop;\n        }\n        return 1;\n    }\n    snprintf(msg, sizeof msg, \"expected a %s (an object with its methods)\", what);\n    return vn_throw(env, msg);\n}\n\nstatic void vn_obj_finalize(napi_env env, void *data, void *hint) {\n    struct vn_tobj *o = data;\n    (void)env;\n    (void)hint;\n    if (o->drop) {\n        o->drop(o->self);\n    }\n    free(o);\n}\n\n// frees Volt's trait value now (it's freed when the object is collected otherwise); data: the tags\nstatic napi_value vn_obj_close(napi_env env, napi_callback_info info) {\n    napi_value self = NULL, undef = NULL;\n    void *data = NULL, *o = NULL;\n    bool is = false;\n    napi_get_cb_info(env, info, NULL, NULL, &self, &data);\n    if (napi_check_object_type_tag(env, self, data, &is) == napi_ok && is && napi_unwrap(env, self, &o) == napi_ok && o) {\n        if (!vn_busy_check(env, o, \"value\")) {\n            return NULL;\n        }\n        napi_remove_wrap(env, self, &o);\n        vn_obj_finalize(env, o, NULL);\n    }\n    napi_get_undefined(env, &undef);\n    return undef;\n}\n\nstatic inline napi_value vn_obj_ctor(napi_env env, napi_callback_info info, const napi_type_tag *tags, const char *what) {\n    size_t argc = 1;\n    napi_value argv[1], self = NULL;\n    napi_valuetype t0 = napi_undefined;\n    void *o = NULL;\n    char msg[160];\n    if (napi_get_cb_info(env, info, &argc, argv, &self, NULL) != napi_ok) {\n        return NULL;\n    }\n    if (argc >= 1) {\n        napi_typeof(env, argv[0], &t0);\n    }\n    if (t0 != napi_external) {\n        snprintf(msg, sizeof msg, \"volt_%s is made by the library's functions\", what);\n        napi_throw_type_error(env, NULL, msg);\n        return NULL;\n    }\n    napi_get_value_external(env, argv[0], &o);\n    napi_wrap(env, self, o, vn_obj_finalize, NULL, NULL);\n    napi_type_tag_object(env, self, &tags[0]);\n    return self;\n}\n\n// an instance of class cls holding o, a trait's object Volt gave out (freed with it)\nstatic inline napi_value vn_obj_wrap(napi_env env, napi_ref cls, const void *o) {\n    napi_value c = NULL, ext = NULL, obj = NULL;\n    struct vn_tobj *box = malloc(sizeof *box);\n    if (!box) {\n        const struct vn_tobj *x = o;\n        if (x->drop) {\n            x->drop(x->self);\n        }\n        vn_throw(env, \"out of memory\");\n        return NULL;\n    }\n    memcpy(box, o, sizeof *box);\n    napi_get_reference_value(env, cls, &c);\n    napi_create_external(env, box, NULL, NULL, &ext);\n    napi_new_instance(env, c, 1, &ext, &obj);\n    return obj;\n}\n");
     }
     if (this.closures_out.len > 0) {
-        out.append("\n// ---------- closures Volt gives out ----------\n\n// a closure Volt gave out, held by the JavaScript function that calls it: call, self and drop (as\n// the closure's struct has them), and whether it's still there\nstruct vn_fn {\n    void (*call)(void);\n    void *self;\n    void (*drop)(void *self);\n    int live;\n};\n\nstatic const napi_type_tag vn_tag_fn = {0x766f6c74666e0001ULL, 0x6e6f64652d666e00ULL};\n\nstatic inline void vn_fn_free(struct vn_fn *b) {\n    if (b->live) {\n        b->live = 0;\n        if (b->drop) {\n            b->drop(b->self);\n        }\n    }\n}\n\nstatic void vn_finalize_fn(napi_env env, void *data, void *hint) {\n    (void)env;\n    (void)hint;\n    vn_fn_free(data);\n    free(data);\n}\n\n// frees the closure now (it's freed when the function is collected otherwise)\nstatic napi_value vn_close_fn(napi_env env, napi_callback_info info) {\n    napi_value self = NULL, undef = NULL;\n    void *b = NULL;\n    bool is = false;\n    napi_get_cb_info(env, info, NULL, NULL, &self, NULL);\n    if (napi_check_object_type_tag(env, self, &vn_tag_fn, &is) == napi_ok && is && napi_unwrap(env, self, &b) == napi_ok && b) {\n        if (!vn_busy_check(env, b, \"function\")) {\n            return NULL;\n        }\n        vn_fn_free(b);\n    }\n    napi_get_undefined(env, &undef);\n    return undef;\n}\n\n// obj[Symbol.dispose] = close, where there's a Symbol.dispose (for `using`)\nstatic inline void vn_set_dispose(napi_env env, napi_value obj, napi_value close) {\n    napi_value g = NULL, sym = NULL, d = NULL;\n    napi_valuetype t = napi_undefined;\n    napi_get_global(env, &g);\n    napi_get_named_property(env, g, \"Symbol\", &sym);\n    napi_get_named_property(env, sym, \"dispose\", &d);\n    napi_typeof(env, d, &t);\n    if (t == napi_symbol) {\n        napi_set_property(env, obj, d, close);\n    }\n}\n\n// a JavaScript function calling closure c (the struct a Volt function gave out), with close()\nstatic inline napi_value vn_make_fn(napi_env env, const void *c, napi_callback call) {\n    napi_value f = NULL, close = NULL;\n    struct vn_fn *b = malloc(sizeof *b);\n    if (!b) {\n        const struct vn_fn *x = c;\n        if (x->drop) {\n            x->drop(x->self);\n        }\n        vn_throw(env, \"out of memory\");\n        return NULL;\n    }\n    memcpy(b, c, offsetof(struct vn_fn, live));\n    b->live = 1;\n    napi_create_function(env, NULL, 0, call, b, &f);\n    napi_wrap(env, f, b, vn_finalize_fn, NULL, NULL);\n    napi_type_tag_object(env, f, &vn_tag_fn);\n    napi_create_function(env, \"close\", NAPI_AUTO_LENGTH, vn_close_fn, NULL, &close);\n    napi_set_named_property(env, f, \"close\", close);\n    vn_set_dispose(env, f, close);\n    return f;\n}\n\nstatic inline int vn_fn_live(napi_env env, void *data, void **out) {\n    struct vn_fn *b = data;\n    if (!b || !b->live) {\n        return vn_throw(env, \"this function is closed\");\n    }\n    *out = b;\n    return vn_busy_add(env, b);\n}\n");
+        out.append("\n// ---------- closures Volt gives out ----------\n\n// a closure Volt gave out, held by the JavaScript function that calls it: call, self and drop (as\n// the closure's struct has them), and whether it's still there\nstruct vn_fn {\n    void (*call)(void);\n    void *self;\n    void (*drop)(void *self);\n    int live;\n};\n\nstatic const napi_type_tag vn_tag_fn = {0x766f6c74666e0001ULL, 0x6e6f64652d666e00ULL};\n\nstatic inline void vn_fn_free(struct vn_fn *b) {\n    if (b->live) {\n        b->live = 0;\n        if (b->drop) {\n            b->drop(b->self);\n        }\n    }\n}\n\nstatic void vn_finalize_fn(napi_env env, void *data, void *hint) {\n    (void)env;\n    (void)hint;\n    vn_fn_free(data);\n    free(data);\n}\n\n// frees the closure now (it's freed when the function is collected otherwise)\nstatic napi_value vn_close_fn(napi_env env, napi_callback_info info) {\n    napi_value self = NULL, undef = NULL;\n    void *b = NULL;\n    bool is = false;\n    napi_get_cb_info(env, info, NULL, NULL, &self, NULL);\n    if (napi_check_object_type_tag(env, self, &vn_tag_fn, &is) == napi_ok && is && napi_unwrap(env, self, &b) == napi_ok && b) {\n        if (!vn_busy_check(env, b, \"function\")) {\n            return NULL;\n        }\n        vn_fn_free(b);\n    }\n    napi_get_undefined(env, &undef);\n    return undef;\n}\n\n// obj[Symbol.dispose] = close, where there's a Symbol.dispose (for `using`)\nstatic inline void vn_dispose_prop(napi_env env, napi_value obj, napi_value close) {\n    napi_value g = NULL, sym = NULL, d = NULL;\n    napi_valuetype t = napi_undefined;\n    napi_get_global(env, &g);\n    napi_get_named_property(env, g, \"Symbol\", &sym);\n    napi_get_named_property(env, sym, \"dispose\", &d);\n    napi_typeof(env, d, &t);\n    if (t == napi_symbol) {\n        napi_set_property(env, obj, d, close);\n    }\n}\n\n// a JavaScript function calling closure c (the struct a Volt function gave out), with close()\nstatic inline napi_value vn_make_fn(napi_env env, const void *c, napi_callback call) {\n    napi_value f = NULL, close = NULL;\n    struct vn_fn *b = malloc(sizeof *b);\n    if (!b) {\n        const struct vn_fn *x = c;\n        if (x->drop) {\n            x->drop(x->self);\n        }\n        vn_throw(env, \"out of memory\");\n        return NULL;\n    }\n    memcpy(b, c, offsetof(struct vn_fn, live));\n    b->live = 1;\n    napi_create_function(env, NULL, 0, call, b, &f);\n    napi_wrap(env, f, b, vn_finalize_fn, NULL, NULL);\n    napi_type_tag_object(env, f, &vn_tag_fn);\n    napi_create_function(env, \"close\", NAPI_AUTO_LENGTH, vn_close_fn, NULL, &close);\n    napi_set_named_property(env, f, \"close\", close);\n    vn_dispose_prop(env, f, close);\n    return f;\n}\n\nstatic inline int vn_fn_live(napi_env env, void *data, void **out) {\n    struct vn_fn *b = data;\n    if (!b || !b->live) {\n        return vn_throw(env, \"this function is closed\");\n    }\n    *out = b;\n    return vn_busy_add(env, b);\n}\n");
     }
     // structs: to and from plain objects (text read into one is held for the call, see vn_hold)
     for (s&) in this.structs.items() {
@@ -11911,7 +12263,7 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
     // values that calls theirs
     for (k) in 0..this.traits.len {
         val t = *this.traits.at(k);
-        val tr = this.short(t);
+        val tr = this.tname(t);
         val fns = this.fns_of(t);
         out.append(fmt4("\n// trait {}: any JS object with its methods, or volt_{}, Volt's own value (its class: one per thread)\nstatic _Thread_local napi_ref vn_class_volt_{};\nstatic const napi_type_tag vn_tags_volt_{}[2] = ", this.c.ty_name(t), copy tr, copy tr, copy tr).as_str());
         out.append(fmt2("{};\nstatic const char *const vn_fns_{}[] = {{", this.node_tags(fmt("volt_{}", copy tr).as_str()), copy tr).as_str());
@@ -11934,9 +12286,9 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
             }
             table.append(nm.as_str());
         }
-        out.append(fmt3("\nstatic const {} vn_vt_{} = {{{}}};\n", this.c_named(fmt("{}_vt", copy tr).as_str(), false), copy tr, copy table).as_str());
+        out.append(fmt3("\nstatic const {} vn_vt_{} = {{{}}};\n", this.vt_named(t, false), copy tr, copy table).as_str());
         out.append(fmt3("\nstatic napi_value vn_ctor_volt_{}(napi_env env, napi_callback_info info) {{\n    return vn_obj_ctor(env, info, vn_tags_volt_{}, \"{}\");\n}}\n", copy tr, copy tr, copy tr).as_str());
-        val self_decl = fmt("    {} *p_self = NULL;\n", this.c_named(tr.as_str(), false));
+        val self_decl = fmt("    {} *p_self = NULL;\n", this.c_named(this.short(t).as_str(), false));
         val self_get = fmt2("    if (!vn_unwrap(env, self, vn_tags_volt_{}, 0, (void **)&p_self, \"volt_{}\")) {\n        goto fail;\n    }\n", copy tr, copy tr);
         for (f&) in fns.items() {
             var names: std::vec<std::string> = {};
@@ -12004,7 +12356,7 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
         }
     }
     // the module
-    out.append("\nstatic inline void vn_set_num(napi_env env, napi_value obj, const char *name, double v) {\n    napi_set_named_property(env, obj, name, vn_num(env, v));\n}\n\nstatic inline void vn_set_text(napi_env env, napi_value obj, const char *name, const char *v) {\n    napi_value s = NULL;\n    napi_create_string_utf8(env, v, NAPI_AUTO_LENGTH, &s);\n    napi_set_named_property(env, obj, name, s);\n}\n");
+    out.append("\nstatic inline void vn_num_prop(napi_env env, napi_value obj, const char *name, double v) {\n    napi_set_named_property(env, obj, name, vn_num(env, v));\n}\n\nstatic inline void vn_text_prop(napi_env env, napi_value obj, const char *name, const char *v) {\n    napi_value s = NULL;\n    napi_create_string_utf8(env, v, NAPI_AUTO_LENGTH, &s);\n    napi_set_named_property(env, obj, name, s);\n}\n");
     out.append("\nNAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {\n");
     var nfree: usize = 1;
     for (e&) in ents.items() {
@@ -12025,7 +12377,7 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
         val info = this.c.ei(*en);
         out.append("    {\n        napi_value o = NULL;\n        napi_create_object(env, &o);\n");
         for (i) in 0..info.names.len {
-            out.append(fmt2("        vn_set_num(env, o, \"{}\", {});\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+            out.append(fmt2("        vn_num_prop(env, o, \"{}\", {});\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
         }
         out.append(fmt("        napi_set_named_property(env, exports, \"{}\", o);\n    }\n", this.local(info.name)).as_str());
     }
@@ -12035,7 +12387,7 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
                 val info = this.c.ei(e);
                 out.append("    {\n        napi_value o = NULL;\n        napi_create_object(env, &o);\n");
                 for (i) in 0..info.names.len {
-                    out.append(fmt2("        vn_set_text(env, o, \"{}\", \"{}\");\n", S(*info.names.at(i)), S(*info.names.at(i))).as_str());
+                    out.append(fmt2("        vn_text_prop(env, o, \"{}\", \"{}\");\n", S(*info.names.at(i)), S(*info.names.at(i))).as_str());
                 }
                 out.append(fmt("        napi_set_named_property(env, exports, \"{}\", o);\n    }\n", this.local(info.name)).as_str());
             },
@@ -12059,16 +12411,16 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
             if (!this.node_is_method(e.f, *s)) {
                 attr = S("napi_static");
             }
-            out.append(fmt3("            {{\"{}\", NULL, vn_f_{}, NULL, NULL, NULL, {}, NULL}},\n", S(m), S(this.c.fi(e.f).c_name), copy attr).as_str());
+            out.append(fmt3("            {{\"{}\", NULL, vn_f_{}, NULL, NULL, NULL, {}, NULL}},\n", this.method_name(e.f, m, ""), S(this.c.fi(e.f).c_name), copy attr).as_str());
             nps += 1;
         }
         out.append(fmt4("        };\n        napi_value cls = NULL;\n        napi_define_class(env, \"{}\", NAPI_AUTO_LENGTH, vn_ctor_{}, NULL, {}, ps, &cls);\n        napi_create_reference(env, cls, 1, &vn_class_{});\n", copy sn, copy sn, unum(@cast<u64>(nps)), copy sn).as_str());
         out.append(fmt("        napi_set_named_property(env, exports, \"{}\", cls);\n    }\n", copy sn).as_str());
     }
     for (t&) in this.traits.items() {
-        val tr = this.short(*t);
+        val tr = this.tname(*t);
         out.append("    {\n        napi_property_descriptor ps[] = {\n");
-        out.append(fmt("            {\"close\", NULL, vn_close_obj, NULL, NULL, NULL, napi_default_method, (void *)vn_tags_volt_{}},\n", copy tr).as_str());
+        out.append(fmt("            {\"close\", NULL, vn_obj_close, NULL, NULL, NULL, napi_default_method, (void *)vn_tags_volt_{}},\n", copy tr).as_str());
         var nps: usize = 1;
         for (f&) in this.fns_of(*t).items() {
             out.append(fmt3("            {{\"{}\", NULL, vn_m_volt_{}_{}, NULL, NULL, NULL, napi_default_method, NULL}},\n", this.trait_member(*t, f.name, S, JS_MEMBERS, false), copy tr, S(f.name)).as_str());
@@ -12098,7 +12450,7 @@ attach fn js_text(this: bind&) -> std::string {
         put(&classes, this.node_sname(*s));
     }
     for (t&) in this.traits.items() {
-        put(&classes, fmt("volt_{}", this.short(*t)));
+        put(&classes, fmt("volt_{}", this.tname(*t)));
     }
     for (cn&) in classes.items() {
         out.append(fmt2("if (Symbol.dispose) {{\n    addon.{}.prototype[Symbol.dispose] = addon.{}.prototype.close;\n}}\n", copy *cn, copy *cn).as_str());
@@ -12170,7 +12522,7 @@ attach fn ts_ty(this: bind&, t: u32, incoming: bool) -> std::string {
         .RESULT(e, x) => { return this.ts_ty(x, incoming); },
         .TRAIT(i) => {
             // any object with the trait's methods goes in; Volt's own comes out
-            val tr = this.short(this.trait_of(t));
+            val tr = this.tname(this.trait_of(t));
             if (incoming) {
                 return tr;
             }
@@ -12241,7 +12593,7 @@ attach fn ts_doc(this: bind&, f: u32, indent_by: str) -> std::string {
     if (d.len() == 0) {
         return {};
     }
-    return fmt3("{}/** {} */\n{}", S(indent_by), copy d, S(""));
+    return fmt3("{}/** {} */\n{}", S(indent_by), block_text(d.as_str(), false), S(""));
 }
 
 // what JS gets for a callback's or a trait fn's parameter of type t (null for a T* Volt passes as none)
@@ -12335,7 +12687,7 @@ attach fn ts_text(this: bind&) -> std::string {
         }
     }
     for (t&) in this.traits.items() {
-        val tr = this.short(*t);
+        val tr = this.tname(*t);
         out.append(fmt2("\n/** trait {}: any object with these methods, lent to Volt or given (Volt calls a given one's\n * [Symbol.dispose]() or close(), if it has one, when it's done with it) */\nexport interface {} {{\n", this.c.ty_name(*t), copy tr).as_str());
         for (f&) in this.fns_of(*t).items() {
             out.append(this.ts_trait_fn(*t, f, false).as_str());
@@ -12358,12 +12710,12 @@ attach fn ts_text(this: bind&) -> std::string {
             val info = this.c.fi(e.f);
             out.append(this.ts_doc(e.f, "    ").as_str());
             if (this.node_is_method(e.f, *s)) {
-                out.append(fmt3("    {}({}): {};\n", S(m), this.ts_params(e.f, 1), this.ts_ty(info.ret, false)).as_str());
+                out.append(fmt3("    {}({}): {};\n", this.method_name(e.f, m, ""), this.ts_params(e.f, 1), this.ts_ty(info.ret, false)).as_str());
             } else if (m == "new") {
                 out.append(fmt("    constructor({});\n", this.ts_params(e.f, 0)).as_str());
                 made = true;
             } else {
-                out.append(fmt3("    static {}({}): {};\n", S(m), this.ts_params(e.f, 0), this.ts_ty(info.ret, false)).as_str());
+                out.append(fmt3("    static {}({}): {};\n", this.method_name(e.f, m, ""), this.ts_params(e.f, 0), this.ts_ty(info.ret, false)).as_str());
             }
         }
         if (!made) {
@@ -12426,7 +12778,7 @@ attach fn lua_handle_u(this: bind&, s: u32, idx: str, kp: str, how: str, what: s
 // the C function giving error set e's code for the error a Lua function names (see vl_error_of)
 attach fn lua_code_fn(this: bind&, e: u32) -> std::string {
     if (e == ANYERR) {
-        return S("vl_code_any");
+        return S("vl_any_code");
     }
     return fmt("vl_code_{}", this.short(e));
 }
@@ -12673,7 +13025,7 @@ attach fn lua_in(this: bind&, t: u32, idx: str, c: str, what: str, kp: str, a: l
                 a.decl.append(fmt2(" vl_lua {}_o = {{L, {}, LUA_NOREF};", S(c), S(idx)).as_str());
                 o = fmt("&{}_o", S(c));
             }
-            a.get = fmt5("{} = vl_obj_{}(L, {}, {}, {}, ", S(c), this.short(this.trait_of(t)), S(idx), move o, S(kp));
+            a.get = fmt5("{} = vl_obj_{}(L, {}, {}, {}, ", S(c), this.tname(this.trait_of(t)), S(idx), move o, S(kp));
             a.get.append(fmt("{});", S(what)).as_str());
             return;
         },
@@ -12766,7 +13118,7 @@ attach fn lua_out(this: bind&, t: u32, r: str) -> std::string {
         .VOID => { return {}; },
         .TEXT(x) => { return fmt("vl_push_text(L, {});", S(r)); },
         .HANDLE(s) => { return fmt2("vl_wrap(L, {}, false, {});", S(r), this.lua_mt(this.node_sname(s).as_str())); },
-        .TRAIT(i) => { return fmt3("vl_box(L, &{}, sizeof {}, {});", S(r), S(r), this.lua_mt(this.short(this.trait_of(t)).as_str())); },
+        .TRAIT(i) => { return fmt3("vl_box(L, &{}, sizeof {}, {});", S(r), S(r), this.lua_mt(this.tname(this.trait_of(t)).as_str())); },
         .CLOSURE(i) => { return fmt3("vl_box(L, &{}, sizeof {}, {});", S(r), S(r), this.lua_mt(fmt("closure{}", unum(@cast<u64>(i))).as_str())); },
         .LIST(x) => {
             // text lent until the list is freed, each handle the caller's
@@ -13074,10 +13426,8 @@ val LUA_MEMBERS: str[] = { "close", "__*" };
 
 attach fn lua_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tr = this.short(t);
-    val on = this.c_named(tr.as_str(), false);
-    var vt = copy tr;
-    vt.append("_vt");
+    val tr = this.tname(t);
+    val on = this.c_named(this.short(t).as_str(), false);
     val fns = this.fns_of(t);
     var table: std::string = {};
     var names: std::string = {};
@@ -13093,7 +13443,7 @@ attach fn lua_trait(this: bind&, k: u32, out: std::string&) -> void {
     }
     val mt = this.lua_mt(tr.as_str());
     out.append(fmt3("\n// a {} for Volt from the value at idx: Volt's own (lent, or given: closed once the call takes it), or a\n// Lua object with its methods, lent (o: on the stack for the call) or given (held until Volt drops it)\nstatic inline {} vl_obj_{}(", copy tr, copy on, copy tr).as_str());
-    out.append(fmt3("lua_State *L, int idx, vl_lua *o, int keep, const char *what) {{\n    static const char *const fns[] = {{{}NULL}};\n    static const {} vt = {{{}}};\n", move names, this.c_named(vt.as_str(), false), move table).as_str());
+    out.append(fmt3("lua_State *L, int idx, vl_lua *o, int keep, const char *what) {{\n    static const char *const fns[] = {{{}NULL}};\n    static const {} vt = {{{}}};\n", move names, this.vt_named(t, false), move table).as_str());
     out.append(fmt4("    {}*v = luaL_testudata(L, idx, {});\n    if (v) {{\n        vl_open(L, idx, {}, what);\n        vl_mark(L, keep, idx, o ? 1 : 2, what);\n        return *v;\n    }}\n    vl_check_obj(L, idx, \"{}\", fns, what);\n", spaced(copy on), copy mt, copy mt, copy tr).as_str());
     out.append(fmt("    {} r = {{&vt, o, NULL};\n    if (!o) {{\n        r.self = vl_holder(L, idx, keep, what);\n        r.drop = vl_drop_lua;\n    }}\n    return r;\n}\n", copy on).as_str());
     // Volt's own: each method calls its table
@@ -13537,7 +13887,7 @@ attach fn lua_text(this: bind&) -> compile_error!std::string {
         }
 
         """);
-    // each error set's codes by name (vl_code_any: any error's)
+    // each error set's codes by name (vl_any_code: any error's)
     var sets: std::vec<std::string> = {};
     var codes: std::vec<std::vec<code_name>> = {};
     for (et&) in this.codes.items() {
@@ -13643,7 +13993,7 @@ attach fn lua_text(this: bind&) -> compile_error!std::string {
     out.append(fmt("\nLUAMOD_API int luaopen_{}(lua_State *L) {{\n", S(p)).as_str());
     out.append("    luaL_newmetatable(L, VL_ERROR);\n    lua_pushcfunction(L, vl_error_tostring);\n    lua_setfield(L, -2, \"__tostring\");\n    lua_pop(L, 1);\n");
     for (k) in 0..this.traits.len {
-        val tr = this.short(*this.traits.at(k));
+        val tr = this.tname(*this.traits.at(k));
         var methods: std::string = {};
         for (f&) in this.fns_of(*this.traits.at(k)).items() {
             methods.append(fmt3("    lua_pushcfunction(L, vl_m_{}_{});\n    lua_setfield(L, -2, \"{}\");\n", copy tr, S(f.name), this.trait_member(*this.traits.at(k), f.name, S, LUA_MEMBERS, false)).as_str());
@@ -13697,7 +14047,7 @@ attach fn lua_text(this: bind&) -> compile_error!std::string {
                 continue;
             }
             val m = this.member_of(e.f, *s) ?? continue;
-            val line = fmt2("    lua_pushcfunction(L, vl_f_{});\n    lua_setfield(L, -2, \"{}\");\n", S(this.c.fi(e.f).c_name), S(m));
+            val line = fmt2("    lua_pushcfunction(L, vl_f_{});\n    lua_setfield(L, -2, \"{}\");\n", S(this.c.fi(e.f).c_name), this.method_name(e.f, m, ""));
             if (this.node_is_method(e.f, *s)) {
                 methods.append(line.as_str());
             } else {
@@ -13723,6 +14073,12 @@ fn dart_keyword(s: str) -> bool {
         }
     }
     return false;
+}
+
+// what a member of enum (or error set's class) n can't be called in Dart: what an enum and an error
+// have, what's generated for them, the type their own code names, and n
+fn dart_own(n: str) -> str[12] {
+    return { n, "int", "values", "index", "value", "of", "code", "name", "hashCode", "runtimeType", "toString", "noSuchMethod" };
 }
 
 fn dart_ident(s: str) -> std::string {
@@ -13799,7 +14155,7 @@ attach fn dart_native(this: bind&, t: u32) -> std::string {
         },
         .FN(i) => { return S("Pointer<Void>"); },
         .CLOSURE(i) => { return fmt("Pointer<NativeFunction<{}>>", this.dart_sig(t, true)); },
-        .TRAIT(i) => { return fmt("{}_obj", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("{}_obj", this.tname(this.trait_of(t))); },
         .LIST(x) => { return this.made_name("list", this.list_elem(t), true); },
     }
 }
@@ -13879,7 +14235,7 @@ attach fn dart_ty(this: bind&, t: u32) -> std::string {
         .OPT(x) => { return fmt("{}?", this.dart_ty(x)); },
         // (a callback's argument: the struct)
         .RESULT(e, x) => { return this.dart_native(t); },
-        .TRAIT(i) => { return this.short(this.trait_of(t)); },
+        .TRAIT(i) => { return this.tname(this.trait_of(t)); },
         .CLOSURE(i) => {
             var ps: std::vec<u32> = {};
             val r = this.fn_parts(t, &ps);
@@ -13911,7 +14267,7 @@ attach fn dart_ret(this: bind&, t: u32) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .RESULT(e, x) => { return this.dart_ret(x); },
         .CLOSURE(i) => { return fmt("closure{}", unum(@cast<u64>(i))); },
-        .TRAIT(i) => { return fmt("volt_{}", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("volt_{}", this.tname(this.trait_of(t))); },
         default => { return this.dart_ty(t); },
     }
 }
@@ -14330,7 +14686,7 @@ attach fn dart_arg_of(this: bind&, t: u32, name0: str, a: dart_arg&) -> compile_
                 given = S("true");
                 a.gives = true;
             }
-            a.pre = fmt4("final ${} = _{}_obj({}, call$, {});\n", S(n), this.short(this.trait_of(t)), S(n), move given);
+            a.pre = fmt4("final ${} = _{}_obj({}, call$, {});\n", S(n), this.tname(this.trait_of(t)), S(n), move given);
         },
         .CLOSURE(i) => {
             // the Dart function, called through a NativeCallable the call holds; what it throws is
@@ -14553,7 +14909,7 @@ attach fn dart_result(this: bind&, t: u32, r: str) -> compile_error!std::string 
             }
             return fmt4("final v$ = _list({}.len, {}.owner, {}.drop, (i) => {});\n", S(r), S(r), S(r), move el);
         },
-        .TRAIT(i) => { return fmt2("final v$ = volt_{}._({});\n", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("final v$ = volt_{}._({});\n", this.tname(this.trait_of(t)), S(r)); },
         .CLOSURE(i) => { return fmt2("final v$ = closure{}._({});\n", unum(@cast<u64>(i)), S(r)); },
         .ARRAY(e, k) => { return fmt3("final v$ = List.generate({}, (i) => {});\n", unum(k), this.dart_read(e, fmt("{}.v[i]", S(r)).as_str()), S("")); },
         .RESULT(e, x) => {
@@ -14816,7 +15172,7 @@ attach fn dart_closure(this: bind&, k: u32, out: std::string&) -> compile_error!
 // a Dart object through, what makes the object Volt takes, and volt_T, Volt's own value of it
 attach fn dart_trait(this: bind&, k: u32, out: std::string&) -> compile_error!void {
     val t = *this.traits.at(k);
-    val tn = this.short(t);
+    val tn = this.tname(t);
     val fns = this.fns_of(t);
     out.append(fmt4("\n/// trait {}: implement it to hand Volt a {} (lent for a call, or given: kept until Volt drops\n/// it, and closed then when it's a VoltCloseable); one Volt gives out is a volt_{}\nabstract interface class {} {{\n", this.c.ty_name(t), copy tn, copy tn, copy tn).as_str());
     for (f&) in fns.items() {
@@ -14960,8 +15316,10 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
                 val info = this.c.ei(e);
                 val n = this.local(info.name);
                 out.append(fmt3("\n/// error set {}: thrown for its errors; its codes\nclass {} extends VoltError {{\n  {}(super.code, super.name);\n\n", S(info.name), copy n, copy n).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt2("  static const int {} = {};\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                val own = dart_own(n.as_str());
+                val ms = this.members(info, dart_ident, own);
+                for (i) in 0..ms.len {
+                    out.append(fmt2("  static const int {} = {};\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
                 out.append("}\n");
             },
@@ -14972,12 +15330,14 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
         val info = this.c.ei(*e);
         val n = this.local(info.name);
         out.append(fmt("\nenum {} {{\n", copy n).as_str());
-        for (i) in 0..info.names.len {
+        val own = dart_own(n.as_str());
+        val ms = this.members(info, dart_ident, own);
+        for (i) in 0..ms.len {
             var sep = ",";
             if (i + 1 == info.names.len) {
                 sep = ";";
             }
-            out.append(fmt3("  {}({}){}\n", S(*info.names.at(i)), num(*info.values.at(i)), S(sep)).as_str());
+            out.append(fmt3("  {}({}){}\n", copy *ms.at(i), num(*info.values.at(i)), S(sep)).as_str());
         }
         out.append(fmt2("\n  const {}(this.value);\n  final int value;\n\n  static {} of(int v) => values.firstWhere((e) => e.value == v);\n}}\n", copy n, copy n).as_str());
     }
@@ -15003,8 +15363,12 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
                 // of() takes the fields as named parameters, which can't start with _
                 d = fmt("f{}", move d);
             }
+            if (d.as_str() == n.as_str()) {
+                d.push('_');
+            }
             put(&fs, move d);
         }
+        this.unhide_types(*s, &fs);
         unique_names(&fs);
         for (k) in 0..fs.len {
             val f = info.fields.at(k);
@@ -15122,12 +15486,12 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
             val info = this.c.fi(e.f);
             out.append("\n");
             if (this.node_is_method(e.f, *s)) {
-                val head = fmt2("{} {}", this.dart_ret(info.ret), dart_ident(m));
+                val head = fmt2("{} {}", this.dart_ret(info.ret), this.method_name(e.f, m, cls.as_str()));
                 out.append((try this.dart_fn(e.f, 1, head.as_str(), "  ")).as_str());
             } else if (m == "new" && this.made_by(e.f, *s)) {
                 out.append((try this.dart_fn(e.f, 0, fmt("factory {}", copy cls).as_str(), "  ")).as_str());
             } else {
-                val head = fmt2("static {} {}", this.dart_ret(info.ret), dart_ident(m));
+                val head = fmt2("static {} {}", this.dart_ret(info.ret), this.method_name(e.f, m, cls.as_str()));
                 out.append((try this.dart_fn(e.f, 0, head.as_str(), "  ")).as_str());
             }
         }
@@ -15207,6 +15571,15 @@ fn swift_keyword(s: str) -> bool {
     return false;
 }
 
+// an enum's case's name in Swift: as swift_ident, but one that's something else after a . even in
+// backticks (x.self, T.Type) gets a _
+fn swift_case(s: str) -> std::string {
+    if (s == "self" || s == "Type" || s == "Protocol" || s == "init") {
+        return fmt("{}_", S(s));
+    }
+    return swift_ident(s);
+}
+
 fn swift_ident(s: str) -> std::string {
     if (swift_keyword(s)) {
         return fmt("`{}`", S(s));
@@ -15230,8 +15603,8 @@ attach fn swift_fn_name(this: bind&, name: str) -> std::string {
 
 // a method's name in Swift: as swift_ident, but close is close_ (close() frees the object)
 fn swift_member(m: str) -> std::string {
-    if (m == "close") {
-        return S("close_");
+    if (has_word(SWIFT_MEMBERS, m)) {
+        return fmt("{}_", S(m));
     }
     return swift_ident(m);
 }
@@ -15341,7 +15714,7 @@ attach fn swift_ty(this: bind&, t: u32, cb: bool) -> std::string {
         .ARRAY(e, n) => { return fmt("[{}]", this.swift_ty(e, cb)); },
         .OPT(x) => { return this.swift_opt_ty(t, x); },
         .RESULT(e, x) => { return this.swift_ty(x, cb); },
-        .TRAIT(i) => { return fmt("any {}", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("any {}", this.tname(this.trait_of(t))); },
         .CLOSURE(i) => {
             var ps: std::vec<u32> = {};
             val r = this.fn_parts(t, &ps);
@@ -15618,7 +15991,7 @@ attach fn swift_arg_of(this: bind&, t: u32, name0: str, a: swift_arg&, cb: bool)
             a.pass = fmt("{}.voltRaw", S(n));
         },
         .TRAIT(i) => {
-            val tr = this.short(this.trait_of(t));
+            val tr = this.tname(this.trait_of(t));
             a.throws = this.swift_can_throw(t);
             if (this.is_ref(t)) {
                 this.swift_scope(a, fmt3("voltLend_{}({}) {{ {}_o in", copy tr, S(n), S(name0)), {});
@@ -15718,7 +16091,7 @@ attach fn swift_type(this: bind&, name: str) -> bool {
         put(&types, copy c.set);
     }
     for (t&) in this.traits.items() {
-        put(&types, this.short(*t));
+        put(&types, this.tname(*t));
     }
     for (x&) in types.items() {
         if (x.as_str() == name) {
@@ -16172,7 +16545,7 @@ attach fn swift_result(this: bind&, t: u32, r: str, raw: bool, cb: bool) -> std:
             return out;
         },
         .CLOSURE(i) => { return fmt2("return VoltClosure{}({})\n", unum(@cast<u64>(i)), S(r)); },
-        .TRAIT(i) => { return fmt2("return volt_{}({})\n", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("return volt_{}({})\n", this.tname(this.trait_of(t)), S(r)); },
         .ARRAY(e, k) => {
             val v = this.swift_out(e, "$0");
             if (v.as_str() == "$0") {
@@ -16313,7 +16686,7 @@ attach fn swift_ret(this: bind&, t: u32) -> std::string {
         },
         .PTR(x) => { return fmt(" -> {}", this.swift_c(t)); },
         .CLOSURE(i) => { return fmt(" -> VoltClosure{}", unum(@cast<u64>(i))); },
-        .TRAIT(i) => { return fmt(" -> volt_{}", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt(" -> volt_{}", this.tname(this.trait_of(t))); },
         default => { return fmt(" -> {}", this.swift_ty(t, false)); },
     }
 }
@@ -16322,8 +16695,8 @@ attach fn swift_ret(this: bind&, t: u32) -> std::string {
 // one through, and volt_T, Volt's own value of it
 attach fn swift_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tr = this.short(t);
-    val obj = this.c_named(tr.as_str(), false);
+    val tr = this.tname(t);
+    val obj = this.c_named(this.short(t).as_str(), false);
     var reqs: std::string = {};
     var table: std::string = {};
     var calls: std::string = {};
@@ -16356,7 +16729,7 @@ attach fn swift_trait(this: bind&, k: u32, out: std::string&) -> void {
         table = fmt("\n{}", indent_n(table.as_str(), 8));
     }
     var tpl = S("\n/// trait $FULL: conform to it to hand Volt a $TN (lent for a call, or given: kept until Volt\n/// drops it); one Volt gives back is a volt_$TN\npublic protocol $TN: AnyObject {\n@REQS@}\n");
-    tpl.append("\n// the table Volt calls a Swift $TN's methods through\nnonisolated(unsafe) let voltVT_$TN: UnsafeMutablePointer<$OBJ_vt> = {\n    let vt = UnsafeMutablePointer<$OBJ_vt>.allocate(capacity: 1)\n    vt.initialize(to: $OBJ_vt(@TABLE@))\n    return vt\n}()\n");
+    tpl.append("\n// the table Volt calls a Swift $TN's methods through\nnonisolated(unsafe) let voltVT_$TN: UnsafeMutablePointer<$VT> = {\n    let vt = UnsafeMutablePointer<$VT>.allocate(capacity: 1)\n    vt.initialize(to: $VT(@TABLE@))\n    return vt\n}()\n");
     tpl.append("\n// a $TN lent to a Volt call: Volt's own as it is (held by the call), any other through the table\nfunc voltLend_$TN<R>(_ s: any $TN, _ body: ($OBJ) throws -> R) rethrows -> R {\n    if let w = s as? volt_$TN {\n        return try voltLending([w]) {\n            try body($OBJ(vt: w.voltObj.vt, self: w.voltObj.`self`, drop: nil))\n        }\n    }\n");
     tpl.append("    let box = VoltBox<any $TN>(s)\n    return try withExtendedLifetime(box) {\n        try body($OBJ(vt: voltVT_$TN, self: Unmanaged.passUnretained(box).toOpaque(), drop: nil))\n    }\n}\n");
     tpl.append("\n// a $TN given to a Volt call (voltGiving has taken Volt's own): any other is kept until Volt drops it\nfunc voltGive_$TN(_ s: any $TN) -> $OBJ {\n    if let w = s as? volt_$TN {\n        return w.voltObj\n    }\n");
@@ -16364,6 +16737,7 @@ attach fn swift_trait(this: bind&, k: u32, out: std::string&) -> void {
     tpl.append("\n/// trait $FULL's value Volt made: it calls Volt's; close() (or deinit) frees it\npublic final class volt_$TN: VoltObject, $TN {\n    let voltObj: $OBJ\n\n    init(_ o: $OBJ) {\n        voltObj = o\n        super.init(owned: true)\n    }\n\n");
     tpl.append("    deinit {\n        close()\n    }\n\n    override func voltDrop() {\n        voltObj.drop?(voltObj.`self`)\n    }\n@CALLS@}\n");
     var s = replace_all(tpl.as_str(), "$FULL", this.c.ty_name(t).as_str());
+    s = replace_all(s.as_str(), "$VT", this.vt_named(t, false).as_str());
     s = replace_all(s.as_str(), "$OBJ", obj.as_str());
     s = replace_all(s.as_str(), "$TN", tr.as_str());
     s = replace_all(s.as_str(), "@REQS@", reqs.as_str());
@@ -16546,7 +16920,7 @@ attach fn swift_text(this: bind&) -> std::string {
     out.append("\nfunc voltError<E: RawRepresentable & Error>(_ code: UInt32, _ set: E.Type) -> Error where E.RawValue == UInt32 {\n    return E(rawValue: code) ?? VoltError(code: code)\n}\n");
     out.append("\nfunc voltAnyError(_ code: UInt32) -> Error {\n    switch code {\n");
     for (c&) in this.all_codes().items() {
-        out.append(fmt3("    case {}: return {}.{}\n", num(c.code), copy c.set, S(c.name)).as_str());
+        out.append(fmt3("    case {}: return {}.{}\n", num(c.code), copy c.set, swift_case(c.name)).as_str());
     }
     out.append("    default: return VoltError(code: code)\n    }\n}\n");
     if (this.codes.len > 0) {
@@ -16597,8 +16971,9 @@ attach fn swift_text(this: bind&) -> std::string {
             .ENUM(e) => {
                 val info = this.c.ei(e);
                 out.append(fmt2("\n/// error set {}\npublic enum {}: UInt32, Error {{\n", S(info.name), this.local(info.name)).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt2("    case {} = {}\n", swift_ident(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                val ms = this.members(info, swift_case, NO_WORDS);
+                for (i) in 0..ms.len {
+                    out.append(fmt2("    case {} = {}\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
                 out.append("}\n");
             },
@@ -16608,8 +16983,9 @@ attach fn swift_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         out.append(fmt2("\npublic enum {}: {} {{\n", this.local(info.name), S(swift_int(info.tag))).as_str());
-        for (i) in 0..info.names.len {
-            out.append(fmt2("    case {} = {}\n", swift_ident(*info.names.at(i)), num(*info.values.at(i))).as_str());
+        val ms = this.members(info, swift_case, NO_WORDS);
+        for (i) in 0..ms.len {
+            out.append(fmt2("    case {} = {}\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
         }
         out.append("}\n");
     }
@@ -16643,7 +17019,7 @@ attach fn swift_text(this: bind&) -> std::string {
             val info = this.c.fi(e.f);
             out.append("\n");
             if (this.node_is_method(e.f, *s)) {
-                val head = fmt2("public func {}({{}}) THROWS{} {{", swift_member(m), this.swift_ret(info.ret));
+                val head = fmt2("public func {}({{}}) THROWS{} {{", this.method_name(e.f, m, cls.as_str()), this.swift_ret(info.ret));
                 out.append(this.swift_fn(e.f, true, head.as_str(), false, "    ").as_str());
             } else if (m == "new" && this.made_by(e.f, *s)) {
                 // an init: make the handle, then the instance holding it
@@ -16672,7 +17048,7 @@ attach fn swift_text(this: bind&) -> std::string {
                 out.append(fmt3("{}{}.voltMake({}))\n    }}\n\n", move tr, copy cls, move names).as_str());
                 out.append(this.swift_fn(e.f, false, "private static func voltMake({}) THROWS -> OpaquePointer {", true, "    ").as_str());
             } else {
-                val head = fmt2("public static func {}({{}}) THROWS{} {{", swift_member(m), this.swift_ret(info.ret));
+                val head = fmt2("public static func {}({{}}) THROWS{} {{", this.method_name(e.f, m, cls.as_str()), this.swift_ret(info.ret));
                 out.append(this.swift_fn(e.f, false, head.as_str(), false, "    ").as_str());
             }
         }
@@ -16720,7 +17096,7 @@ fn kt_ident(s: str) -> std::string {
 // a method's name in a class that's AutoCloseable (an Any): close, toString, hashCode and equals get
 // a _
 fn kt_member(s: str) -> std::string {
-    if (s == "close" || s == "toString" || s == "hashCode" || s == "equals") {
+    if (has_word(KT_MEMBERS, s)) {
         return fmt("{}_", S(s));
     }
     return kt_ident(s);
@@ -16891,7 +17267,7 @@ attach fn kt_ty(this: bind&, t: u32) -> std::string {
         .LIST(x) => { return fmt("List<{}>", this.kt_ty(this.list_elem(t))); },
         .OPT(x) => { return fmt("{}?", this.kt_ty(x)); },
         .RESULT(e, x) => { return fmt("Result<{}>", this.kt_ty(x)); },
-        .TRAIT(i) => { return this.short(this.trait_of(t)); },
+        .TRAIT(i) => { return this.tname(this.trait_of(t)); },
         .CLOSURE(i) => {
             var ps: std::vec<u32> = {};
             val r = this.fn_parts(t, &ps);
@@ -16925,7 +17301,7 @@ attach fn kt_ret(this: bind&, t: u32) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .VOID => { return {}; },
         .RESULT(e, x) => { return this.kt_ret(x); },
-        .TRAIT(i) => { return fmt(": volt_{}", this.short(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt(": volt_{}", this.tname(this.trait_of(t))); },
         .CLOSURE(i) => { return fmt(": Closure{}", unum(@cast<u64>(i))); },
         .PTR(x) => { return fmt(": {}", this.kt_c(t)); },
         default => { return fmt(": {}", this.kt_ty(t)); },
@@ -16984,7 +17360,7 @@ attach fn kt_from(this: bind&, t: u32, v: str, d: usize) -> std::string {
             return fmt2("if ({}.has) {} else null", S(v), this.kt_from(x, fmt("{}.value", S(v)).as_str(), d));
         },
         .LIST(x) => { return fmt2("voltList{}({})", index_of(&this.lists, t), S(v)); },
-        .TRAIT(k) => { return fmt2("volt_{}({}.readValue())", this.short(this.trait_of(t)), S(v)); },
+        .TRAIT(k) => { return fmt2("volt_{}({}.readValue())", this.tname(this.trait_of(t)), S(v)); },
         .CLOSURE(k) => { return fmt2("Closure{}({}.readValue())", unum(@cast<u64>(k)), S(v)); },
         .SLICE(x) => { return this.kt_seq_from(x, fmt("{}.len.toInt()", S(v)), fmt("{}.ptr!!", S(v)), d); },
         .ARRAY(x, n) => { return this.kt_seq_from(x, unum(n), S(v), d); },
@@ -17025,7 +17401,7 @@ attach fn kt_result(this: bind&, t: u32, r: str, raw: bool) -> std::string {
         },
         .STR => { return fmt("voltString({})", S(r)); },
         .TEXT(x) => { return fmt("voltTake({})", S(r)); },
-        .TRAIT(k) => { return fmt2("volt_{}({})", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(k) => { return fmt2("volt_{}({})", this.tname(this.trait_of(t)), S(r)); },
         .CLOSURE(k) => { return fmt2("Closure{}({})", unum(@cast<u64>(k)), S(r)); },
         default => {},
     }
@@ -17224,7 +17600,7 @@ attach fn kt_arg_of(this: bind&, t: u32, name0: str, a: kt_arg&) -> void {
             if (this.is_ref(t)) {
                 given = S("false");
             }
-            a.pre = fmt4("val {} = voltObj_{}(volt_m, {}, volt_a, {})\n", copy c, this.short(this.trait_of(t)), S(n), move given);
+            a.pre = fmt4("val {} = voltObj_{}(volt_m, {}, volt_a, {})\n", copy c, this.tname(this.trait_of(t)), S(n), move given);
             a.pass = copy c;
             return;
         },
@@ -17541,7 +17917,7 @@ attach fn kt_doc(this: bind&, f: u32, ind: str) -> std::string {
     if (d.len() == 0) {
         return {};
     }
-    return fmt2("{}/** {} */\n", S(ind), move d);
+    return fmt2("{}/** {} */\n", S(ind), block_text(d.as_str(), false));
 }
 
 attach fn kt_args(this: bind&, f: u32, first: usize) -> std::vec<kt_arg> {
@@ -17611,10 +17987,10 @@ attach fn kt_ffrom(this: bind&, t: u32, v: str) -> std::string {
 // StableRef to it), what makes the object Volt takes, and volt_T, Volt's own value of it
 attach fn kt_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
-    val tr = this.short(t);
+    val tr = this.tname(t);
     val fns = this.fns_of(t);
-    val cn = this.c_named(tr.as_str(), false);
-    val vt = this.c_named(fmt("{}_vt", copy tr).as_str(), false);
+    val cn = this.c_named(this.short(t).as_str(), false);
+    val vt = this.vt_named(t, false);
     var iface: std::string = {};
     var table: std::string = {};
     var calls: std::string = {};
@@ -17680,8 +18056,9 @@ attach fn kt_text(this: bind&) -> std::string {
                 val info = this.c.ei(e);
                 val n = this.local(info.name);
                 out.append(fmt2("\n/** error set {}: thrown for its errors; its codes */\nclass {}(code: UInt, name: String) : VoltException(code, name) {{\n    companion object {{\n", S(info.name), copy n).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt2("        const val {}: UInt = {}u\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                val ms = this.members(info, kt_ident, NO_WORDS);
+                for (i) in 0..ms.len {
+                    out.append(fmt2("        const val {}: UInt = {}u\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
                 out.append("    }\n}\n");
             },
@@ -17717,12 +18094,14 @@ attach fn kt_text(this: bind&) -> std::string {
         val n = this.local(info.name);
         val tag = S(kt_int(info.tag));
         out.append(fmt2("\nenum class {}(val value: {}) {{\n", copy n, copy tag).as_str());
-        for (i) in 0..info.names.len {
+        val own: str[] = { "name", "ordinal", "entries", "value", "Companion" };
+        val ms = this.members(info, kt_ident, own);
+        for (i) in 0..ms.len {
             var sep = ",";
-            if (i + 1 == info.names.len) {
+            if (i + 1 == ms.len) {
                 sep = ";";
             }
-            out.append(fmt4("    {}({}.to{}()){}\n", kt_ident(*info.names.at(i)), num(*info.values.at(i)), copy tag, S(sep)).as_str());
+            out.append(fmt4("    {}({}.to{}()){}\n", copy *ms.at(i), num(*info.values.at(i)), copy tag, S(sep)).as_str());
         }
         out.append(fmt2("\n    companion object {{\n        fun of(v: {}): {} = entries.first {{ it.value == v }}\n    }}\n}}\n", copy tag, copy n).as_str());
     }
@@ -17812,7 +18191,7 @@ attach fn kt_text(this: bind&) -> std::string {
                     out.append("\n");
                 }
                 first = false;
-                val head = fmt2("fun {}({{}}){} = run {{", kt_member(m), this.kt_ret(info.ret));
+                val head = fmt2("fun {}({{}}){} = run {{", this.method_name(e.f, m, cls.as_str()), this.kt_ret(info.ret));
                 out.append(this.kt_fn(e.f, 1, head.as_str(), false, "    ", cls.as_str()).as_str());
             } else if (m == "new" && this.made_by(e.f, *s)) {
                 // a constructor: make the handle, then the instance holding it
@@ -17834,7 +18213,7 @@ attach fn kt_text(this: bind&) -> std::string {
                 statics.append(this.kt_fn(e.f, 0, fmt("private fun voltMake({{}}): CPointer<{}> = run {{", copy cn).as_str(), true, "        ", "").as_str());
             } else {
                 statics.append("\n");
-                val head = fmt2("fun {}({{}}){} = run {{", kt_ident(m), this.kt_ret(info.ret));
+                val head = fmt2("fun {}({{}}){} = run {{", this.method_name(e.f, m, cls.as_str()), this.kt_ret(info.ret));
                 statics.append(this.kt_fn(e.f, 0, head.as_str(), false, "        ", "").as_str());
             }
         }
@@ -17885,6 +18264,25 @@ attach fn kt_pnames(this: bind&, f: u32, first: usize) -> std::vec<std::string> 
 // Volt call that led there raises it once it's back (its owned result freed first)
 
 // a Ruby constant's name: vec2 is Vec2, math_error is MathError
+// an enum's or an error set's member's name as a Ruby constant, which starts with a capital
+fn rb_member(s: str) -> std::string {
+    var at: usize = 0;
+    while (at < s.len && s[at] == '_') {
+        at += 1;
+    }
+    var out: std::string = {};
+    if (at == s.len || is_digit(s[at])) {
+        out.push('N'); // (_1)
+    }
+    out.append(s[at..s.len]);
+    val first = out.bytes.at(0);
+    if (*first >= 'a' && *first <= 'z') {
+        *first -= 32;
+    }
+    return out;
+}
+
+// a type's name in Ruby, a constant: Point for point (and Error_ for error_: see local)
 fn rb_const(s: str) -> std::string {
     var out: std::string = {};
     var up = true;
@@ -17898,6 +18296,9 @@ fn rb_const(s: str) -> std::string {
             out.push(c);
             up = false;
         }
+    }
+    if (ends_with(s, "_")) {
+        out.push('_');
     }
     return out;
 }
@@ -18168,7 +18569,7 @@ attach fn rb_upcall(this: bind&, name: str, recv: str, mid: str, ps: std::vec<u3
                     if (x != VOID) {
                         v = this.rb_out(x, fmt("u->a{}.value", copy kk).as_str(), &pre, fmt("ary{}", copy kk).as_str()) ?? return fail(NO_SPAN, fmt2("{} takes {}, which can't go to Ruby", S(what), this.c.ty_name(p)));
                     }
-                    conv.append(fmt4("    argv[{}] = u->a{}.error ? vr_error_new(u->a{}.error) : {};\n", copy kk, copy kk, copy kk, move v).as_str());
+                    conv.append(fmt4("    argv[{}] = u->a{}.error ? vr_err_new(u->a{}.error) : {};\n", copy kk, copy kk, copy kk, move v).as_str());
                 },
                 default => {
                     val v = this.rb_out(p, fmt("u->a{}", copy kk).as_str(), &pre, fmt("ary{}", copy kk).as_str()) ?? return fail(NO_SPAN, fmt2("{} takes {}, which can't go to Ruby", S(what), this.c.ty_name(p)));
@@ -18567,9 +18968,9 @@ attach fn rb_arg_of(this: bind&, t: u32, v: str, c: str, what: str, a: rb_arg&) 
         .TRAIT(i) => {
             // Volt's own (lent, or given up), or any object with the trait's methods (lent for the
             // call, or given: kept until Volt drops it)
-            val tn = this.short(this.trait_of(t));
+            val tn = this.tname(this.trait_of(t));
             val given = !this.is_ref(t);
-            a.decl = fmt4("{} {}; struct vr_keep {}_k; struct vr_box *{}_b = NULL;", this.c_named(tn.as_str(), false), S(c), S(c), S(c));
+            a.decl = fmt4("{} {}; struct vr_keep {}_k; struct vr_box *{}_b = NULL;", this.c_named(this.short(this.trait_of(t)).as_str(), false), S(c), S(c), S(c));
             var g = S("false");
             if (given) {
                 g = S("true");
@@ -18579,7 +18980,7 @@ attach fn rb_arg_of(this: bind&, t: u32, v: str, c: str, what: str, a: rb_arg&) 
             a.pass = S(c);
             a.check = fmt2("vr_check({}_b, {});", S(c), S(what));
             // Volt's own: its object, as it is once every argument is converted
-            val own = fmt3("{} = *({} *){}_b->h; ", S(c), this.c_named(tn.as_str(), false), S(c));
+            val own = fmt3("{} = *({} *){}_b->h; ", S(c), this.c_named(this.short(this.trait_of(t)).as_str(), false), S(c));
             if (given) {
                 a.give = fmt4("if ({}_b) {{ {}free({}_b->h); {}_b->h = NULL; }}", S(c), copy own, S(c), S(c));
                 a.give.append(fmt3(" else {{ {}.self = vr_keep_new({}); {}.drop = vr_drop_kept; }}", S(c), S(v), S(c)).as_str());
@@ -18642,7 +19043,7 @@ attach fn rb_result(this: bind&, t: u32, r: str, pre: std::string&) -> compile_e
         .TEXT(x) => { return fmt("vr_take({})", S(r)); },
         .HANDLE(s) => { return fmt3("vr_wrap(vr_class_{}, &vr_type_{}, {}, false)", this.node_sname(s), this.node_sname(s), S(r)); },
         .CLOSURE(i) => { return fmt2("vr_wrap_closure{}({})", unum(@cast<u64>(i)), S(r)); },
-        .TRAIT(i) => { return fmt2("vr_wrap_{}({})", this.short(this.trait_of(t)), S(r)); },
+        .TRAIT(i) => { return fmt2("vr_wrap_{}({})", this.tname(this.trait_of(t)), S(r)); },
         .LIST(x) => {
             // an Array of the elements (text copied, each handle the caller's), and the list freed
             val e = this.list_elem(t);
@@ -18846,9 +19247,9 @@ attach fn rb_fn(this: bind&, f: u32, self_first: bool, out: std::string&) -> com
 // the box type of class cls's objects (vr_type_NAME): what they hold is freed with vr_release_NAME
 // by close, or by the GC (unless it's lent)
 fn rb_box_type(name: str, cls: str, out: std::string&) -> void {
-    out.append(fmt2("\nstatic void vr_dfree_{}(void *p) {{\n    vr_dfree_box(p, vr_release_{});\n}}\n", S(name), S(name)).as_str());
+    out.append(fmt2("\nstatic void vr_dfree_{}(void *p) {{\n    vr_box_dfree(p, vr_release_{});\n}}\n", S(name), S(name)).as_str());
     out.append(fmt3("\nstatic const rb_data_type_t vr_type_{} = {{.wrap_struct_name = \"{}\", .function = {{.dfree = vr_dfree_{}}}, .flags = RUBY_TYPED_FREE_IMMEDIATELY}};\n", S(name), S(cls), S(name)).as_str());
-    out.append(fmt3("\nstatic VALUE vr_close_{}(VALUE self) {{\n    return vr_close_box(self, &vr_type_{}, vr_release_{});\n}}\n", S(name), S(name), S(name)).as_str());
+    out.append(fmt3("\nstatic VALUE vr_close_{}(VALUE self) {{\n    return vr_box_close(self, &vr_type_{}, vr_release_{});\n}}\n", S(name), S(name), S(name)).as_str());
 }
 
 // vr_wrap_NAME: a Ruby object of class klass (a C variable) holding a copy of C struct value o (of
@@ -18882,8 +19283,8 @@ val RB_MEMBERS: str[] = { "close", "object_id", "initialize", "initialize_copy",
 
 attach fn rb_trait(this: bind&, k: u32, taken: bool, out: std::string&) -> compile_error!void {
     val t = *this.traits.at(k);
-    val tn = this.short(t);
-    val cn = this.c_named(tn.as_str(), false);
+    val tn = this.tname(t);
+    val cn = this.c_named(this.short(t).as_str(), false);
     val cls = this.rb_class(tn.as_str());
     val fns = this.fns_of(t);
     out.append(fmt3("\n// trait {}: Volt's own value is a {}, whose methods call Volt's (any Ruby object with its\n// methods is one too)\nstatic VALUE vr_class_{};\n", this.c.ty_name(t), copy cls, copy tn).as_str());
@@ -18921,7 +19322,7 @@ attach fn rb_trait(this: bind&, k: u32, taken: bool, out: std::string&) -> compi
         vt.append(fname.as_str());
         names.append(fmt("\"{}\"", copy m).as_str());
     }
-    out.append(fmt3("\nstatic const {}_vt vr_vt_{} = {{{}}};\n", copy cn, copy tn, move vt).as_str());
+    out.append(fmt3("\nstatic const {} vr_vt_{} = {{{}}};\n", this.vt_named(t, false), copy tn, move vt).as_str());
     out.append(fmt2("\n// v as Volt's {}: Volt's own (a {}: its box, whose object the call copies once every argument\n// is converted), or any object with the trait's methods, lent (k holds it for the call) or given\n// (kept once every argument is converted)\n", copy tn, copy cls).as_str());
     out.append(fmt2("static inline struct vr_box *vr_as_{}(VALUE v, {} *o, struct vr_keep *k, bool given, unsigned long s, const char *what) {{\n", copy tn, copy cn).as_str());
     out.append(fmt3("    if (rb_typeddata_is_kind_of(v, &vr_type_{})) {{\n        return given ? vr_gift(v, &vr_type_{}, s, what) : vr_lend(v, &vr_type_{}, s, what);\n    }}\n", copy tn, copy tn, copy tn).as_str());
@@ -18956,18 +19357,18 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
     if (this.node_struct_strs()) {
         out.append("// a String's bytes for a struct a call takes: a copy, in a buffer kept in the Array *keep (the\n// call holds it); with no keep (what a method Volt called gives), kept as long as the program\nstatic inline const char *vr_static(VALUE v, size_t *len, const char *what);\n\nstatic inline const char *vr_str_in(VALUE v, size_t *len, VALUE *keep, const char *what) {\n    if (!keep) {\n        return vr_static(v, len, what);\n    }\n    const char *p = vr_bytes(v, len, what);\n    VALUE tmp = 0;\n    char *m = rb_alloc_tmp_buffer(&tmp, (long)*len + 1);\n    memcpy(m, p, *len);\n    m[*len] = 0;\n    if (NIL_P(*keep)) {\n        *keep = rb_ary_new();\n    }\n    rb_ary_push(*keep, tmp);\n    return m;\n}\n\n");
     }
-    out.append("// a struct's field, from a Struct (or anything with the reader) or a Hash\nstatic inline VALUE vr_field(VALUE v, const char *name) {\n    if (RB_TYPE_P(v, T_HASH)) {\n        return rb_hash_aref(v, ID2SYM(rb_intern(name)));\n    }\n    return rb_funcall(v, rb_intern(name), 0);\n}\n\nstatic inline void vr_set_field(VALUE v, const char *name, VALUE x) {\n    if (RB_TYPE_P(v, T_HASH)) {\n        rb_hash_aset(v, ID2SYM(rb_intern(name)), x);\n    } else {\n        char setter[128];\n        snprintf(setter, sizeof setter, \"%s=\", name);\n        rb_funcall(v, rb_intern(setter), 1, x);\n    }\n}\n\n");
-    out.append(fmt("// a pointer from another call (an opaque object)\nstatic VALUE vr_cPointer;\nstatic const rb_data_type_t vr_type_pointer = {{.wrap_struct_name = \"{}::Pointer\", .flags = RUBY_TYPED_FREE_IMMEDIATELY}};\n\nstatic inline VALUE vr_from_pointer(void *p) {{\n    return TypedData_Wrap_Struct(vr_cPointer, &vr_type_pointer, p);\n}}\n\nstatic inline void *vr_pointer(VALUE v) {{\n    return rb_check_typeddata(v, &vr_type_pointer);\n}}\n", copy mod).as_str());
+    out.append("// a struct's field, from a Struct (or anything with the reader) or a Hash\nstatic inline VALUE vr_field(VALUE v, const char *name) {\n    if (RB_TYPE_P(v, T_HASH)) {\n        return rb_hash_aref(v, ID2SYM(rb_intern(name)));\n    }\n    return rb_funcall(v, rb_intern(name), 0);\n}\n\nstatic inline void vr_field_set(VALUE v, const char *name, VALUE x) {\n    if (RB_TYPE_P(v, T_HASH)) {\n        rb_hash_aset(v, ID2SYM(rb_intern(name)), x);\n    } else {\n        char setter[128];\n        snprintf(setter, sizeof setter, \"%s=\", name);\n        rb_funcall(v, rb_intern(setter), 1, x);\n    }\n}\n\n");
+    out.append(fmt("// a pointer from another call (an opaque object)\nstatic VALUE vr_cPointer;\nstatic const rb_data_type_t vr_pointer_type = {{.wrap_struct_name = \"{}::Pointer\", .flags = RUBY_TYPED_FREE_IMMEDIATELY}};\n\nstatic inline VALUE vr_from_pointer(void *p) {{\n    return TypedData_Wrap_Struct(vr_cPointer, &vr_pointer_type, p);\n}}\n\nstatic inline void *vr_pointer(VALUE v) {{\n    return rb_check_typeddata(v, &vr_pointer_type);\n}}\n", copy mod).as_str());
     if (this.texts.len > 0) {
         out.append("\n// owned text: a String, and the text freed\nstatic inline VALUE vr_take(volt_text t) {\n    VALUE s = rb_utf8_str_new((const char *)t.ptr, (long)t.len);\n    volt_text_free(t);\n    return s;\n}\n");
     }
     // errors: Mod::Error (code, and the name as the message) and a subclass per error set
-    out.append("\nstatic inline const char *vr_error_name(uint32_t code) {\n    switch (code) {\n");
+    out.append("\nstatic inline const char *vr_err_name(uint32_t code) {\n    switch (code) {\n");
     for (c&) in this.all_codes().items() {
         out.append(fmt2("    case {}u: return \"{}\";\n", num(c.code), S(c.name)).as_str());
     }
-    out.append("    }\n    return \"error\";\n}\n\nstatic inline VALUE vr_error_class(uint32_t code);\n\n// the exception for a Volt error code\nstatic inline VALUE vr_error_new(uint32_t code) {\n    VALUE c = UINT2NUM(code);\n    return rb_class_new_instance(1, &c, vr_error_class(code));\n}\n\nstatic inline void vr_raise(uint32_t code) {\n    rb_exc_raise(vr_error_new(code));\n}\n");
-    out.append("\n// Error.new(code) (so raise Mod::SomeError, Mod::SomeError::NAME, and new): the error of that code,\n// its name the message; else as Ruby's own\nstatic VALUE vr_error_init(int argc, VALUE *argv, VALUE self) {\n    if (argc == 1 && RB_INTEGER_TYPE_P(argv[0])) {\n        uint32_t code = (uint32_t)vr_uint(argv[0], UINT32_MAX, \"an error code\");\n        rb_iv_set(self, \"@code\", argv[0]);\n        VALUE msg = rb_str_new_cstr(vr_error_name(code));\n        return rb_call_super(1, &msg);\n    }\n    return rb_call_super(argc, argv);\n}\n");
+    out.append("    }\n    return \"error\";\n}\n\nstatic inline VALUE vr_err_class(uint32_t code);\n\n// the exception for a Volt error code\nstatic inline VALUE vr_err_new(uint32_t code) {\n    VALUE c = UINT2NUM(code);\n    return rb_class_new_instance(1, &c, vr_err_class(code));\n}\n\nstatic inline void vr_raise(uint32_t code) {\n    rb_exc_raise(vr_err_new(code));\n}\n");
+    out.append("\n// Error.new(code) (so raise Mod::SomeError, Mod::SomeError::NAME, and new): the error of that code,\n// its name the message; else as Ruby's own\nstatic VALUE vr_err_init(int argc, VALUE *argv, VALUE self) {\n    if (argc == 1 && RB_INTEGER_TYPE_P(argv[0])) {\n        uint32_t code = (uint32_t)vr_uint(argv[0], UINT32_MAX, \"an error code\");\n        rb_iv_set(self, \"@code\", argv[0]);\n        VALUE msg = rb_str_new_cstr(vr_err_name(code));\n        return rb_call_super(1, &msg);\n    }\n    return rb_call_super(argc, argv);\n}\n");
     var classes: std::string = {};
     for (et&) in this.codes.items() {
         match (*this.c.t.get(*et)) {
@@ -18975,7 +19376,7 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
             default => {},
         }
     }
-    out.append(fmt("\n{}\nstatic inline VALUE vr_error_class(uint32_t code) {{\n    switch (code) {{\n", move classes).as_str());
+    out.append(fmt("\n{}\nstatic inline VALUE vr_err_class(uint32_t code) {{\n    switch (code) {{\n", move classes).as_str());
     for (c&) in this.all_codes().items() {
         out.append(fmt2("    case {}u: return vr_error_{};\n", num(c.code), copy c.set).as_str());
     }
@@ -18999,7 +19400,7 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
         out.append(fmt2("\nstatic inline void vr_set_{}(VALUE v, const {} *in) {{\n", copy sn, copy cn).as_str());
         for (k) in 0..cf.len {
             val f = this.c.si(*s).fields.at(k);
-            out.append(fmt2("    {{\n        VALUE f = Qnil;\n        {}\n        vr_set_field(v, \"{}\", f);\n    }}\n", this.rb_put_to(f.ty, fmt("in->{}", copy *cf.at(k)).as_str(), "f"), S(f.name)).as_str());
+            out.append(fmt2("    {{\n        VALUE f = Qnil;\n        {}\n        vr_field_set(v, \"{}\", f);\n    }}\n", this.rb_put_to(f.ty, fmt("in->{}", copy *cf.at(k)).as_str(), "f"), S(f.name)).as_str());
         }
         out.append("}\n");
         out.append(fmt2("\nstatic inline VALUE vr_new_{}(const {} *in) {{\n", copy sn, copy cn).as_str());
@@ -19027,7 +19428,7 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
     }
     // closures Volt gives out: Mod::Fn, with call (and to_proc), freed by close or the GC
     if (this.closures_out.len > 0) {
-        body.append(fmt("\n// a closure Volt gave out: a {}, called with call (or .(), or as a block through to_proc)\nstatic VALUE vr_class_fn;\n", this.rb_class("fn")).as_str());
+        body.append(fmt("\n// a closure Volt gave out: a {}, called with call (or .(), or as a block through to_proc)\nstatic VALUE vr_proc_class;\n", this.rb_class("fn")).as_str());
     }
     for (i) in 0..this.closures.len {
         if (!has_u32(&this.closures_out, @cast<u32>(i))) {
@@ -19038,7 +19439,7 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
         body.append(fmt3("\n// {}, given out by Volt\nstatic void vr_release_{}(void *h) {{\n    {} *c = h;\n", this.c.ty_name(*this.closures.at(i)), copy nm, copy cn).as_str());
         body.append("    if (c->drop) {\n        c->drop(c->self);\n    }\n    free(c);\n}\n");
         rb_box_type(nm.as_str(), this.rb_class("fn").as_str(), &body);
-        rb_wrap_fn(nm.as_str(), cn.as_str(), "vr_class_fn", &body);
+        rb_wrap_fn(nm.as_str(), cn.as_str(), "vr_proc_class", &body);
     }
     // callbacks: what Volt calls for a Proc
     for (i&) in taken_cbs.items() {
@@ -19101,8 +19502,8 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
         out.append("\nstatic inline VALUE vr_fatal_run(VALUE e) {\n    if (RB_SPECIAL_CONST_P(e)) {\n        rb_io_write(rb_stderr, rb_str_new_cstr(\"a Ruby method Volt called jumped out of it\\n\"));\n    } else {\n        rb_io_write(rb_stderr, rb_funcall(e, rb_intern(\"full_message\"), 0));\n    }\n    rb_io_flush(rb_stdout);\n    rb_io_flush(rb_stderr);\n    return Qnil;\n}\n\n// a Ruby method that had to give Volt a handle (or a reference) raised: Volt can't go on, so the\n// program ends, saying why, as a Volt panic does\nstatic inline void vr_fatal(void) {\n    if (rb_during_gc()) {\n        fputs(\"a Ruby method Volt called couldn't run while the GC ran\\n\", stderr);\n    } else {\n        int state = 0;\n        rb_protect(vr_fatal_run, vr_raised(), &state);\n    }\n    fflush(stdout);\n    fflush(stderr);\n    _exit(101);\n}\n");
     }
     if (taken_traits.len > 0) {
-        out.append("\n// a Ruby object given to Volt (a trait's object): kept from the GC until Volt drops it\nstruct vr_keep {\n    VALUE obj;\n    struct vr_keep *prev, *next;\n};\n\nstatic struct vr_keep vr_kept = {Qnil, &vr_kept, &vr_kept};\nstatic VALUE vr_keeper;\n\nstatic void vr_mark_kept(void *p) {\n    (void)p;\n    for (struct vr_keep *k = vr_kept.next; k != &vr_kept; k = k->next) {\n        rb_gc_mark(k->obj);\n    }\n}\n\nstatic const rb_data_type_t vr_type_kept = {.wrap_struct_name = \"volt kept\", .function = {.dmark = vr_mark_kept}};\n");
-        out.append("\nstatic inline struct vr_keep *vr_keep_new(VALUE obj) {\n    struct vr_keep *k = malloc(sizeof *k);\n    if (!k) {\n        rb_memerror();\n    }\n    k->obj = obj;\n    k->prev = &vr_kept;\n    k->next = vr_kept.next;\n    vr_kept.next->prev = k;\n    vr_kept.next = k;\n    return k;\n}\n\nstatic inline VALUE vr_close_run(VALUE obj) {\n    if (rb_respond_to(obj, rb_intern(\"close\"))) {\n        rb_funcall(obj, rb_intern(\"close\"), 0);\n    }\n    return Qnil;\n}\n\n// Volt drops what it was given: no longer kept, and closed when it has close, even when what one of\n// its methods raised is kept (that stays the one raised). Not while the GC runs, which can't call\n// Ruby, nor while a jump (break, throw) waits to be made\nstatic inline void vr_drop_kept(void *self) {\n    struct vr_keep *k = self;\n    VALUE obj = k->obj;\n    k->prev->next = k->next;\n    k->next->prev = k->prev;\n    free(k);\n    if (rb_during_gc()) {\n        return;\n    }\n    VALUE kept = vr_raised();\n    if (FIXNUM_P(kept)) {\n        return;\n    }\n    rb_thread_local_aset(rb_thread_current(), vr_id_raised, Qnil);\n    vr_run(vr_close_run, (void *)obj);\n    if (!NIL_P(kept)) {\n        rb_thread_local_aset(rb_thread_current(), vr_id_raised, kept);\n    }\n    RB_GC_GUARD(obj);\n    RB_GC_GUARD(kept);\n}\n");
+        out.append("\n// a Ruby object given to Volt (a trait's object): kept from the GC until Volt drops it\nstruct vr_keep {\n    VALUE obj;\n    struct vr_keep *prev, *next;\n};\n\nstatic struct vr_keep vr_kept = {Qnil, &vr_kept, &vr_kept};\nstatic VALUE vr_keeper;\n\nstatic void vr_mark_kept(void *p) {\n    (void)p;\n    for (struct vr_keep *k = vr_kept.next; k != &vr_kept; k = k->next) {\n        rb_gc_mark(k->obj);\n    }\n}\n\nstatic const rb_data_type_t vr_kept_type = {.wrap_struct_name = \"volt kept\", .function = {.dmark = vr_mark_kept}};\n");
+        out.append("\nstatic inline struct vr_keep *vr_keep_new(VALUE obj) {\n    struct vr_keep *k = malloc(sizeof *k);\n    if (!k) {\n        rb_memerror();\n    }\n    k->obj = obj;\n    k->prev = &vr_kept;\n    k->next = vr_kept.next;\n    vr_kept.next->prev = k;\n    vr_kept.next = k;\n    return k;\n}\n\nstatic inline VALUE vr_run_close(VALUE obj) {\n    if (rb_respond_to(obj, rb_intern(\"close\"))) {\n        rb_funcall(obj, rb_intern(\"close\"), 0);\n    }\n    return Qnil;\n}\n\n// Volt drops what it was given: no longer kept, and closed when it has close, even when what one of\n// its methods raised is kept (that stays the one raised). Not while the GC runs, which can't call\n// Ruby, nor while a jump (break, throw) waits to be made\nstatic inline void vr_drop_kept(void *self) {\n    struct vr_keep *k = self;\n    VALUE obj = k->obj;\n    k->prev->next = k->next;\n    k->next->prev = k->prev;\n    free(k);\n    if (rb_during_gc()) {\n        return;\n    }\n    VALUE kept = vr_raised();\n    if (FIXNUM_P(kept)) {\n        return;\n    }\n    rb_thread_local_aset(rb_thread_current(), vr_id_raised, Qnil);\n    vr_run(vr_run_close, (void *)obj);\n    if (!NIL_P(kept)) {\n        rb_thread_local_aset(rb_thread_current(), vr_id_raised, kept);\n    }\n    RB_GC_GUARD(obj);\n    RB_GC_GUARD(kept);\n}\n");
     }
     if (contains(body.as_str(), "vr_slice_room(")) {
         out.append("\n// the memory of a slice a Ruby method gives Volt (and of slices in it): kept until the next\n// method's result on this thread (Volt reads a callback's slice before calling again)\n// ponytail: one result at a time, as Kotlin's; keep more if a Volt fn holds two callbacks' slices at once\nstatic _Thread_local void **vr_slices;\nstatic _Thread_local size_t vr_nslices, vr_capslices;\n\nstatic inline void vr_slices_free(void) {\n    while (vr_nslices > 0) {\n        free(vr_slices[--vr_nslices]);\n    }\n}\n\n// n bytes of a slice's elements for Volt: kept in *keep (an Array a call holds, made on first use),\n// or, with no keep (what a method Volt called gives), until the method's next result\nstatic inline void *vr_slice_room(VALUE *keep, size_t n) {\n    if (keep) {\n        VALUE tmp = 0;\n        void *p = rb_alloc_tmp_buffer(&tmp, (long)(n ? n : 1));\n        if (NIL_P(*keep)) {\n            *keep = rb_ary_new();\n        }\n        rb_ary_push(*keep, tmp);\n        return p;\n    }\n    if (vr_nslices == vr_capslices) {\n        size_t cap = vr_capslices ? vr_capslices * 2 : 4;\n        void **k = realloc(vr_slices, cap * sizeof *k);\n        if (!k) {\n            rb_memerror();\n        }\n        vr_slices = k;\n        vr_capslices = cap;\n    }\n    void *p = malloc(n ? n : 1);\n    if (!p) {\n        rb_memerror();\n    }\n    vr_slices[vr_nslices++] = p;\n    return p;\n}\n");
@@ -19121,17 +19522,17 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
         if (calls_back) {
             reraise = S("    vr_reraise();\n");
         }
-        out.append(fmt("\nstatic inline void vr_dfree_box(void *p, void (*release)(void *)) {{\n    struct vr_box *b = p;\n    if (b->h && !b->lent) {{\n        release(b->h);\n    }}\n    ruby_xfree(b);\n}}\n\n// close: frees what the object holds now (otherwise the GC does)\nstatic inline VALUE vr_close_box(VALUE self, const rb_data_type_t *t, void (*release)(void *)) {{\n    struct vr_box *b = rb_check_typeddata(self, t);\n    if (b->busy) {{\n        rb_raise(rb_eRuntimeError, \"this %s is in use by a running call\", t->wrap_struct_name);\n    }}\n    void *h = b->h;\n    b->h = NULL;\n    if (h && !b->lent) {{\n        release(h);\n    }}\n{}    return Qnil;\n}}\n", move reraise).as_str());
+        out.append(fmt("\nstatic inline void vr_box_dfree(void *p, void (*release)(void *)) {{\n    struct vr_box *b = p;\n    if (b->h && !b->lent) {{\n        release(b->h);\n    }}\n    ruby_xfree(b);\n}}\n\n// close: frees what the object holds now (otherwise the GC does)\nstatic inline VALUE vr_box_close(VALUE self, const rb_data_type_t *t, void (*release)(void *)) {{\n    struct vr_box *b = rb_check_typeddata(self, t);\n    if (b->busy) {{\n        rb_raise(rb_eRuntimeError, \"this %s is in use by a running call\", t->wrap_struct_name);\n    }}\n    void *h = b->h;\n    b->h = NULL;\n    if (h && !b->lent) {{\n        release(h);\n    }}\n{}    return Qnil;\n}}\n", move reraise).as_str());
     }
     out.append(body.as_str());
     // Init: the module, its functions, enums and error sets (modules of constants), structs and classes
-    out.append(fmt2("\nRUBY_FUNC_EXPORTED void Init_{}(void) {{\n    vr_module = rb_define_module(\"{}\");\n    vr_error = rb_define_class_under(vr_module, \"Error\", rb_eStandardError);\n    rb_define_attr(vr_error, \"code\", 1, 0);\n    rb_define_method(vr_error, \"initialize\", vr_error_init, -1);\n", S(p), copy mod).as_str());
+    out.append(fmt2("\nRUBY_FUNC_EXPORTED void Init_{}(void) {{\n    vr_module = rb_define_module(\"{}\");\n    vr_error = rb_define_class_under(vr_module, \"Error\", rb_eStandardError);\n    rb_define_attr(vr_error, \"code\", 1, 0);\n    rb_define_method(vr_error, \"initialize\", vr_err_init, -1);\n", S(p), copy mod).as_str());
     out.append("    vr_cPointer = rb_define_class_under(vr_module, \"Pointer\", rb_cObject);\n    rb_undef_alloc_func(vr_cPointer);\n");
     if (calls_back) {
         out.append("    vr_id_raised = rb_intern(\"__volt_raised\");\n");
     }
     if (taken_traits.len > 0) {
-        out.append("    rb_gc_register_address(&vr_keeper);\n    vr_keeper = TypedData_Wrap_Struct(0, &vr_type_kept, &vr_kept);\n");
+        out.append("    rb_gc_register_address(&vr_keeper);\n    vr_keeper = TypedData_Wrap_Struct(0, &vr_kept_type, &vr_kept);\n");
     }
     if (contains(body.as_str(), "vr_static(") || this.node_struct_strs()) {
         out.append("    rb_gc_register_address(&vr_static_strs);\n    vr_static_strs = rb_hash_new();\n");
@@ -19142,8 +19543,9 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
                 val info = this.c.ei(e);
                 val ln = this.local(info.name);
                 out.append(fmt2("    vr_error_{} = rb_define_class_under(vr_module, \"{}\", vr_error);\n", copy ln, rb_const(ln.as_str())).as_str());
-                for (i) in 0..info.names.len {
-                    out.append(fmt3("    rb_define_const(vr_error_{}, \"{}\", UINT2NUM({}u));\n", copy ln, S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                val ms = this.members(info, rb_member, NO_WORDS);
+                for (i) in 0..ms.len {
+                    out.append(fmt3("    rb_define_const(vr_error_{}, \"{}\", UINT2NUM({}u));\n", copy ln, copy *ms.at(i), num(*info.values.at(i))).as_str());
                 }
             },
             default => {},
@@ -19152,8 +19554,9 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
     for (en&) in this.enums.items() {
         val info = this.c.ei(*en);
         out.append(fmt("    {\n        VALUE m = rb_define_module_under(vr_module, \"{}\");\n", rb_const(this.local(info.name).as_str())).as_str());
-        for (i) in 0..info.names.len {
-            out.append(fmt2("        rb_define_const(m, \"{}\", LL2NUM({}));\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+        val ms = this.members(info, rb_member, NO_WORDS);
+        for (i) in 0..ms.len {
+            out.append(fmt2("        rb_define_const(m, \"{}\", LL2NUM({}));\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
         }
         out.append("    }\n");
     }
@@ -19187,14 +19590,14 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
             }
             val m = this.member_of(e.f, *s) ?? continue;
             if (this.node_is_method(e.f, *s)) {
-                out.append(fmt3("    rb_define_method(vr_class_{}, \"{}\", vr_f_{}, -1);\n", copy sn, S(m), S(this.c.fi(e.f).c_name)).as_str());
+                out.append(fmt3("    rb_define_method(vr_class_{}, \"{}\", vr_f_{}, -1);\n", copy sn, this.method_name(e.f, m, ""), S(this.c.fi(e.f).c_name)).as_str());
             } else {
-                out.append(fmt3("    rb_define_singleton_method(vr_class_{}, \"{}\", vr_f_{}, -1);\n", copy sn, S(m), S(this.c.fi(e.f).c_name)).as_str());
+                out.append(fmt3("    rb_define_singleton_method(vr_class_{}, \"{}\", vr_f_{}, -1);\n", copy sn, this.method_name(e.f, m, ""), S(this.c.fi(e.f).c_name)).as_str());
             }
         }
     }
     for (t&) in this.traits.items() {
-        val tn = this.short(*t);
+        val tn = this.tname(*t);
         out.append(fmt2("    vr_class_{} = rb_define_class_under(vr_module, \"{}\", rb_cObject);\n", copy tn, rb_const(tn.as_str())).as_str());
         out.append(fmt3("    rb_undef_alloc_func(vr_class_{});\n    rb_define_method(vr_class_{}, \"close\", vr_close_{}, 0);\n", copy tn, copy tn, copy tn).as_str());
         for (f&) in this.fns_of(*t).items() {
@@ -19202,8 +19605,8 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
         }
     }
     if (this.closures_out.len > 0) {
-        out.append(fmt("    vr_class_fn = rb_define_class_under(vr_module, \"{}\", rb_cObject);\n    rb_undef_alloc_func(vr_class_fn);\n", rb_const("fn")).as_str());
-        out.append("    rb_define_method(vr_class_fn, \"call\", vr_fn_call, -1);\n    rb_define_method(vr_class_fn, \"to_proc\", vr_fn_to_proc, 0);\n    rb_define_method(vr_class_fn, \"close\", vr_fn_close, 0);\n");
+        out.append(fmt("    vr_proc_class = rb_define_class_under(vr_module, \"{}\", rb_cObject);\n    rb_undef_alloc_func(vr_proc_class);\n", rb_const("fn")).as_str());
+        out.append("    rb_define_method(vr_proc_class, \"call\", vr_fn_call, -1);\n    rb_define_method(vr_proc_class, \"to_proc\", vr_fn_to_proc, 0);\n    rb_define_method(vr_proc_class, \"close\", vr_fn_close, 0);\n");
     }
     out.append("}\n");
     return out;
@@ -19214,7 +19617,7 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
 // the bindings of package pkg in lang (see the top of the file; node, js and ts are a Node-API
 // addon, its loader and its types; json is the model itself)
 attach fn bindings(this: checker&, pkg: str, lang: str) -> compile_error!std::string {
-    var b: bind = { c: this, pkg: pkg };
+    var b: bind = { c: this, pkg: pkg, lang: lang };
     val fns = b.exports();
     if (fns.len == 0) {
         return fail(NO_SPAN, fmt("package {} has no export fns to make bindings for", S(pkg)));

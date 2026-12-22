@@ -87,6 +87,7 @@ int main(void) {
     printf("sqrt %g %d\n", r.value, r.error == 0);
     r = ml_sqrt(-1);
     printf("error %s\n", r.error == MATHLIB_MATH_ERROR_NEGATIVE ? "negative" : "?");
+    printf("word %d %lld %s\n", (int)mathlib_ml_word(MATHLIB_ML_WORD_None).value, (long long)mathlib_ml_word(MATHLIB_ML_WORD_HUGE).value, mathlib_ml_word(MATHLIB_ML_WORD_self).error == MATHLIB_ML_ODD_class ? "class" : "?");
     // owned text: free it when done
     volt_text t = ml_greet((volt_str){(const uint8_t *)"volt", 4});
     printf("greet %.*s\n", (int)t.len, (const char *)t.ptr);

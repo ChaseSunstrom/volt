@@ -26,6 +26,12 @@ try {
 } catch (e) {
     console.log("error", (e as M.VoltError).code === m.math_error.NEGATIVE ? "negative" : "?");
 }
+const words = `${m.mathlib_ml_word(m.ml_word.None)} ${m.mathlib_ml_word(m.ml_word.HUGE)}`;
+try {
+    m.mathlib_ml_word(m.ml_word.self);
+} catch (e) {
+    console.log("word", words, (e as M.VoltError).code === m.ml_odd.class ? "class" : "?");
+}
 console.log("greet", m.ml_greet("volt"));
 console.log("repeat", m.ml_repeat("ab", 2));
 try {

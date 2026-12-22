@@ -18,6 +18,40 @@ public error math_error {
     NEGATIVE,
 }
 
+// members named like words the bindings' languages keep (C++'s class, Python's None, Swift's self) or
+// what their enums and exceptions have already (Java's values, Dart's name), and one past an int
+public enum ml_word: i64 {
+    class = 1,
+    None,
+    self,
+    Self,
+    type,
+    init,
+    end,
+    new,
+    int,
+    values,
+    value,
+    name,
+    toString,
+    HUGE = 5000000000,
+}
+
+public error ml_odd {
+    class,
+    None,
+    Error,
+    name,
+}
+
+// (in C its name is the one its own enum's type has: that one gets a _)
+export fn mathlib_ml_word(w: ml_word) -> ml_odd!ml_word {
+    if (w == ml_word::self) {
+        return ml_odd::class;
+    }
+    return w;
+}
+
 export fn ml_add(a: i32, b: i32) -> i32 {
     return a + b;
 }
