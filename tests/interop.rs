@@ -3379,3 +3379,13 @@ fn cpp_array_fields() {
         assert_eq!(ok(e.voltc(&["run", "cpp_array_fields.volt", "--backend", backend]), "voltc run cpp_array_fields.volt"), want, "{backend}");
     }
 }
+
+#[test]
+fn cpp_matrix() {
+    // a class with data() and size() that isn't a container (Eigen's matrices) is held by handle,
+    // its shape and methods kept, where it came back as a std::vec of its numbers
+    let e = Env::new("cpp-matrix");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_matrix.volt", "--backend", backend]), "voltc run cpp_matrix.volt"), "2 3 6 3\n3 2 5\n5\n3 3\n", "{backend}");
+    }
+}

@@ -990,11 +990,14 @@ attach fn form_of(this: cpp_gen&, t: clang::CXType) -> cpp_form {
         f.kind = form_kind::VARIANT;
     } else if (flag(&vals, "o") != 0) {
         f.kind = form_kind::OPTIONAL;
-    } else if (seq) {
+    } else if (seq && flag(&vals, "v") != 0) {
+        f.kind = form_kind::VIEW;
+        f.from_len = flag(&vals, "fl") != 0;
+        f.from_range = flag(&vals, "fr") != 0;
+    } else if (seq && flag(&vals, "e") != 0) {
+        // (every container has empty(); a matrix, which has data() and size() too, doesn't, and a
+        // std::vec would lose its shape)
         f.kind = form_kind::OWNED;
-        if (flag(&vals, "v") != 0) {
-            f.kind = form_kind::VIEW;
-        }
         f.from_len = flag(&vals, "fl") != 0;
         f.from_range = flag(&vals, "fr") != 0;
     }
@@ -8801,7 +8804,7 @@ val CPP_RREF: str = "#if __cplusplus >= 201103L\n#define VOLT_MOVES(...) __is_co
 // library declares for them (void when a type has none)
 val CPP_FORM_HEAD: str = "\n#if __cplusplus >= 201703L && defined(__has_include)\n#if __has_include(<variant>)\n#include <variant>\n#define VOLT_FORM_VARIANT 1\n#endif\n#endif\nnamespace volt_form {\ntemplate <bool B> struct when {};\ntemplate <> struct when<true> { typedef void type; };\ntemplate <class U, class = void> struct tsize { enum { v = 0 }; };\ntemplate <__SIZE_TYPE__ I, class U, class = void> struct telem { typedef void type; };\ntemplate <class U, class = void> struct vsize { enum { v = 0 }; };\ntemplate <__SIZE_TYPE__ I, class U, class = void> struct valt { typedef void type; };\n#if __cplusplus >= 201103L\ntemplate <class U> struct tsize<U, typename when<(std::tuple_size<U>::value > 0)>::type> { enum { v = std::tuple_size<U>::value }; };\ntemplate <__SIZE_TYPE__ I, class U> struct telem<I, U, typename when<(std::tuple_size<U>::value > I)>::type> { typedef typename std::tuple_element<I, U>::type type; };\n#else\n// (no std::tuple_size before C++11: a std::pair is the tuple-like there is)\ntemplate <class A, class B> struct tsize<std::pair<A, B> > { enum { v = 2 }; };\ntemplate <class A, class B> struct telem<0, std::pair<A, B> > { typedef A type; };\ntemplate <class A, class B> struct telem<1, std::pair<A, B> > { typedef B type; };\n#endif\n#ifdef VOLT_FORM_VARIANT\ntemplate <class U> struct vsize<U, typename when<(std::variant_size<U>::value > 0)>::type> { enum { v = std::variant_size<U>::value }; };\ntemplate <__SIZE_TYPE__ I, class U> struct valt<I, U, typename when<(std::variant_size<U>::value > I)>::type> { typedef typename std::variant_alternative<I, U>::type type; };\n#endif\n}\n";
 // ...and the rest, of type x with its type arguments a0, a1...: optional-like, contiguous
-val CPP_FORM_PROBE: str = "template <class U> char (&opt(typename volt_form::when<__is_same(__decay(__decltype(*volt_lv<U>())), a0) && __is_constructible(U, const a0 &) && __is_constructible(U)>::type *, char (*)[sizeof(volt_lv<U>() ? 1 : 0)]))[2];\ntemplate <class U> char opt(...);\ntemplate <class U> char (&seq(typename volt_form::when<__is_same(__remove_cv(__remove_pointer(__decltype(volt_lv<U>().data()))), __remove_cv(a0))>::type *, char (*)[sizeof(volt_lv<U>().size())]))[2];\ntemplate <class U> char seq(...);\nenum {\n    o = sizeof(opt<x>(0, 0)) == 2,\n    s = sizeof(seq<x>(0, 0)) == 2,\n    v = __is_trivially_copyable(x) && sizeof(x) <= 2 * sizeof(void *),\n    fl = __is_constructible(x, __remove_cv(a0) *, __SIZE_TYPE__),\n    fr = __is_constructible(x, __remove_cv(a0) *, __remove_cv(a0) *),\n    t = volt_form::tsize<x>::v,\n    w = volt_form::vsize<x>::v,\n";
+val CPP_FORM_PROBE: str = "template <class U> char (&opt(typename volt_form::when<__is_same(__decay(__decltype(*volt_lv<U>())), a0) && __is_constructible(U, const a0 &) && __is_constructible(U)>::type *, char (*)[sizeof(volt_lv<U>() ? 1 : 0)]))[2];\ntemplate <class U> char opt(...);\ntemplate <class U> char (&seq(typename volt_form::when<__is_same(__remove_cv(__remove_pointer(__decltype(volt_lv<U>().data()))), __remove_cv(a0))>::type *, char (*)[sizeof(volt_lv<U>().size())]))[2];\ntemplate <class U> char seq(...);\ntemplate <class U> char (&emp(char (*)[sizeof(volt_lv<U>().empty() ? 1 : 1)]))[2];\ntemplate <class U> char emp(...);\nenum {\n    o = sizeof(opt<x>(0, 0)) == 2,\n    s = sizeof(seq<x>(0, 0)) == 2,\n    e = sizeof(emp<x>(0)) == 2,\n    v = __is_trivially_copyable(x) && sizeof(x) <= 2 * sizeof(void *),\n    fl = __is_constructible(x, __remove_cv(a0) *, __SIZE_TYPE__),\n    fr = __is_constructible(x, __remove_cv(a0) *, __remove_cv(a0) *),\n    t = volt_form::tsize<x>::v,\n    w = volt_form::vsize<x>::v,\n";
 
 // what the probes include besides the import's headers, as CPP_PROBE_HEAD and CPP_FORM_HEAD do (so
 // it's precompiled with them)
