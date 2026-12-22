@@ -5,9 +5,9 @@ sidebar:
   order: 2
 ---
 
-[C++](/volt/interop/cpp/) covers how a header becomes Volt declarations. This page is the
-summary of how far that goes: what comes through, the real libraries it's tested against, and what
-doesn't map, with the way around each.
+[C++](/volt/interop/cpp/) covers how a header becomes Volt declarations. This page is the summary of
+how far that goes: what comes through, the real libraries it's tested against, and what doesn't map,
+with the way around each.
 
 ## What comes through
 
@@ -16,7 +16,7 @@ doesn't map, with the way around each.
 | namespaces (an inline one, a library's ABI version, is its parent's) | namespaces |
 | functions, overloads, default arguments | functions, overloads, one overload per default left out |
 | overloads Volt can't tell apart (`long` / `long long`, `char` / `signed char`, `get()` / `get() const`) | the first declared by its name, the others named for their parameter types (`which_long_long`, `get_const`) |
-| function templates (type parameters; the defaulted ones C++ fills in) | generic functions |
+| function templates | generic functions (a defaulted type parameter the arguments don't say is written at the call; an unnamed one is C++'s to fill in) |
 | a trivially copyable class | a struct with C++'s layout |
 | any other class (an over-aligned one too, under C++17 or newer) | a handle to the object C++ allocates |
 | class templates Volt can lay out (public fields, no bases), their number, `char` and enum parameters too (`fixed<class T, int N>`; an enum's is its integer type, `static_cast<E>(n)` to C++) | generic structs (`fixed<T, N: i32>`, its `T data[N]` a `T[N]`) |
@@ -55,8 +55,8 @@ The interop tests import these and run what maps, on both backends:
   `NumberOfCapturingGroups()`.
 - **nlohmann::json** (`nlohmann/json.hpp`): the header imports cleanly through its inline ABI
   namespace; its free functions and enums (`detail::value_t`, `detail::op_lt`) run, and `json`
-  (`basic_json<>`, a class template with private state) is held by handle: `{}` is a null json,
-  and `json::parse(text)`, `size()` and `dump()` are worked out per use.
+  (`basic_json<>`, a class template with private state) is held by handle: `{}` is a null json, and
+  `json::parse(text)`, `size()` and `dump()` are worked out per use.
 - **The C++ standard library**: `map`, `unordered_map`, `set`, `deque` and `list` by their headers'
   names, looped over with `for`; `optional`, `pair`, `tuple`, `array`, `span`, `string_view` and
   `variant` in a header's signatures, both ways; a C++20 view (`iota | transform`) looped over.
@@ -68,17 +68,21 @@ The interop tests import these and run what maps, on both backends:
 
 Only the wrappers the program reaches are compiled, so a header's function that needs a library the
 program doesn't link costs nothing until it's called. Whatever a header has that doesn't map gets a
-comment in the generated source (`VOLT_SHOW_CPP=1` prints it), and the rest still works. What Volt can't declare ahead (variadic and non-type templates,
-`auto` results, constrained templates, function-like macros) is
-[called per use](/volt/interop/cpp/#calls-worked-out-per-use): clang works out each call.
+comment in the generated source (`VOLT_SHOW_CPP=1` prints it), and the rest still works. What Volt
+can't declare ahead (variadic and non-type templates, `auto` results, constrained templates,
+function-like macros) is [called per use](/volt/interop/cpp/#calls-worked-out-per-use): clang works
+out each call.
 
 ## What can't
 
-| C++ | Why | The way around it |
-| --- | --- | --- |
-| class templates with template template parameters (`basic_json`'s), or with a pointer value parameter, as generics | Volt's generic structs take types and integer or `bool` values, not templates or objects' addresses (functions with them are [called per use](/volt/interop/cpp/#calls-worked-out-per-use)) | an instance: the header's alias for one (`using json = basic_json<>;`), or one a function gives back, is a handle, made by `{}` or `json::new(...)`, its members worked out per use |
-| a parameter of a C variadic function pointer whose signature has a class held by handle or a `T&&` (any such function pointer below C++11; others take a fn's name, a `comptime` parameter), or of a `std::function` giving back a reference (a field's: taking a class held by handle or a `std::string&`, or giving back such a class) | Volt has no form for it (a function pointer over numbers, pointers, enums, classes Volt lays out and references to those is an `extern "C" fn`; a `std::function` over classes takes a closure) | `@cpp`'s `{&i}` passes a Volt function by its symbol: `@cpp<i32>("ns::apply({&0}, {1})", inc, 4)` |
+| C++ | The way around it |
+| --- | --- |
+| a class template with a template template parameter (`basic_json`'s) or a pointer value parameter, as a generic: Volt's take types and integer or `bool` values | an instance: the header's alias for one (`using json = basic_json<>;`), or one a function gives back, is a handle, made by `{}` or `json::new(...)`, its members worked out per use. Functions with such parameters are [called per use](/volt/interop/cpp/#calls-worked-out-per-use) |
+| a C variadic function pointer whose signature has a class held by handle or a `T&&` (any such pointer below C++11) | `@cpp`'s `{&i}` passes a Volt function by its symbol: `@cpp<i32>("ns::apply({&0}, {1})", inc, 4)` |
+| a `std::function` giving back a reference; a `std::function` field taking a class held by handle or a `std::string&`, or giving back such a class | the same |
+| an array field of a class held by handle | `@cpp` on the object's address: `@cpp<f64>("((ns::Grid *){0})->cells[0]", grid.cpp)` |
+| the `dynamic_cast` down from a base an object has twice | `@cpp`, with the path in the expression |
 
 A library's own declarations in namespace `std` (its `std::hash<T>` specializations, `swap`
-overloads) aren't Volt names: Volt's own `std` stays what `std::` means, and C++ finds them at
-each call.
+overloads) aren't Volt names: Volt's own `std` stays what `std::` means, and C++ finds them at each
+call. [Limits](/volt/interop/cpp/#limits) has what holds for each kind of declaration.
