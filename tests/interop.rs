@@ -3802,6 +3802,25 @@ fn cpp_cache_emptied() {
 }
 
 #[test]
+fn cpp_template_layout() {
+    // each field of an instance is what C++ has there, a class template with more to its layout than
+    // its fields held by handle: laid out by them alone, its fields were read from the wrong places
+    // and its result written past the Volt struct's end
+    let e = Env::new("cpp-template-layout");
+    let want = "flags 9 5 17 4\n  C++ 9 5 17 4\nfew 3 42, C++ 3 42\neither 1 2 3, C++ 2 3\nmat 9 5, C++ 9 5\nat 1 3, C++ 3\nshared 7, C++ 7\n\
+                node 1 8, C++ 1 8\nref 6 2, C++ 6 2\nptrs 5 6, C++ 5 6\nplain 1.5 7 12, C++ 1.5 7 12\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_template_layout.volt", "--backend", backend]), "voltc run cpp_template_layout.volt"), want, "{backend}");
+    }
+    // and what libclang doesn't show (#pragma pack) is an error, not a wrong number
+    std::fs::write(e.dir.join("packed.hpp"), "#pragma once\n#pragma pack(push, 1)\ntemplate <class T> struct tight { char c; T v; };\n#pragma pack(pop)\ninline tight<int> make() { tight<int> x; x.c = 'a'; x.v = 7; return x; }\n").unwrap();
+    std::fs::write(e.dir.join("packed.volt"), "use std::io;\nuse { \"packed.hpp\" } as cpp;\n\nfn main() -> void {\n    val t = cpp::make();\n    std::println(\"{}\", t.v);\n}\n").unwrap();
+    let out = e.voltc(&["run", &e.dir.join("packed.volt").to_string_lossy()]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && said.contains("Volt and C++ lay this class out differently"), "{said}");
+}
+
+#[test]
 fn cpp_unnamed() {
     // a member of an unnamed struct or enum leaves the rest of its header importable
     let e = Env::new("cpp-unnamed");
