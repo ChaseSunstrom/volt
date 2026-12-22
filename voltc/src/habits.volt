@@ -710,7 +710,15 @@ attach fn foreign_generics(this: parser&, what: str) -> compile_error!void {
 // a struct's member (its '{' is open) that isn't `name: type`: a method, or C's `int x;`
 attach fn foreign_field(this: parser&, open: span) -> compile_error!void {
     val sp = this.span();
-    if (!this.is_at(1, ":")) {
+    // an item starts with attributes, public or internal too: past those a field is `name:`
+    var at: usize = 0;
+    if (this.is_builtin("attributes") && this.is_at(1, "(")) {
+        at = this.group_end(2) + 1;
+    }
+    if (this.is_kw_at(at, "public") || this.is_kw_at(at, "internal")) {
+        at += 1;
+    }
+    if (!this.is_at(at + 1, ":")) {
         val e = this.unclosed(open);
         if (e) {
             return copy e;
