@@ -12748,18 +12748,29 @@ attach fn ts_params(this: bind&, f: u32, first: usize) -> std::string {
     val words: str[] = { "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "arguments", "eval" };
     val none: str[] = {};
     this.escape_params(&ns, words, none);
+    // an optional one can be left out when every one after it can (TypeScript refuses it elsewhere)
+    var last = first;
+    for (k) in first..info.params.len {
+        match (this.shape_of(info.params.at(k).ty) ?? shape::VOID) {
+            .OPT(x) => {},
+            default => { last = k + 1; },
+        }
+    }
     var ps: std::string = {};
     for (k) in first..info.params.len {
         if (ps.len() > 0) {
             ps.append(", ");
         }
         var opt = "";
-        match (this.shape_of(info.params.at(k).ty) ?? shape::VOID) {
-            .OPT(x) => { opt = "?"; },
-            default => {},
-        }
         var ty = this.ts_ty(info.params.at(k).ty, true);
         match (this.shape_of(info.params.at(k).ty) ?? shape::VOID) {
+            .OPT(x) => {
+                if (k >= last) {
+                    opt = "?";
+                } else {
+                    ty.append(" | undefined");
+                }
+            },
             // the value, or the error (voltError(name))
             .RESULT(e, x) => { ty.append(" | VoltError"); },
             default => {},

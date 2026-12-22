@@ -179,7 +179,8 @@ export fn names_list(xs: i32[..]) -> std::vec<i32> {
     return v;
 }
 export fn names_each(f: fn(event, str) -> lambda) -> lambda { return f({ at: 1, kind: lambda::on }, "é"); }
-// optionals: structs with text and without
+// optionals: one before a parameter that isn't, and structs with text and without
+export fn names_first(a: i32?, b: i32, c: i32?, d: bool?) -> i32 { return (a ?? 0) + b + (c ?? 0); }
 export fn names_maybe(r: record?, e: event?) -> record? {
     if (e != null) {
         return null;
