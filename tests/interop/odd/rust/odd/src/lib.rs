@@ -180,3 +180,120 @@ impl<T> Boxed<T> {
         Boxed { value }
     }
 }
+
+// Names that are one in Volt: match is a word of its own there, so match_ is what it's called.
+
+#[derive(Clone, Copy, PartialEq)]
+#[allow(non_camel_case_types)]
+pub enum Word {
+    r#match,
+    match_,
+    Other,
+}
+
+pub fn word(w: Word) -> i32 {
+    w as i32
+}
+
+pub fn next_word(w: Word) -> Word {
+    if w == Word::r#match { Word::match_ } else { Word::Other }
+}
+
+pub fn minus(r#match: i32, match_: i32) -> i32 {
+    r#match - match_
+}
+
+#[derive(Clone, Copy)]
+pub struct Match {
+    pub r#match: i32,
+    pub match_: i32,
+}
+
+pub fn matched() -> Match {
+    Match { r#match: 6, match_: 7 }
+}
+
+/// A type and a function, or a module and a function, of one name.
+#[allow(non_camel_case_types)]
+pub struct token {
+    pub at: i32,
+}
+
+pub fn token() -> token {
+    token { at: 8 }
+}
+
+pub fn a_token() -> token {
+    token()
+}
+
+pub mod spawn {
+    pub fn spawn() -> i32 {
+        9
+    }
+}
+
+pub fn spawn(x: i32) -> i32 {
+    x
+}
+
+/// An error that may get more variants, with an Other of its own (the glue's for those is Other_).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Trouble {
+    Code(i32),
+    Other(String),
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("trouble")
+    }
+}
+
+impl std::error::Error for Trouble {}
+
+pub fn trouble(x: i32) -> Result<i32, Trouble> {
+    match x {
+        0 => Ok(11),
+        1 => Err(Trouble::Code(12)),
+        _ => Err(Trouble::Other("thirteen".into())),
+    }
+}
+
+/// try_ forms of the crate's own, where the glue would make one.
+pub struct Queue {
+    left: i32,
+}
+
+impl Queue {
+    pub fn new(left: i32) -> Self {
+        Queue { left }
+    }
+
+    pub fn take(&mut self) -> i32 {
+        self.try_take().expect("empty")
+    }
+
+    pub fn try_take(&mut self) -> Result<i32, String> {
+        if self.left == 0 {
+            return Err("nothing left".into());
+        }
+        self.left -= 1;
+        Ok(self.left)
+    }
+}
+
+pub fn open(x: i32) -> i32 {
+    x
+}
+
+pub fn try_open(x: i32) -> Option<i32> {
+    (x > 0).then_some(x)
+}
+
+/// The name of the glue's own error set.
+#[allow(non_camel_case_types)]
+pub struct rust_error {
+    pub text: String,
+}

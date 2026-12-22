@@ -178,7 +178,8 @@ parameter is in both, so a call of it is ambiguous. A result of `Box<dyn Source<
 ### What's left out
 
 A function with a type the table doesn't have, and a type generic over a const
-(`Buf<const N: usize>`), are left out, and so is one whose glue rustc rejects, with its reason.
+(`Buf<const N: usize>`), are left out, and so is one whose glue rustc rejects, with its reason, and
+a function with a type's name (`fn token` next to `struct token`), which are one in Volt.
 `VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with a comment listing
 each and why: look there when a name you expect is missing.
 
@@ -187,7 +188,8 @@ each and why: look there when a name you expect is missing.
 A panic through a function stops the program with Rust's message, as it would in Rust. Every
 function and method also has a `try_` form (`geom::try_at(xs, 9)`, and a closure's `try_call`) that
 returns the panic as `rust_error::PANIC` with its message instead, the way C++'s `try_` forms return
-exceptions; a `Result` function's `try_` form gives its own errors or `PANIC`. A crate built with
+exceptions; a `Result` function's `try_` form gives its own errors or `PANIC`. A crate's own `try_f`
+keeps its name, and `f` then has no `try_` form. A crate built with
 `panic = "abort"` aborts instead, as Rust does. cargo builds the shim from the crate's directory, so
 its `rust-toolchain.toml` and dependencies apply.
 

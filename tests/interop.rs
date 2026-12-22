@@ -3927,3 +3927,12 @@ fn node_strips() -> bool {
     let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
     strips && Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success())
 }
+
+#[test]
+fn odd_dotnet() {
+    let Some(dotnet) = local_tool("dotnet", "--version") else {
+        eprintln!("dotnet isn't installed: skipping use dotnet");
+        return;
+    };
+    odd("dotnet", &[], &[("DOTNET", &dotnet)]);
+}

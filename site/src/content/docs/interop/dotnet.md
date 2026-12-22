@@ -39,7 +39,7 @@ fn main() -> void {
 | a public method | a method, or `T::F(...)` for a static one; overloads stay overloads |
 | a property or public field | `X()` and, when it can be set, `set_X(v)`; `T::X()` for a static one (constants too) |
 | an imported base class or interface `B` | `as_B()`: the same object, as a `B` |
-| an `enum` | a Volt enum with the same values |
+| an `enum` | a Volt enum with the same values (a `ulong` one's past `long.MaxValue` too); of two names for one value, the first |
 | `bool`, `sbyte`…`ulong`, `float`, `double` | the same; `char` is `u32` |
 | `string` | `str` in, `std::string` out (`null` is `""`) |
 | `T[]` of those and of `string` | `T[..]` in (what .NET changes in it comes back), `std::vec<T>` out |
@@ -54,7 +54,9 @@ An exception stops the program with its type and message, as a Volt panic does (
 exceptions to make an error of).
 
 What the table doesn't cover is left out: a `ref` of text or of an enum, a generic method in a
-generic class, a delegate with `ref` or `out` parameters, a multi-dimensional array.
+generic class, a delegate with `ref` or `out` parameters, a multi-dimensional array, a pointer or a
+`Span`, a type or member whose types are in an assembly that isn't there. So is anything whose glue
+the C# compiler rejects (an `[Obsolete]` error, a class with `required` members), with its reason.
 `VOLT_SHOW_IMPORT=1 voltc check main.volt` prints the generated declarations, with those in a
 comment. There each Volt fn has the declaration it calls above it, in C#'s spelling
 (`// .NET: public double Norm()`), which an editor's hover shows.

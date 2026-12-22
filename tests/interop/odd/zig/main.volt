@@ -4,7 +4,7 @@
 // expect: 12 12 12 12 12 1
 // expect: 9 9 0
 // expect: true false 5
-// expect: 7
+// expect: 7 3
 use std::io;
 use { "odd.zig" } as odd;
 
@@ -23,5 +23,5 @@ fn main() -> !void {
     std::println("{}", odd::freeKept());
     val at = odd::at(5);
     std::println("{} {} {}", at.level.flip() == odd::Level::low, at.level == odd::Level::low, at.n);
-    std::println("{}", odd::fine());
+    std::println("{} {}", odd::fine(), odd::pair(5, 2).match_());
 }
