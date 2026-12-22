@@ -311,6 +311,30 @@ fn u128_literals_c() {
     assert!(o.status.success() && got.trim_end() == want, "u128_literals in C printed:\n{got}{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// the debug info of a debug build names an enum's values, and a tagged union's, optional's, error
+/// union's and C union's members, which a debugger showed as "no data fields"
+#[test]
+fn debug_info_names_enums() {
+    let o = Command::new(common::voltc()).args(["emit-llvm", "tests/llvm/debug_info.volt", "--profiler"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let ir = String::from_utf8_lossy(&o.stdout);
+    let wants = [
+        "DW_TAG_enumeration_type, name: \"color\"",
+        "!DIEnumerator(name: \"GREEN\", value: 7, isUnsigned: true)",
+        "DW_TAG_enumeration_type, name: \"shape::tag\"",
+        "!DIEnumerator(name: \"RECT\", value: 2, isUnsigned: true)",
+        "DW_TAG_member, name: \"CIRCLE\"",
+        "DW_TAG_member, name: \"RECT\"",
+        "!DIEnumerator(name: \"BAD\"",
+        "DW_TAG_member, name: \"is_some\"",
+        "DW_TAG_member, name: \"error\"",
+        "DW_TAG_member, name: \"word\"",
+        "DW_TAG_member, name: \"real\"",
+    ];
+    let missing: Vec<_> = wants.iter().filter(|w| !ir.contains(*w)).collect();
+    assert!(missing.is_empty(), "debug_info.volt's IR lacks {missing:?}");
+}
+
 /// tests/run/strings_multiline.volt saved with Windows line endings prints the same: a \r\n in a
 /// multi-line string is a \n
 #[test]

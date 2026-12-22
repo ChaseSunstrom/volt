@@ -3211,14 +3211,19 @@ attach fn make_di_type(this: lg&, t: u32) -> llvm::LLVMOpaqueMetadata* {
             var sub = llvm::LLVMDIBuilderGetOrCreateSubrange(d, 0, @cast<i64>(n));
             return llvm::LLVMDIBuilderCreateVectorType(d, bits, this.align_of(lty) * 8, this.di_type(x), &sub, 1);
         },
+        .ENUM(e) => {
+            if (!this.c.ei(e).has_payload) {
+                return this.di_enum(e, name.as_str());
+            }
+        },
         default => {},
     }
-    // an aggregate: its members where the layout puts them; unions and tagged unions as a blob
+    // an aggregate: its members where the layout puts them. A tagged union is its tag and every
+    // variant's payload, which share an offset: the tag says which of them is there
     val df = this.di_file_of(0);
     var members: std::vec<llvm::LLVMOpaqueMetadata*> = {};
     val n = this.member_count(t);
-    val plain = !this.is_union(t) && !this.c_union(t) && this.overlay(t).0 == 0 && llvm::LLVMGetTypeKind(lty) == llvm::LLVMStructTypeKind;
-    if (plain) {
+    if (llvm::LLVMGetTypeKind(lty) == llvm::LLVMStructTypeKind) {
         this.di_busy.put(t, 1);
         for (i) in 0..n {
             val mt = this.member_ty(t, @cast<u32>(i));
@@ -3226,9 +3231,19 @@ attach fn make_di_type(this: lg&, t: u32) -> llvm::LLVMOpaqueMetadata* {
                 continue;
             }
             var mn = this.di_member_name(t, @cast<u32>(i));
-            val off = llvm::LLVMOffsetOfElement(this.td, lty, this.elem(t, @cast<u32>(i))) * 8;
+            val off = this.offset_of(t, @cast<u32>(i)) * 8;
             val mlt = this.lt(mt);
-            put(&members, llvm::LLVMDIBuilderCreateMemberType(d, df, this.z(mn.as_str()), mn.len(), df, 0, this.size_of(mlt) * 8, this.align_of(mlt) * 8, off, llvm::LLVMDIFlagZero, this.di_type(mt)));
+            var md = this.di_type(mt);
+            match (*this.c.t.get(t)) {
+                .ENUM(e) => {
+                    if (i == 0) {
+                        val tag = fmt("{}::tag", copy name);
+                        md = this.di_enum(e, tag.as_str());
+                    }
+                },
+                default => {},
+            }
+            put(&members, llvm::LLVMDIBuilderCreateMemberType(d, df, this.z(mn.as_str()), mn.len(), df, 0, this.size_of(mlt) * 8, this.align_of(mlt) * 8, off, llvm::LLVMDIFlagZero, md));
         }
         this.di_busy.remove(t);
     }
@@ -3237,6 +3252,23 @@ attach fn make_di_type(this: lg&, t: u32) -> llvm::LLVMOpaqueMetadata* {
         els = members.ptr;
     }
     return llvm::LLVMDIBuilderCreateStructType(d, df, this.z(name.as_str()), name.len(), df, 0, bits, this.align_of(lty) * 8, llvm::LLVMDIFlagZero, null, els, @cast<u32>(members.len), 0, null, "", 0);
+}
+
+// enum e's names for its tag's values
+attach fn di_enum(this: lg&, e: u32, name: str) -> llvm::LLVMOpaqueMetadata* {
+    val d = this.di ?? @panic("di");
+    val df = this.di_file_of(0);
+    val info = this.c.ei(e);
+    val tag = info.tag;
+    val unsigned = !tag.signed();
+    var names: std::vec<llvm::LLVMOpaqueMetadata*> = {};
+    for (i) in 0..info.names.len {
+        val v = *info.names.at(i);
+        put(&names, llvm::LLVMDIBuilderCreateEnumerator(d, this.z(v), v.len, @cast<i64>(*info.values.at(i)), @cast<i32>(unsigned)));
+    }
+    val bits = tag.storage().bits();
+    val under = this.di_type(int_id(tag));
+    return llvm::LLVMDIBuilderCreateEnumerationType(d, df, this.z(name), name.len, df, 0, bits, bits, names.ptr, @cast<u32>(names.len), under);
 }
 
 // a pointer to x; to an aggregate still being described, a pointer to its name
@@ -3271,6 +3303,33 @@ attach fn di_member_name(this: lg&, t: u32, i: u32) -> std::string {
                 return S("ptr");
             }
             return S("len");
+        },
+        .ENUM(e) => {
+            if (i == 0) {
+                return S("tag");
+            }
+            return S(*this.c.ei(e).names.at(@cast<usize>(i - 1)));
+        },
+        .TRAIT_UNION(u) => {
+            if (i == 0) {
+                return S("tag");
+            }
+            return this.c.ty_name(*this.c.ui(u).members.at(@cast<usize>(i - 1)));
+        },
+        .ERR_UNION(e, x) => {
+            if (i == 0) {
+                return S("error");
+            }
+            return S("value");
+        },
+        .OPT(x) => {
+            if (this.c.niche_field(x) != null) {
+                return this.di_member_name(x, i); // the owning struct itself
+            }
+            if (i == 0) {
+                return S("value");
+            }
+            return S("is_some");
         },
         default => {},
     }
