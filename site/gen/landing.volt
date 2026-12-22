@@ -1,12 +1,12 @@
-// The landing page: site/theme/landing.html (cut from the Astro page it replaces, a std::html
-// template) with what changes filled in: the code samples from site/src/samples and their `// expect:` output, what voltc writes
-// for the hero program, and the benchmark chart from the table in internals/benchmarks.md.
+// The landing page: site/theme/landing.html with what changes filled in: the code samples from
+// site/src/samples and their `// expect:` output, what voltc writes for the hero program, and the
+// benchmark chart from the table in internals/benchmarks.md.
 use std::fmt;
 use std::html;
 use std::json;
 
-// the colours Shiki gives the dark theme's tokens, by colour class (code.volt)
-val SHIKI: str[8] = { "#E6E1FF", "#C4B5FF", "#9FB8FF", "#FFFFFF", "#F5B38A", "#7FD8C9", "#7D76A8", "#E6E1FF" };
+val HEAD_TITLE: str = "Volt: a systems language that shows its work";
+val DESCRIPTION: str = "Volt is a compiled systems language with no runtime: ownership, errors as values, templates and comptime, built as readable C or through LLVM.";
 
 struct sample {
     code: std::string;
@@ -35,7 +35,7 @@ fn read_sample(path: str) -> !sample {
     return s;
 }
 
-fn landing(site: str, out: str, th: theme&) -> !std::string {
+fn landing(site: str, out: str, th: theme&, pages: std::vec<page>&) -> !std::string {
     val dir = std::format("{}/src/samples", site);
     val hero = try read_sample(std::format("{}/hero.volt", dir.as_str()).as_str());
     val names: str[5] = { "errors", "ownership", "templates", "comptime", "interop" };
@@ -47,10 +47,24 @@ fn landing(site: str, out: str, th: theme&) -> !std::string {
     val hero_ll = try std::fs::read_file(std::format("{}/hero.ll.txt", dir.as_str()).as_str());
     val bench_md = try std::fs::read_file(std::format("{}/src/content/docs/internals/benchmarks.md", site).as_str());
 
-    var d = std::json::object();
-    d.set("code0", shiki_value(th, "volt", hero.code.as_str()));
-    d.set("code1", shiki_value(th, "c", hero_c.as_str().trim_end()));
-    d.set("code2", shiki_value(th, "llvm", hero_ll.as_str().trim_end()));
+    var d = frame_values(th, pages, null);
+    // what Volt is, for search engines
+    var ld = std::json::object();
+    ld.set("@context", std::json::string("https://schema.org"));
+    ld.set("@type", std::json::string("SoftwareSourceCode"));
+    ld.set("name", std::json::string("Volt"));
+    ld.set("description", std::json::string(DESCRIPTION));
+    ld.set("url", std::json::string(th.url.as_str()));
+    ld.set("codeRepository", std::json::string(REPO));
+    var licenses = std::json::array();
+    licenses.add(std::json::string("https://spdx.org/licenses/MIT.html"));
+    licenses.add(std::json::string("https://spdx.org/licenses/Apache-2.0.html"));
+    ld.set("license", move licenses);
+    ld.set("image", std::json::string(std::format("{}og.png", th.url.as_str()).as_str()));
+    head_values(&d, HEAD_TITLE, HEAD_TITLE, DESCRIPTION, th.url.as_str(), "website", &ld);
+    d.set("code0", code_value("volt", hero.code.as_str()));
+    d.set("code1", code_value("c", hero_c.as_str().trim_end()));
+    d.set("code2", code_value("llvm", hero_ll.as_str().trim_end()));
     var hero_out: std::string = {};
     for (o&, i) in hero.output.items() {
         if (i > 0) {
@@ -61,7 +75,7 @@ fn landing(site: str, out: str, th: theme&) -> !std::string {
     d.set("hero_out", std::json::string(hero_out.as_str()));
     // the tabs: code3.. and their output lines out0..
     for (t&, k) in tabs.items() {
-        d.set(std::format("code{}", k + 3).as_str(), shiki_value(th, "volt", t.code.as_str()));
+        d.set(std::format("code{}", k + 3).as_str(), code_value("volt", t.code.as_str()));
         var lines = std::json::array();
         for (o&, i) in t.output.items() {
             var x = std::json::object();
@@ -79,64 +93,12 @@ fn landing(site: str, out: str, th: theme&) -> !std::string {
     return html;
 }
 
-// code as Shiki's own renderer writes it (Astro's Code, site/theme/shiki.html), as a template's
-// value: one span per run of a colour, whitespace joined to the run after it
-fn shiki_value(th: theme&, lang: str, code: str) -> std::json::value {
-    var ls = std::json::array();
-    var c: carry = {};
-    for (l&, n) in code.lines().items() {
-        var colors: std::vec<u8> = {};
-        for (i) in 0..l.len {
-            colors.push(FG);
-        }
-        if (lang == "volt") {
-            volt_line(*l, &c, &colors);
-        } else {
-            other_line(lang, *l, &c, &colors);
-        }
-        var runs = std::json::array();
-        var i: usize = 0;
-        while (i < l.len) {
-            var j = i;
-            while (j < l.len && *colors.at(j) == *colors.at(i)) {
-                j += 1;
-            }
-            // a run of only spaces goes with the next run (or the one before, at the end)
-            var color = *colors.at(i);
-            if (blank_run((*l)[i..j]) && j < l.len) {
-                color = *colors.at(j);
-                var k = j;
-                while (k < l.len && *colors.at(k) == color) {
-                    k += 1;
-                }
-                j = k;
-            }
-            var r = std::json::object();
-            r.set("color", std::json::string(SHIKI[color]));
-            r.set("text", std::json::string(untab((*l)[i..j]).as_str()));
-            runs.add(move r);
-            i = j;
-        }
-        var x = std::json::object();
-        x.set("nl", std::json::boolean(n > 0));
-        x.set("runs", move runs);
-        ls.add(move x);
-    }
-    var d = std::json::object();
-    d.set("lang", std::json::string(lang));
-    d.set("lines", move ls);
+// code as HTML, each line in a span of its own (they come on one by one)
+fn code_value(lang: str, code: str) -> std::json::value {
     var h: std::string = {};
-    fill(&th.shiki, &d, &h);
+    val lines = code.lines();
+    code_lines(lang, &lines, true, &h);
     return std::json::string(h.as_str());
-}
-
-fn blank_run(s: str) -> bool {
-    for (i) in 0..s.len {
-        if (s[i] != ' ' && s[i] != '\t') {
-            return false;
-        }
-    }
-    return true;
 }
 
 // a ratio's bar width: 0x to 1.4x of C's time across the chart, as JavaScript prints the number
