@@ -3802,6 +3802,13 @@ fn cpp_cache_emptied() {
 }
 
 #[test]
+fn cpp_unnamed() {
+    // a member of an unnamed struct or enum leaves the rest of its header importable
+    let e = Env::new("cpp-unnamed");
+    assert_eq!(ok(e.voltc(&["run", "cpp_unnamed.volt"]), "voltc run cpp_unnamed.volt"), "1 34\n8 12 5\n");
+}
+
+#[test]
 fn cpp_twice() {
     // a class's swap beside a free one, two classes' statics of one name, and an overload worked out
     // per use beside a declared one aren't a fn written twice ("already here with the same parameters")

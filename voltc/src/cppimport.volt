@@ -321,7 +321,8 @@ attach fn std_own(this: cpp_gen&, c: clang::CXCursor) -> bool {
     return false;
 }
 
-// the C++ qualified name of a declaration: geo::Shape
+// the C++ qualified name of a declaration: geo::Shape; none for an unnamed class or enum, or what's in
+// one (but an anonymous union's or struct's members are its class's)
 fn cpp_qual(c: clang::CXCursor) -> std::string {
     var parts: std::vec<std::string> = {};
     var cur = c;
@@ -330,7 +331,12 @@ fn cpp_qual(c: clang::CXCursor) -> std::string {
         if (k == clang::CXCursor_TranslationUnit || clang::clang_Cursor_isNull(cur) != 0) {
             break;
         }
-        put(&parts, cursor_name(cur));
+        val name = cursor_name(cur);
+        val type = k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassDecl || k == clang::CXCursor_UnionDecl || k == clang::CXCursor_EnumDecl;
+        if (type && name.len() == 0 && (parts.len == 0 || clang::clang_Cursor_isAnonymousRecordDecl(cur) == 0)) {
+            return S("");
+        }
+        put(&parts, move name);
         cur = clang::clang_getCursorSemanticParent(cur);
     }
     var out: std::string = {};
@@ -7469,7 +7475,6 @@ fn dir_name(q: str) -> std::string {
 
 attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
     val name = cursor_name(c);
-    // (newer libclang names an unnamed one "(unnamed enum at ...)")
     if (name.len() == 0 || clang::clang_Cursor_isAnonymous(c) != 0) {
         return;
     }

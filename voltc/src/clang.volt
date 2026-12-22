@@ -569,8 +569,14 @@ fn cx_str(s: clang::CXString) -> std::string {
     return out;
 }
 
+// a declaration's name; none for one without (newer libclang spells those "(unnamed struct at FILE:4:3)",
+// "(anonymous namespace)")
 fn cursor_name(c: clang::CXCursor) -> std::string {
-    return cx_str(clang::clang_getCursorSpelling(c));
+    val name = cx_str(clang::clang_getCursorSpelling(c));
+    if (starts_with(name.as_str(), "(")) {
+        return S("");
+    }
+    return name;
 }
 
 // a declaration's unified symbol resolution: the same for it across parses and redeclarations
