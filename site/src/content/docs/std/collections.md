@@ -64,7 +64,7 @@ can define them differently.
 The algorithms work on any `T[..]`, so on arrays (`a[..]`) and vecs (`v.items()`) alike. `sort` is
 stable: equal elements keep their order. `sort_by` takes a comparison instead of `cmp`. Past 16
 elements both take scratch room for the elements from an optional allocator argument, and `sort`
-puts 256 integers or more in order by radix, with no compares at all.
+puts 256 or more integers of up to 64 bits in order by radix, with no compares at all.
 
 ```volt
 use std::io;
