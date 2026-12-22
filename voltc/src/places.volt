@@ -498,6 +498,7 @@ attach fn index(this: checker&, be: expr&, ie: expr&, span: span) -> compile_err
 // check lo <= hi <= len.
 attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool, span: span) -> compile_error!tval {
     var b = try this.expr(be, null);
+    var looks = b.loan; // the container a sliced view is one of
     val inner = this.t.ref_inner(b.ty);
     if (inner) {
         val r0 = b;
@@ -506,6 +507,7 @@ attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool
         b.lv = true;
         b.mutable = true;
         through(&b, r0);
+        looks = null; // (the reference's: where the view is kept, not what it looks into)
     }
     // the slice reaches the array (as &array would) or what the sliced slice does
     var sv = vnew(0, 0);
@@ -515,7 +517,9 @@ attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool
         .SLICE(x) => {
             sv.ro = b.ro;
             sv.via = b.via;
+            sv.loan = looks;
         },
+        .STR => { sv.loan = looks; },
         default => {},
     }
     var lo_c = this.ir.int(0, USIZE);
@@ -583,6 +587,7 @@ attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool
     r.ro = sv.ro;
     r.via = sv.via;
     r.root = sv.root;
+    r.loan = sv.loan;
     return r;
 }
 

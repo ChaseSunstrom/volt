@@ -1,0 +1,32 @@
+warning: 'part' looks into 's', whose items may have moved or been freed since: get 'part' again after the change
+   ┌─ tests/diag/borrow_stale_slice.volt:17:27
+   │
+16 │     s.append("longer than the room it has");
+   │     --------------------------------------- s.append may move or free them here
+17 │     std::println("{} {}", part, same);
+   │                           ^^^^
+
+warning: 'rest' looks into 's', whose items may have moved or been freed since: get 'rest' again after the change
+   ┌─ tests/diag/borrow_stale_slice.volt:18:24
+   │
+16 │     s.append("longer than the room it has");
+   │     --------------------------------------- s.append may move or free them here
+   ·
+18 │     std::println("{}", rest);
+   │                        ^^^^
+
+warning: 'some' looks into 'xs', whose items may have moved or been freed since: get 'some' again after the change
+   ┌─ tests/diag/borrow_stale_slice.volt:23:24
+   │
+22 │     xs.push(2);
+   │     ---------- xs.push may move or free them here
+23 │     std::println("{}", some);
+   │                        ^^^^
+
+warning: 'row' looks into 'g.rows', whose items may have moved or been freed since: get 'row' again after the change
+   ┌─ tests/diag/borrow_stale_slice.volt:28:24
+   │
+27 │     g.rows.push({ 5, 6, 7, 8 });
+   │     --------------------------- g.rows.push may move or free them here
+28 │     std::println("{}", row);
+   │                        ^^^
