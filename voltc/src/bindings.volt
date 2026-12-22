@@ -1944,7 +1944,7 @@ fn has_type(lang: str, n: str) -> bool {
     }
     if (lang == "csharp") {
         // (the first line's are words C# reads specially where a type is named)
-        val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "global",
+        val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "union", "closed", "global",
             "System", "Action", "Api", "ArgumentException", "Callback", "Callbacks", "Dictionary", "Encoding", "Exception", "Func", "GC", "GCHandle", "IDisposable", "IEnumerable", "IntPtr", "Interlocked", "InvalidOperationException", "LayoutKind", "LibraryImport", "List", "Marshal", "Math", "Native", "NativeMemory", "ObjectDisposedException", "SafeHandle", "Span", "StructLayout", "UnmanagedCallersOnly", "Volt*" };
         return cs_keyword(n) || has_word(words, n) || has_prefix(words, n);
     }
