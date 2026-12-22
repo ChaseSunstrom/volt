@@ -9,6 +9,12 @@ fn e() -> void { val x = c::CONFIG; }
 fn f() -> void { val x = c::CELLS; }
 fn g(n: i32) -> void { val x = c::err2str(n); }
 fn h(n: usize) -> void { val x = c::scratch(n); }
+fn i(n: i32) -> void { val x = c::with_level(n); }
+fn j(n: i32) -> void { val x = c::cells_of(n); }
+fn k(n: i32) -> void { val x = c::stated(n); }
+fn l(n: i32) -> void { val x = c::its_own(n); }
+fn m(n: i32) -> void { val x = c::its_text(n); }
+fn o() -> void { val x = c::STATED; }
 
 fn main() -> void {}
 // error: unknown name 'DEFAULT_OPTS'
@@ -22,3 +28,10 @@ fn main() -> void {}
 // error: err2str(int) points to a compound literal (char[8]), which is gone once the C function making the call returns
 // error: ) points to alloca's memory
 // error: call what the macro calls, with memory of your own
+// error: with_level(int) points to a compound literal (struct opts)
+// error: cells_of(int) points to a compound literal (int[2])
+// error: stated(int) points to a compound literal (struct opts)
+// error: its_own(int) points to the macro's variable t_, which is gone once the C function making the call returns
+// error: its_text(int) points to the macro's variable s_
+// error: unknown name 'STATED'
+// error: it points to the macro's variable t_, which is gone once the C function reading it returns: make one in Volt

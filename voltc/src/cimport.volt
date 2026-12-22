@@ -808,6 +808,7 @@ struct cread {
     ty: ctype;
     how: str; // r: read; a: the pointer C makes of an array or a function; l: a place; d: as a double;
               // k: a pointer to constant compound literals, which a static object keeps
+    inner: bool = false; // only a function can have it: its reader's type can't be __typeof__ of it
 }
 
 // a made-up tag for an anonymous struct or enum: prefix and a number
@@ -3466,7 +3467,7 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
         }
         if (df.body.len == 0) {
             d.whys.put(df.name, "the header defines it as nothing");
-        } else if (whole_c(&defs, &bodies, df.body.items(), 0, false)) {
+        } else if (whole_c(&defs, &bodies, df.body.items(), 0, false, false)) {
             put(&d.probes, df.name);
         } else {
             d.whys.put(df.name, "it's a macro whose text is no expression or type by itself");
@@ -3476,30 +3477,43 @@ attach fn c_macros(this: checker&, d: cdecls&, macros: str) -> compile_error!voi
 
 // could a macro's body be an expression or a type by itself: its brackets close, it has no ; or
 // assembler, no comma between two of them (640, 480), and it doesn't start as a declaration does
-// (extern "C" {)? The macros it names the same (inside: in brackets of the macro naming it, where a
-// comma is fine)
-fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32, inside: bool) -> bool {
+// (extern "C" {)? A statement expression, ({ ... }), may have any of those. The macros it names the
+// same (inside: in brackets of the macro naming it, where a comma is fine; stated: in its statement
+// expression)
+fn whole_c(defs: std::vec<cdefine>&, bodies: std::map<str, usize>&, t: ctok[..], depth: u32, inside: bool, stated: bool) -> bool {
     var open: i32 = 0;
+    var at_paren = false;   // the last token is a (
+    var stated_at: i32 = 0; // open in the statement expression being read
     for (i) in 0..t.len {
+        val after_paren = at_paren;
+        at_paren = false;
+        val free = stated || stated_at > 0;
         match (t[i]) {
             .P(p) => {
                 if (p == "(" || p == "[" || p == "{") {
                     open += 1;
+                    at_paren = p == "(";
+                    if (p == "{" && after_paren && !free) {
+                        stated_at = open;
+                    }
                 } else if (p == ")" || p == "]" || p == "}") {
                     open -= 1;
                     if (open < 0) {
                         return false;
                     }
-                } else if (p == ";" || (p == "," && open == 0 && !inside)) {
+                    if (open < stated_at) {
+                        stated_at = 0;
+                    }
+                } else if (!free && (p == ";" || (p == "," && open == 0 && !inside))) {
                     return false;
                 }
             },
             .ID(n) => {
-                if (n == "extern" || n == "static" || n == "typedef" || n == "return" || n == "do" || n == "if" || n == "else" || n == "for" || n == "while" || n == "goto" || n == "asm" || n == "__asm__") {
+                if (!free && (n == "extern" || n == "static" || n == "typedef" || n == "return" || n == "do" || n == "if" || n == "else" || n == "for" || n == "while" || n == "goto" || n == "asm" || n == "__asm__")) {
                     return false;
                 }
                 val at = bodies.get(n);
-                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1, inside || open > 0)) {
+                if (at != null && depth < 8 && !whole_c(defs, bodies, defs.at(*(at ?? continue)).body.items(), depth + 1, inside || open > 0, free)) {
                     return false;
                 }
             },
@@ -4037,8 +4051,17 @@ attach fn c_items(this: checker&, d: cdecls&, res: c_imported&, span: span) -> v
                 }
             },
         }
+        var get = fmt2("{}:{}", S(how), S(r.name));
+        if (r.inner && how != "d") {
+            val c = m.c_text(&r.ty, &c_names);
+            if (c == null) {
+                d.whys.put(r.name, "its type is one Volt has none for");
+                continue;
+            }
+            get = fmt2("{}:{}", move get, copy (c ?? continue));
+        }
         val pt: pat = { kind: pat_kind::BIND(this.c_vname(r.name)), span: span };
-        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: t ?? continue, init: null, span: span, c_name: null, c_get: this.intern(fmt2("{}:{}", S(how), S(r.name))) })));
+        put(&res.items, m.citem(item_kind::GLOBAL({ mutable: false, is_comptime: false, is_static: false, pat: pt, ty: t ?? continue, init: null, span: span, c_name: null, c_get: this.intern(move get) })));
     }
     // constants, of their C types (an int's: i32, u32, i64 or u64; a double's f64); a negative value is
     // `-literal`
