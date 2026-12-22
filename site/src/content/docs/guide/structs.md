@@ -245,7 +245,7 @@ These can be attached:
 | `+% -% *%` | `this` and the right operand, or the left operand and `this` | `a +% b` (wrapping is up to you), and `a +%= b` as `a = a +% b`; `+` doesn't stand in for `+%` |
 | `-` `~` | `this` | `-a`, `~a` |
 | `<` | `this` and the right operand, or the left operand and `this` | `a < b`; `a > b` is `b < a`, `a <= b` is `!(b < a)`, `a >= b` is `!(a < b)` |
-| `==` | `this` and the right operand, both `T&` | `a == b` and `a != b`; it's the type's [`eq`](/volt/guide/basics/#operators) |
+| `==` | `this` and the right operand, both `T&` | `a == b` and `a != b`; it's the type's [`eq`](/volt/guide/basics/#comparing-structs-arrays-and-text) |
 | `[]` | `this` and the index | `a[i]`; when it returns a `T&`, `a[i]` is a place: `a[i] = x` and `a[i] += x` work |
 
 - `a op b` calls `a`'s operator (`this` first) when one takes `b`, else `b`'s (`this` second) when

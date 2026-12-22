@@ -74,8 +74,8 @@ can't be called.
 ## Function types
 
 `fn(A, B) -> R` is the type of any function or closure with that signature: a function pointer plus
-a pointer to its captures. Use it to store different functions in one place. Parentheses group a type, so an
-array of them is `(fn(i32) -> i32)[]`.
+a pointer to its captures. Use it to store different functions in one place. Parentheses group a
+type, so an array of them is `(fn(i32) -> i32)[]`.
 
 A `fn` value borrows its closure. A closure literal written where a `fn` value is wanted is a
 [temporary](/volt/guide/ownership/#temporaries): it's deleted, with what it captured, at

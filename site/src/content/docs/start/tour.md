@@ -6,9 +6,8 @@ sidebar:
 ---
 
 This page walks through Volt quickly. Every example is a whole program you can paste into a file and
-`voltc run`; each section links to the chapter with the details. The `// expect:` lines at the end
-of an example are what it prints (the site's tests run every example and check). `examples/tour.volt`
-in the repository is a longer tour.
+`voltc run`; each section links to the chapter with the details. The `// expect:` lines at the end of
+an example are what it prints. `examples/tour.volt` in the repository is a longer tour.
 
 ## Values and control flow
 

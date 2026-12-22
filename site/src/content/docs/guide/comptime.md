@@ -254,14 +254,11 @@ fn main() -> void {
 
 `comptime val` and `comptime var` in a function declare a local that lives in the compiler: code
 after it reads it as a constant, and it can hold what a run-time value can't, such as a type or a
-`@typeinfo` record. A parameter marked `comptime`, among a function's ordinary ones, takes an
-argument known at compile time (anything else is an error), and each value it's called with gets
-its own copy of the function, as a [constant generic
-parameter](/volt/guide/templates/#constant-parameters) does. A fn's name is one too:
-`fn twice(comptime f: fn(i32) -> i32, x: i32)` gets a copy per fn it's called with (`twice(inc, 5)`;
-a fn value held in a variable isn't known at compile time), and a constant generic parameter of a
-fn type takes one the same way: `<F: extern "C" fn(i32) -> i32> fn once(x: i32) -> i32`, called
-as `once<dbl>(4)`.
+`@typeinfo` record.
+
+A parameter marked `comptime`, among a function's ordinary ones, takes an argument known at compile
+time (anything else is an error), and each value it's called with gets its own copy of the function,
+as a [constant generic parameter](/volt/guide/templates/#constant-parameters) does.
 
 ```volt
 use std::io;
@@ -291,22 +288,34 @@ fn main() -> void {
 // expect: point 2
 ```
 
+A function's name is known at compile time too, so `fn twice(comptime f: fn(i32) -> i32, x: i32)`,
+called as `twice(inc, 5)`, gets a copy per function, with the call to it direct (a `fn` value held in
+a variable isn't known, and is an error). A constant generic parameter of a `fn` type takes one the
+same way: `<F: extern "C" fn(i32) -> i32> fn once(x: i32) -> i32`, called as `once<dbl>(4)`.
+
 ## Reflection: @typeinfo and @typeof
 
-`@typeof(expr)` is an expression's type, and works wherever a type goes (`std::vec<@typeof(fr)>`, for a
-type with no name). `@typeinfo(T)` describes a type at compile time: its
-`canonical_name`, `short_name` and `module_path`; its `kind`, a variant per kind of type with what
-it's made of (`.STRUCT`, `.ENUM`, `.POINTER(T)`, `.ARRAY(T, n)`, `.TRAIT_UNION`...); its `size`,
-`align` and `stride` (`usize?`: null for a type with no layout); `is_pod` (nothing to delete) and
-`generic_args`. Its `fields` and `variants` are a struct's fields (`name`, `field_type`, `offset`,
-and `default_expr`, the default as written: null when there's none, and `@field_default(T, name)` is its value)
-and an enum's variants (`name`, `discriminant`, `payload`), empty for other types, ready for a
-`comptime for`, and its `methods` are the fns attached to the type (any type: `i32`'s too), in the
-order they're declared: each one's `name`, the `trait` it's attached for (`""` when none) and its `params` (their
-names, after `this`). `@field(v, m.name)(args)` calls one ([Code that writes
-code](/volt/guide/metaprogramming/#code-from-the-fns-attached-to-any-type)). `borrows` says
-whether a value of it points into something it doesn't own (a reference or slice in it, a closure's
-capture by reference), so it mustn't be kept past what it points at.
+`@typeof(x)` is the type of a variable, a parameter or a compile-time value, and works wherever a type
+goes (`std::vec<@typeof(fr)>`, for a type with no name). For another expression's type, put the
+expression in a `val` first.
+
+`@typeinfo(T)` describes a type at compile time. Its parts:
+
+| Part | What it is |
+| --- | --- |
+| `canonical_name`, `short_name`, `module_path` | `std::mem::box<i32>`, `box` and `std::mem` |
+| `kind` | a variant per kind of type, with what it's made of: `.STRUCT`, `.ENUM`, `.POINTER(T)`, `.ARRAY(T, n)`, `.TRAIT_UNION`... |
+| `size`, `align`, `stride` | in bytes, a `usize?` (null for a type with no layout) |
+| `fields` | a struct's fields: `name`, `field_type`, `offset`, `attributes` and `default_expr`, the default as written (null when there's none; `@field_default(T, name)` is its value) |
+| `variants` | an enum's variants: `name`, `discriminant`, `payload` |
+| `methods` | the functions attached to the type (any type, `i32` too), in the order they're declared: `name`, the `trait` it's attached for (`""` when none) and `params`, their names after `this`. `@field(v, m.name)(args)` calls one ([Code that writes code](/volt/guide/metaprogramming/#code-from-the-fns-attached-to-any-type)) |
+| `generic_args` | the arguments of an instance: for `box<i32>`, `i32` and the allocator |
+| `attributes` | a library's [attributes](#your-own-attributes) on it |
+| `is_pod` | whether it has nothing to delete |
+| `borrows` | whether a value of it points into something it doesn't own (a reference or slice in it, a closure's capture by reference), so it mustn't be kept past what it points at |
+
+`fields` and `variants` are empty for the other kinds of type, so a `comptime for` can walk them
+without checking. `examples/tour.volt` lists every variant of `kind`.
 
 ```volt
 use std::io;
@@ -386,8 +395,8 @@ fn main() -> void {
 
 ## Does a type attach a trait: @attaches
 
-`@attaches(T, some_trait)` is `true` when `T` attaches the trait, the same test a `<T: some_trait>` bound
-makes. A template can use what a type offers and do without what it doesn't:
+`@attaches(T, some_trait)` is `true` when `T` attaches the trait, the same test a `<T: some_trait>`
+bound makes. A template can use what a type offers and do without what it doesn't:
 
 ```volt
 use std::io;
@@ -445,13 +454,13 @@ template asks which ones a type wrote (see
 ## Derive
 
 `@attributes([@derive(eq, hash, fmt, json)])` on a struct gives it methods written in Volt, in
-`std::derive`: `eq(other)` field by field (and so `==` and `!=`), `hash()` (so it can be a map
-key), `to_string()` (the text `println` prints) and `to_json()` (an object with a member each
-field), which `T::from_json(v)` reads back (see [JSON](/volt/std/json-data/)). Copying needs no derive: `copy x` copies any struct field by field. On an enum, `eq` and
-`hash` go by the variant and its payload; `to_json` is the variant's name, or for a variant with a
-payload an object with one member, the variant's name: `{"KEY":97}`, a tuple payload as an array
-(`{"CLICK":[10,20]}`). A JSON number is an `f64`, so an integer field past 2^53 loses its low bits
-in `to_json`.
+`std::derive`: `eq(other)` field by field (and so `==` and `!=`), `hash()` (so it can be a map key),
+`to_string()` (the text `println` prints) and `to_json()` (an object with a member each field),
+which `T::from_json(v)` reads back (see [JSON](/volt/std/json-data/)). Copying needs no derive:
+`copy x` copies any struct field by field. On an enum, `eq` and `hash` go by the variant and its
+payload; `to_json` is the variant's name, or for a variant with a payload an object with one member,
+the variant's name: `{"KEY":97}`, a tuple payload as an array (`{"CLICK":[10,20]}`). A JSON number
+is an `f64`, so an integer field past 2^53 loses its low bits in `to_json`.
 
 ```volt
 use std::io;
@@ -663,7 +672,8 @@ fn main() -> void {
 // expect: fast true false
 ```
 
-`--cfg pkg:key=value` sets a key for package `pkg`'s files only.
+A key given with `--cfg` is for the program's own files; `--cfg pkg:key=value` sets one for package
+`pkg`'s files.
 
 `@cfg("release")` is true in a `--release` build, for code that trades checks for speed. std's
 default allocator uses it: debug builds check every free against the block's size, release builds
@@ -676,10 +686,11 @@ Three keys describe the platform being built for. Every package sees them withou
 | Key | Values |
 | --- | --- |
 | `os` | `linux`, `macos`, `windows`, `freebsd`, or `none` on [bare metal](/volt/voltc/bare-metal/) |
-| `arch` | `x86_64`, `aarch64`, `riscv64`, `riscv32`, `x86`, `arm` |
+| `arch` | `x86_64`, `aarch64`, `riscv64`, `riscv32`, `x86`, `arm` (the `thumb` targets), `wasm32` |
 | `pointer_bits` | `64` or `32` |
 
-On bare metal a fourth key, `target`, is the `--target` name (`thumbv7em-none`, ...).
+With `--target` a fourth key, `target`, is its name (`thumbv7em-none`, `wasm32-wasi`...). `os` is `none`
+for WebAssembly too, so `target` is what tells the two apart.
 
 A library uses them to pick per-platform code, and the branches for other platforms aren't checked.
 At run time, `std::process::os()` and `std::process::arch()` give the same names.
@@ -740,29 +751,24 @@ fn main() -> void {
 ## Attributes
 
 `@attributes([...])` before a declaration (before or after its `<...>` generic parameters)
-attaches compile-time attributes: the builtins below (only known ones are accepted, so a typo is
-an error; [Builtins](/volt/guide/builtins/#attributes) lists every one), and a library's
-own (see [Your own attributes](#your-own-attributes)).
+attaches compile-time attributes: the language's, which start with `@` (only known ones are accepted,
+so a typo is an error), and a library's own (see [Your own attributes](#your-own-attributes)). These
+are the ones most programs meet; [Builtins](/volt/guide/builtins/#attributes) lists every one.
 
 | Attribute | Meaning |
 | --- | --- |
 | `@inline`, `@noinline` | inlining hints |
 | `@unchecked` | no bounds checks in this function's body (closures in it keep theirs): for a hot loop whose indexes are known to be in range |
-| `@invalidates` | a method that may move or free its receiver's storage (`push`, `clear`...): a view into the receiver used after it warns ([safety](/volt/guide/safety/#what-the-compiler-warns-about)) |
 | `@opt(n)` | optimization level for this function (0 to 3) |
 | `@section(".name")` | put the function or global in a section (a global's initializer must then be constant) |
 | `@align(n)` | the function's alignment, or a struct's (see [Layout](/volt/guide/structs/#layout)), in bytes |
 | `@deprecated("use x")` | warn where it's used |
-| `@intrinsic("name")` | a compiler builtin or runtime function (for std-like libraries) |
-| `@owns("field")` | this struct owns what the field points at, like `box` |
-| `@export_text("method")` | an export fn returning this struct hands other languages its text, as `method()` gives it (std's `string` has it) |
-| `@instance(T, ...)` | on a generic export fn: export this instance, a type per generic parameter (`sum_i32` for `sum<i32>`; [bindings](/volt/interop/other-languages/#they-call-volt)) |
 | `@thread_local` | a global `var` each thread has its own copy of, starting from its initial value |
 | `@cfg("key")`, `@cfg("key", "value")` | the declaration is only in builds where this `@cfg` holds; on a namespace, everything in it |
 | `@optional` | on a trait fn: attach blocks may leave it out (`@has_method` says which did) |
 | `@closed` | on a trait: its attach blocks hold its fns and nothing else, with its parameter types |
 | `@derive(a, b)` | on a struct or enum: attach each named trait (`std::derive`'s when not in scope); see [Derive](#derive) |
-| `@attach_as("trait")` | on a struct: `attach S -> T` and `<T: S>` mean that trait (how a C++ class's virtual methods are overridden) |
+| `@send`, `@sync` and `@not_send`, `@not_sync` | what a struct says about threads; see [Send and sync](/volt/guide/traits/#send-and-sync) |
 
 ```volt
 use std::io;
@@ -814,9 +820,9 @@ fn main() -> !void {
 
 A library's attributes are plain structs. In `@attributes([...])`, a struct's name called like a
 function is that struct, its fields filled in order (the rest take their defaults); a comptime
-function's call, or a comptime value's name, works too. They go on declarations and on struct fields, and `@typeinfo` gives them
-as a tuple: `@typeinfo(T).attributes`, and each field's `attributes`. A serializer looks through
-them with `comptime for` and `@typeof`:
+function's call, or a comptime value's name, works too. They go on declarations and on struct fields,
+and `@typeinfo` gives them as a tuple: `@typeinfo(T).attributes`, and each field's `attributes`. A
+serializer looks through them with `comptime for` and `@typeof`:
 
 ```volt
 use std::io;

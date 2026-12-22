@@ -473,10 +473,12 @@ fn main() -> void {
 // expect: commands: toggle brighter true 10 4096
 ```
 
-One call can write a lot. [examples/units.volt](https://github.com/ChaseSunstrom/volt/blob/main/examples/units.volt)
-gives `conversions` 40 units and their lengths in meters, and it attaches a fn to `f64` for every
-pair (`d.km_to_mi()`, 1560 of them) and declares `convert(v, "km", "mi")` over all of them:
-`voltc expand examples/units.volt` lists every fn the call declared. [examples/attach_anything.volt](https://github.com/ChaseSunstrom/volt/blob/main/examples/attach_anything.volt)
+One call can write a lot.
+[examples/units.volt](https://github.com/ChaseSunstrom/volt/blob/main/examples/units.volt) gives
+`conversions` 40 units and their lengths in meters, and it attaches a fn to `f64` for every pair
+(`d.km_to_mi()`, 1560 of them) and declares `convert(v, "km", "mi")` over all of them:
+`voltc expand examples/units.volt` lists every fn the call declared.
+[examples/attach_anything.volt](https://github.com/ChaseSunstrom/volt/blob/main/examples/attach_anything.volt)
 adds `str` and `std::vec<T>` and a field printer, and
 [attach-foreign](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/volt-calls/attach-foreign)
 attaches fns to a C struct and C++ classes.
