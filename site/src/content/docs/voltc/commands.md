@@ -27,8 +27,11 @@ newer language features need voltc.
 | `voltc parse FILE --sexp` | print the parse tree, in a canonical text form |
 | `voltc lsp` | the [language server](/volt/editors/lsp/) (it accepts the `--stdio` that LSP clients add) |
 | `voltc std-dir` | print where the std package is |
+| `voltc --help`, `voltc --version` | the commands and options, or voltc's version, on stdout |
 
 ## Options
+
+An option's value is the next argument, or after an `=`: `--backend c`, `--backend=c`.
 
 | Flag | Effect |
 | --- | --- |
@@ -47,7 +50,7 @@ newer language features need voltc.
 | `--lang L` | with `bindings`: `c`, `cpp`, `rust`, `zig`, `python`, `pyi`, `csharp`, `java`, `go`, `lua`, `dart`, `swift`, `kotlin`, `ruby`, `node`, `js`, `ts` or `json` |
 | `--cc ARG` | pass ARG to the C compiler: a `.c` file, `-lNAME`, `-I`, `-D`... (repeatable); `-std=c11` or `-std=c++17` is the standard C or C++ imports are read and compiled under instead of the newest (Volt's own C, and `.c` files given here, under its GNU form) |
 | `--backend c\|llvm` | self-hosted voltc: generate C, or native code through LLVM (the default on x86-64 and aarch64 but for Windows) |
-| `--target T` | self-hosted voltc: build for bare metal (`riscv32-none`, `riscv64-none`, `thumbv6m-none`, `thumbv7m-none`, `thumbv7em-none`, `aarch64-none`) through LLVM, linked by `ld.lld` with no C compiler or C library; see [Bare metal](/volt/voltc/bare-metal/) |
+| `--target T` | self-hosted voltc: build for bare metal (`riscv32-none`, `riscv64-none`, `thumbv6m-none`, `thumbv7m-none`, `thumbv7em-none`, `aarch64-none`) through LLVM, linked by `ld.lld` with no C compiler or C library (see [Bare metal](/volt/voltc/bare-metal/)), or for WebAssembly (`wasm32-none`, `wasm32-wasi`; see [WebAssembly](/volt/voltc/webassembly/)) |
 | `--link-script FILE` | the linker script for `--target`: the board's memory and the symbols the start code reads |
 | `--message-format F` | `human` (default), `short` or `json`: see [Diagnostics](/volt/voltc/diagnostics/) |
 | `--color WHEN` | `auto` (default), `always` or `never` |
@@ -73,7 +76,8 @@ newer language features need voltc.
 
 ## Exit codes
 
-`0` on success, `1` for compile errors (and an unknown option or a bad option value), `2` when it
-prints the usage (no command, an unknown one, no files, or an option without its value). A program
+`0` on success, `1` for compile errors (and an unknown option or a bad option value), `2` for a
+command line that can't be carried out (no command, an unknown one, no files, or an option without its
+value), which one line on stderr explains. A program
 built by voltc exits with what `main` returns, `1` when `main` returns an error, `101` on a panic
 and `102` for a leak under `--leak-check`.
