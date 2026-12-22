@@ -439,7 +439,7 @@ made per call.
 
 ## Dart
 
-`--lang dart` writes a Dart library over `dart:ffi` (Dart 3.4 or later; no packages). It loads
+The `dart` binding is a Dart library over `dart:ffi` (Dart 3.4 or later; no packages). It loads
 `libNAME.so`, `libNAME.dylib` or `NAME.dll` as the platform names it (or the library
 `$VOLT_NAME_LIB` names, with the package's name in capitals):
 
@@ -519,8 +519,16 @@ handle holding a Dart object Volt was given, collected without `close()`), can't
 
 ## Swift
 
-`--lang swift` writes Swift over the C header, which Swift imports as module `C<package>`: put
-`--lang c`'s header in a directory with a `module.modulemap`, and point `swiftc` at it.
+The `swift` binding is Swift over the C header, which Swift imports as module `C<package>`. bolt
+writes the header and its module map too:
+
+```sh
+bolt build                                       # bolt.toml: bindings = ["swift"]
+B=target/debug/bindings
+swiftc -I $B/Cmathlib $B/mathlib.swift main.swift -L target/debug -lmathlib -Xlinker -rpath -Xlinker target/debug
+```
+
+Without bolt, the module map is yours to write:
 
 ```sh
 mkdir Cmathlib
@@ -553,7 +561,17 @@ closure given back is a class called like a function, and lists are arrays (see
 
 ## Kotlin/Native
 
-`--lang kotlin` writes Kotlin over `cinterop`'s view of the C header, in package `c<package>`:
+The `kotlin` binding is Kotlin over `cinterop`'s view of the C header, in package `c<package>`. bolt
+writes the header and the `.def` file cinterop reads:
+
+```sh
+bolt build                                       # bolt.toml: bindings = ["kotlin"]
+B=target/debug/bindings
+cinterop -def $B/mathlib.def -o mathlib_c
+kotlinc-native $B/mathlib.kt main.kt -l mathlib_c.klib -linker-options "-rpath target/debug" -o main
+```
+
+Without bolt:
 
 ```sh
 voltc bindings mathlib --pkg mathlib=lib --lang c > mathlib.h
@@ -617,8 +635,14 @@ account.open("ann").use { println(owners(listOf(it))) } // [ann]
 
 ## Ruby
 
-`--lang ruby` writes a C extension. Build it against the library and Ruby's headers, then `require`
-it:
+The `ruby` binding is a C extension, which `bolt build` compiles when Ruby's headers are installed:
+
+```sh
+bolt build                                       # bolt.toml: bindings = ["ruby"]
+ruby -I target/debug/bindings/ruby main.rb
+```
+
+Without bolt, build it against the library and Ruby's headers:
 
 ```sh
 voltc bindings mathlib --pkg mathlib=lib --lang ruby > mathlib_ruby.c
@@ -704,10 +728,17 @@ before anything is given.
 
 ## Go
 
-`--lang go` writes a cgo package. Put it in a directory of your module, and point the C linker at
-the library with `CGO_LDFLAGS=-L<dir>`. Names become exported Go names: `ml_greet` is `MlGreet`,
-`vec2` is `Vec2`, `color::GREEN` is `ColorGreen`, and an export struct `counter` gets `NewCounter`
-and methods.
+The `go` binding is a cgo package. Put it in a directory of your module, and point the C linker at
+the library:
+
+```sh
+bolt build                                       # bolt.toml: bindings = ["go"]
+mkdir -p mathlib && cp target/debug/bindings/mathlib.go mathlib/
+CGO_LDFLAGS="-L$PWD/target/debug -Wl,-rpath,$PWD/target/debug" go run .
+```
+
+Names become exported Go names: `ml_greet` is `MlGreet`, `vec2` is `Vec2`, `color::GREEN` is
+`ColorGreen`, and an export struct `counter` gets `NewCounter` and methods.
 
 ```go
 fmt.Println(mathlib.MlGreet("volt"))          // hello, volt

@@ -5,10 +5,10 @@ sidebar:
   order: 8
 ---
 
-The `interop/lua` package (in the repository) embeds Lua 5.4 or later. Depend on it to run
-scripts, call Lua functions with Volt values and give Lua Volt functions. Its build file asks
-`pkg-config` for Lua's flags (`lua`, then `lua5.5`, `lua5.4` and other names distributions use;
-`$LUA_PC` picks one).
+The `interop/lua` package (in the repository) embeds Lua 5.4 or later. Depend on it to run scripts,
+call Lua functions with Volt values and give Lua Volt functions. Its build file asks `pkg-config`
+for Lua's flags (`lua`, then `lua5.5`, `lua5.4` and other names distributions use; `$LUA_PC` picks
+one).
 
 ```toml
 # bolt.toml
@@ -65,18 +65,17 @@ fn main() -> !void {
 | `v.type_name()`, `v.is_nil()` | `type(v)`; whether it's nil |
 | `lua::nil()` | nil, to pass or return |
 
-Volt values going to Lua are integers, `f64`, `f32`, `bool`, `str`, `std::string` and
-`lua::value`. A `lua::value` holds a reference in Lua's registry: copying it adds one and deleting
-it drops it. Every call that can fail returns `lua_error!T`, and a Lua error becomes
-`lua_error::ERROR` with its message.
+Volt values going to Lua are integers, `f64`, `f32`, `bool`, `str`, `std::string` and `lua::value`.
+A `lua::value` holds a reference in Lua's registry: copying it adds one and deleting it drops it.
+Every call that can fail returns `lua_error!T`, and a Lua error becomes `lua_error::ERROR` with its
+message.
 
 ## Volt functions in Lua
 
 A registered function is `extern "C" fn(L: void*) -> i32`. `lua::args_of(L)` reads its arguments
 (`len()`, `integer(i)`, `number(i)` and `text(i)`, null when the argument isn't one; `get(i)` as a
 value) and `ret(x)` pushes a result; the function returns how many it pushed. Raising a Lua error
-from Volt would skip Volt's deletes, so return nil and a message instead, as Lua's own functions
-do:
+from Volt would skip Volt's deletes, so return nil and a message instead, as Lua's own functions do:
 
 ```volt ignore
 a.ret(lua::nil());
@@ -87,8 +86,8 @@ return 2;
 ## Lua calls Volt
 
 A Volt library that lists `lua` among its bindings gets the C source of a Lua module, which
-`bolt build` compiles to `target/debug/bindings/lua/NAME.so` when Lua's headers are installed
-(Lua 5.4 or later).
+`bolt build` compiles to `target/debug/bindings/lua/NAME.so` when Lua's headers are installed (Lua
+5.4 or later).
 
 The examples here use `greet`, the library every client in
 [examples/interop/calls-volt](https://github.com/ChaseSunstrom/volt/tree/main/examples/interop/calls-volt)
@@ -120,44 +119,45 @@ do
 end
 ```
 
-Structs are tables with their fields; what Volt changes in one passed by reference comes back
-into the table, and so do the elements of a slice (a sequence). A number by reference (`n: i32*`,
-`x: f64&`) is a table of one, `{ 7 }`, and what Volt writes comes back into it; any other pointer
-is a light userdata from another call, or `nil`. An enum is a table of its values,
-an error set a table of its names, and an error is raised as a table with its `name` and `code`.
-Integers that don't fit the parameter's type raise an error, as do wrong types. A callback is any
-function (or anything with `__call`, such as a closure Volt gave back). An export struct is a
-userdata with `close()`, `<close>` and `__gc`.
+Structs are tables with their fields; what Volt changes in one passed by reference comes back into
+the table, and so do the elements of a slice (a sequence). A number by reference (`n: i32*`,
+`x: f64&`) is a table of one, `{ 7 }`, and what Volt writes comes back into it; any other pointer is
+a light userdata from another call, or `nil`. An enum is a table of its values, an error set a table
+of its names, and an error is raised as a table with its `name` and `code`. Integers that don't fit
+the parameter's type raise an error, as do wrong types. A callback is any function (or anything with
+`__call`, such as a closure Volt gave back). An export struct is a userdata with `close()`,
+`<close>` and `__gc`.
 
 ### Every shape
 
 Lua takes [every shape](/volt/interop/other-languages/#every-shape):
+
 - **Owned values as parameters.** A `std::string` parameter takes a string (Volt copies it); an
-  export struct by value takes its userdata, which is closed once Volt has it. A call can't give
-  one handle twice (or lend and give it), nor give one Volt only lent to Lua, and one lent to a
-  call that hasn't returned can't be closed or given away (by its callback) until it does.
+  export struct by value takes its userdata, which is closed once Volt has it. A call can't give one
+  handle twice (or lend and give it), nor give one Volt only lent to Lua, and one lent to a call
+  that hasn't returned can't be closed or given away (by its callback) until it does.
 - **Traits.** Any table or userdata with the trait's methods can be lent (`s: shape&`) or given
-  (`s: shape`: Volt calls its `close` method, when it has one, once it's done with it). A Volt
-  value of the trait is a userdata with the methods, `close()`, `<close>` and `__gc`.
+  (`s: shape`: Volt calls its `close` method, when it has one, once it's done with it). A Volt value
+  of the trait is a userdata with the methods, `close()`, `<close>` and `__gc`.
 - **Callbacks taking and giving text and handles.** A callback gets strings and userdata (one Volt
-  lends is closed when the callback returns) and gives them back; for an `E!T` callback it gives
-  the value, or `nil, err` for an error, `err` being one of the error set's names (or an error
-  raised from Volt).
-- **Closures given back** are userdata called like functions, with `close()`, `<close>` and
-  `__gc`.
-- **Lists and sequences of text and handles.** A `std::vec<T>` comes back as a sequence (strings,
-  or userdata the caller owns); a sequence goes in for `std::string[..]`, a slice of an export
-  struct and a `std::vec<T>` (giving its handles). An optional text or handle is the value or
-  `nil`; for nil elements, a sequence's `n` field (as `table.pack` gives) is its length.
+  lends is closed when the callback returns) and gives them back; for an `E!T` callback it gives the
+  value, or `nil, err` for an error, `err` being one of the error set's names (or an error raised
+  from Volt).
+- **Closures given back** are userdata called like functions, with `close()`, `<close>` and `__gc`.
+- **Lists and sequences of text and handles.** A `std::vec<T>` comes back as a sequence (strings, or
+  userdata the caller owns); a sequence goes in for `std::string[..]`, a slice of an export struct
+  and a `std::vec<T>` (giving its handles). An optional text or handle is the value or `nil`; for
+  nil elements, a sequence's `n` field (as `table.pack` gives) is its length.
 
 An error a callback or a method raises comes out of the Volt call: meanwhile Volt gets a stand-in
 (zeros, empty text, the error set's first error), and the calls into Lua after it are skipped. A
-callback that has to give a handle has nothing to stand in, so its error ends the program, as a
-Volt panic does.
+callback that has to give a handle has nothing to stand in, so its error ends the program, as a Volt
+panic does.
 
-For a library `shapes` with a trait `shape` (`area`, `name`, `grow`), `describe(s: shape&) ->
-std::string`, `make_square(side: f64) -> shape`, `owners(xs: account&[..]) ->
-std::vec<std::string>` and `try_twice(f: fn(i32) -> bank_error!i32, x: i32) -> bank_error!i32`:
+For a library `shapes` with a trait `shape` (`area`, `name`, `grow`),
+`describe(s: shape&) -> std::string`, `make_square(side: f64) -> shape`,
+`owners(xs: account&[..]) -> std::vec<std::string>` and
+`try_twice(f: fn(i32) -> bank_error!i32, x: i32) -> bank_error!i32`:
 
 ```lua
 local Circle = {}

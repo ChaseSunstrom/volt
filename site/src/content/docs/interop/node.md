@@ -12,6 +12,11 @@ for its types. Nothing in it is written for Volt, and the Volt code has no engin
 bolt reads the module's TypeScript declarations, strips the types with node, and writes Volt that
 runs the module in JavaScriptCore, embedded in the program. It starts the first time it's called.
 
+It needs JavaScriptCore from WebKitGTK (`pkg-config` finds `javascriptcoregtk-4.1`, or `$JSC_PKG`;
+Debian's `libjavascriptcoregtk-4.1-dev`), which the program links, so it's for Linux for now.
+TypeScript also needs node 22.13 or later (`$NODE`) to strip its types; nothing of Node.js is in the
+program.
+
 ```volt ignore
 use std::io;
 use { "geom.ts" } as geom;
@@ -55,18 +60,20 @@ val size: geom::Size = { w: 2.0, h: 3.0, tag: null };
 std::println("{} {} {}", b.get(), geom::later(21.0), geom::area(size));        // 2 42 6
 ```
 
-A thrown exception stops the program with its text, as a Volt panic does. A function needs its
-parameter types written, and its return type when it returns something. There's no event loop:
-an async function's promise must settle as the call returns (what it awaits already done, or a
-promise of its own), and one still pending stops the program (`never settled`); an async call from
-inside a callback JavaScript is running can't settle either. A struct passed in is moved like any
-value (`copy s` keeps it). A callback is freed when JavaScript collects the function holding it, so
-one it keeps until the program ends is never freed. Imports between modules (bundle them into one
-file first) and TypeScript that needs more than stripping (parameter properties, namespaces) are
-left out or refused, and what's left out is listed in a comment of the generated declarations
-(`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them). bolt needs node 23.2 or later (`$NODE`)
-to strip TypeScript, and JavaScriptCore from WebKitGTK (`javascriptcoregtk-4.1`, or `$JSC_PKG`):
-the program links it, nothing of Node.js.
+A thrown exception stops the program with its text, as a Volt panic does. A struct passed in is
+moved like any value (`copy s` keeps it). A callback is freed when JavaScript collects the function
+holding it, so one it keeps until the program ends is never freed.
+
+- **There's no event loop.** An async function's promise must settle as the call returns (what it
+  awaits already done, or a promise of its own), and one still pending stops the program
+  (`never settled`). An async call from inside a callback JavaScript is running can't settle either.
+- **Types have to be written**: a function's parameter types, and its return type when it returns
+  something.
+- **One file at a time**: imports between modules aren't followed (bundle them into one file first),
+  and TypeScript that needs more than stripping (parameter properties, namespaces) is refused.
+
+What's left out is listed in a comment of the generated declarations:
+`VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them.
 
 ## JavaScript calls Volt
 
@@ -103,9 +110,9 @@ console.log(c.name(), c.add(2));        // clicks 3
 c.close();                              // or `using c = ...`, or leave it to the garbage collector
 ```
 
-`bolt build` writes the addon and its loader to `target/debug/bindings`. The loader finds the
-addon in `$VOLT_NAME_NODE` (the package's name in capitals), else next to itself. TypeScript imports the same
-loader, typed by `NAME.d.ts`:
+`bolt build` writes the addon and its loader to `target/debug/bindings`. The loader finds the addon
+in `$VOLT_NAME_NODE` (the package's name in capitals), else next to itself. TypeScript imports the
+same loader, typed by `NAME.d.ts`:
 
 ```ts
 import { createRequire } from "node:module";
@@ -119,61 +126,63 @@ A Node project can also install a Volt library with `npm install`, which runs bo
 [pip install and npm install](/volt/interop/other-languages/#pip-install-and-npm-install).
 
 Here is how values convert:
+
 - Numbers and `bool` convert directly. A number that doesn't fit the parameter's type throws a
-  `RangeError`, and a fraction, NaN or infinity given for an integer throws a `TypeError`.
-  64-bit integers also take a `BigInt`. They come back as numbers, which are exact up to 2^53.
-- A struct is a plain object. Passed as `T&` or `T*` (`null` for a null `T*`), what Volt changes
-  in it comes back to the object. Its fields can be text (a string, kept until the call is back),
-  arrays (an array of exactly their length), structs, and pointers (an External from another
-  call, or `null`).
+  `RangeError`, and a fraction, NaN or infinity given for an integer throws a `TypeError`. 64-bit
+  integers also take a `BigInt`. They come back as numbers, which are exact up to 2^53.
+- A struct is a plain object. Passed as `T&` or `T*` (`null` for a null `T*`), what Volt changes in
+  it comes back to the object. Its fields can be text (a string, kept until the call is back),
+  arrays (an array of exactly their length), structs, and pointers (an External from another call,
+  or `null`).
 - A pointer a function returns is an External too, or `null`; TypeScript types both `unknown`.
-- An enum is its number, and the module has an object of its values (for `enum color { RED,
-  GREEN }`, `greet.color.GREEN` is `1`).
+- An enum is its number, and the module has an object of its values (for
+  `enum color { RED, GREEN }`, `greet.color.GREEN` is `1`).
 - An `E!T` parameter takes the value, or the `Error` `voltError(name)` makes for one of its errors.
 - A slice is an array, and what Volt writes into its elements comes back too.
 - An optional is the value or `null`.
-- A callback is any function. It's called during the call it was passed to. A struct Volt lends
-  it by pointer is an object (`null` for a null `T*`), and what the callback changes in it goes
-  back to Volt.
+- A callback is any function. It's called during the call it was passed to. A struct Volt lends it
+  by pointer is an object (`null` for a null `T*`), and what the callback changes in it goes back to
+  Volt.
 - `str` and owned text are strings.
-- An error is thrown as an `Error` whose `code` is the error's name (and `errno` its number), and
-  an error set is an object of its names (for `error math_error { NEGATIVE }`,
+- An error is thrown as an `Error` whose `code` is the error's name (and `errno` its number), and an
+  error set is an object of its names (for `error math_error { NEGATIVE }`,
   `greet.math_error.NEGATIVE` is `"NEGATIVE"`).
 - Each class checks that its methods get an instance of it.
 
 ### Every shape
 
 JavaScript takes [every shape](/volt/interop/other-languages/#every-shape):
+
 - **Numbers by reference.** A `n: i32*` or `x: f64&` parameter takes an array of one, `[7]`, and
   what Volt writes comes back into it (`null` is a null `i32*`); TypeScript has it as `[number]`
   (`[number] | null | undefined` for a `T*`).
 - **Owned values as parameters.** A `std::string` parameter takes a string (Volt copies it). An
   export struct by value takes its instance, which gives its handle up (closing it after does
   nothing). A call checks every instance it's given first (open, owned, each once), so one that
-  throws gives nothing up. An instance lent to a call that hasn't returned yet (a callback can
-  reach it) can't be closed or given away until it does.
-- **Traits.** A Volt trait is any object with its methods, lent (`s: shape&`) or given (`s:
-  shape`). When Volt is done with one it was given, it calls the object's `[Symbol.dispose]()` or
-  `close()`, if it has one. A Volt value of the trait comes back as a `volt_shape`, with the
-  methods, `close()` and `Symbol.dispose`.
-- **Callbacks taking and giving text and handles.** A function gets strings and instances, and
-  gives them back. An instance Volt lends is let go of when the callback returns. A callback for
-  `E!T` throws `voltError(name)` to give Volt that error. Anything else it throws is thrown by the
-  call once Volt is back, and Volt gets a stand-in meanwhile: the error set's first error, empty
-  text, or zero. A callback that has to give a handle has no stand-in, so a throw there stops the
-  program, as a Volt panic does. Callbacks run on the thread that made the call.
+  throws gives nothing up. An instance lent to a call that hasn't returned yet (a callback can reach
+  it) can't be closed or given away until it does.
+- **Traits.** A Volt trait is any object with its methods, lent (`s: shape&`) or given (`s: shape`).
+  When Volt is done with one it was given, it calls the object's `[Symbol.dispose]()` or `close()`,
+  if it has one. A Volt value of the trait comes back as a `volt_shape`, with the methods, `close()`
+  and `Symbol.dispose`.
+- **Callbacks taking and giving text and handles.** A function gets strings and instances, and gives
+  them back. An instance Volt lends is let go of when the callback returns. A callback for `E!T`
+  throws `voltError(name)` to give Volt that error. Anything else it throws is thrown by the call
+  once Volt is back, and Volt gets a stand-in meanwhile: the error set's first error, empty text, or
+  zero. A callback that has to give a handle has no stand-in, so a throw there stops the program, as
+  a Volt panic does. Callbacks run on the thread that made the call.
 - **Closures given back** are functions with `close()` and `Symbol.dispose` (TypeScript's
   `VoltFunction<F>`). One that isn't closed is freed when it's collected.
-- **Worker threads.** Each `worker_threads` Worker that loads the addon gets its own classes, so
-  the main thread and the workers all make and take instances; an instance stays in the thread
-  that made it.
+- **Worker threads.** Each `worker_threads` Worker that loads the addon gets its own classes, so the
+  main thread and the workers all make and take instances; an instance stays in the thread that made
+  it.
 - **Lists, and arrays of text and handles.** A `std::vec<T>` comes back as an array: strings, or
   instances the caller owns. Arrays go in for lists, for `std::string[..]` and for slices of
   handles. An optional text or handle is the value or `null`.
 
-For a library `shapes` with a trait `shape` (`area`, `name`, `grow`), `describe(s: shape&) ->
-std::string`, `make_square(side: f64) -> shape`, `doubler() -> fn(i32) -> i32` and `owners(xs:
-account&[..]) -> std::vec<std::string>`:
+For a library `shapes` with a trait `shape` (`area`, `name`, `grow`),
+`describe(s: shape&) -> std::string`, `make_square(side: f64) -> shape`,
+`doubler() -> fn(i32) -> i32` and `owners(xs: account&[..]) -> std::vec<std::string>`:
 
 ```js
 const circle = {
@@ -230,10 +239,10 @@ export fn napi_register_module_v1(env: void*, exports: void*) -> void* {
 }
 ```
 
-`bolt build` makes `target/debug/libaddon.so` (`libaddon.dylib` on macOS, `addon.dll` on
-Windows); Node loads an addon from a `.node` file, so copy it
-to `addon.node` and `require("./addon.node")`. The package's build file finds Node's headers next to
-the `node` on your `PATH` (or in `/usr/include/node` or `/usr/local/include/node`).
+`bolt build` makes `target/debug/libaddon.so` (`libaddon.dylib` on macOS, `addon.dll` on Windows);
+Node loads an addon from a `.node` file, so copy it to `addon.node` and `require("./addon.node")`.
+The package's build file finds Node's headers next to the `node` on your `PATH` (or in
+`/usr/include/node` or `/usr/local/include/node`).
 
 | | |
 | --- | --- |
