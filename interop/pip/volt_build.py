@@ -14,14 +14,15 @@ the project and name it in pyproject.toml,
 next to a bolt.toml whose [lib] has kind "shared" and bindings "python" (and "pyi" for types).
 It needs Python 3.11 or later (tomllib).
 The wheel holds package NAME (the Volt package's name): the bindings as its __init__.py, the
-library they load (libNAME.so, libNAME.dylib, NAME.dll) beside them. bolt comes from $BOLT, else the PATH; it finds voltc
-as it always does ($VOLTC, next to bolt, the PATH).
+library they load (libNAME.so, libNAME.dylib, NAME.dll) beside them. bolt comes from $BOLT, else
+the PATH; it finds voltc as it always does ($VOLTC, next to bolt, the PATH).
 """
 
 import base64
 import hashlib
 import io
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -76,7 +77,17 @@ def _metadata(project):
 
 def _tag():
     """py3-none-<platform>: the module is ctypes over a native library, for any CPython"""
-    return "py3-none-" + re.sub(r"[-.]", "_", sysconfig.get_platform())
+    name = sysconfig.get_platform()
+    if name.startswith("macosx-"):
+        # bolt builds for this machine's processor, whatever the Python holds (python.org's is
+        # universal2); the first macOS on Apple's own is 11, from which on pip knows no minor ones
+        _, version, _ = name.split("-", 2)
+        machine = platform.machine()
+        major = int(version.split(".")[0])
+        if major >= 11 or machine == "arm64":
+            version = f"{max(major, 11)}.0"
+        name = f"macosx-{version}-{machine}"
+    return "py3-none-" + re.sub(r"[-.]", "_", name)
 
 
 def _bolt_build():
@@ -84,7 +95,7 @@ def _bolt_build():
     bolt = os.environ.get("BOLT") or shutil.which("bolt")
     if not bolt:
         raise RuntimeError("volt_build: bolt isn't on the PATH (or set $BOLT to it)")
-    r = subprocess.run([bolt, "build", "--release"], capture_output=True, text=True)
+    r = subprocess.run([bolt, "build", "--release"], capture_output=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise RuntimeError(f"volt_build: bolt build failed:\n{r.stderr}")
     return os.path.join("target", "release")

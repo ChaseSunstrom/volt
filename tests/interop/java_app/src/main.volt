@@ -19,6 +19,9 @@ fn run(vm: java::vm&) -> java::java_error!void {
     val more = try sb.call_object("append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;", "built ");
     val again = try more.call_object("append", "(I)Ljava/lang/StringBuilder;", 42);
     std::println("{}", try again.to_string());
+    // characters past U+FFFF, and a zero, both ways
+    val face = try vm.string("a😀b\0c");
+    std::println("text {} {}", try face.call_int("length", "()I"), (try face.to_string()).as_str() == "a😀b\0c");
     val bad = counter.call_static_int("divide", "(II)I", 1, 0);
     if (bad.err) {
         std::println("caught {}", bad.err);

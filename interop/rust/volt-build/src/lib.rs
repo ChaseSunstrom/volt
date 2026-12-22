@@ -10,9 +10,10 @@
 //! include!(concat!(env!("OUT_DIR"), "/mathlib.rs")); // pub mod mathlib
 //! ```
 //!
-//! `build` runs `voltc lib NAME --static` and `voltc bindings NAME --lang rust` into OUT_DIR and
-//! tells Cargo to link the library. voltc comes from `$VOLTC`, else the PATH; std from `$VOLT_STD`,
-//! else voltc's own.
+//! `build` runs `voltc lib NAME --static` (with `--release` for a release profile) and `voltc
+//! bindings NAME --lang rust` into OUT_DIR and tells Cargo to link the library. voltc comes from
+//! `$VOLTC`, else the PATH; std from `$VOLT_STD`, else voltc's own. voltc builds for the machine it
+//! runs on, so a crate built for another system or processor is an error.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,14 +45,25 @@ impl Package {
     /// what build does, as a Result
     pub fn try_build(&self) -> Result<(), String> {
         let out = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| "OUT_DIR isn't set: run this from a build script".to_string())?);
+        let cfg = |k: &str| std::env::var(format!("CARGO_CFG_TARGET_{k}")).unwrap_or_default();
+        for (target, here) in [(cfg("OS"), std::env::consts::OS), (cfg("ARCH"), std::env::consts::ARCH)] {
+            if !target.is_empty() && target != here {
+                return Err(format!("voltc builds a library for this machine ({here}), and the crate is being built for {target}"));
+            }
+        }
         let voltc = std::env::var("VOLTC").unwrap_or_else(|_| "voltc".into());
-        let dir = std::fs::canonicalize(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        // (not canonicalize: its \\?\ paths on Windows take no / after them, which voltc joins with)
+        let dir = std::path::absolute(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        if !dir.is_dir() {
+            return Err(format!("{}: there's no such directory", dir.display()));
+        }
         let pkg = format!("{}={}", self.name, dir.display());
         let mut common: Vec<String> = vec!["--pkg".into(), pkg];
         if let Some(s) = self.std.clone().or_else(|| std::env::var("VOLT_STD").ok().map(PathBuf::from)) {
             common.extend(["--std".into(), s.display().to_string()]);
         }
-        let lib = out.join(format!("lib{}.a", self.name));
+        // (the name MSVC's linker knows a static library by, and everyone else's)
+        let lib = out.join(if cfg("ENV") == "msvc" { format!("{}.lib", self.name) } else { format!("lib{}.a", self.name) });
         let raw = out.join(format!("{}_bindings.rs", self.name));
         let run = |args: Vec<String>| -> Result<(), String> {
             let o = Command::new(&voltc).args(&args).output().map_err(|e| format!("can't run {voltc} (set $VOLTC to it): {e}"))?;
@@ -63,6 +75,9 @@ impl Package {
         let mut a = vec!["lib".to_string(), self.name.clone()];
         a.extend(common.iter().cloned());
         a.extend(["--static".into(), "-o".into(), lib.display().to_string()]);
+        if std::env::var("PROFILE").is_ok_and(|p| p == "release") {
+            a.push("--release".into());
+        }
         run(a)?;
         let mut a = vec!["bindings".to_string(), self.name.clone()];
         a.extend(common.iter().cloned());
@@ -79,9 +94,11 @@ impl Package {
         std::fs::write(out.join(format!("{}.rs", self.name)), m).map_err(|e| e.to_string())?;
         println!("cargo:rustc-link-search=native={}", out.display());
         println!("cargo:rustc-link-lib=static={}", self.name);
-        // the runtime's threads and math (libpthread before glibc 2.34)
-        println!("cargo:rustc-link-lib=m");
-        println!("cargo:rustc-link-lib=pthread");
+        // the runtime's threads and math (libpthread before glibc 2.34; Windows has neither apart)
+        if std::env::var_os("CARGO_CFG_UNIX").is_some() {
+            println!("cargo:rustc-link-lib=m");
+            println!("cargo:rustc-link-lib=pthread");
+        }
         println!("cargo:rerun-if-changed={}", dir.display());
         println!("cargo:rerun-if-env-changed=VOLTC");
         println!("cargo:rerun-if-env-changed=VOLT_STD");
