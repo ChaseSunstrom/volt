@@ -953,8 +953,21 @@ attach fn field_default(this: checker&, sid: u32, f: field_info&, span: span) ->
     // a type made by its static new(): the field is its own business, so say how to make one
     val t = this.t.intern(tyk::STRUCT(sid));
     for (d&) in this.named(&this.attached, "new").items() {
-        if (this.cpp_dyn_fits(*d, null, t)) {
-            return with_help(move e, fmt("make one with {}::new()", this.ty_name(t)));
+        val gps = this.fn_generics(*d);
+        var its_own = false; // (not std's T::new(value), which boxes a value of any type)
+        match (this.recv_of(*d)) {
+            .STATIC(pat) => { its_own = pat != null && !bare_generic(pat ?? continue, gps); },
+            default => {},
+        }
+        if (its_own && this.cpp_dyn_fits(*d, null, t)) {
+            var args = "";
+            val fd = this.fn_decl_of(*d) ?? continue;
+            for (p&) in fd.params.items() {
+                if (p.name != "this" && p.fallback == null) {
+                    args = "...";
+                }
+            }
+            return with_help(move e, fmt2("make one with {}::new({})", this.ty_name(t), S(args)));
         }
     }
     return e;
