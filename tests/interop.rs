@@ -4084,7 +4084,7 @@ fn dotnet_missing_assembly() {
     }
     let o = volt(&["check"], &[("VOLT_SHOW_IMPORT", "1")]);
     let shown = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    // (Mill, whose base is there, is "a type": .NET doesn't say which it couldn't load)
+    // (Mill, whose base isn't there, is "a type": .NET doesn't say which it couldn't load)
     for name in ["Cart.Wheel", "Cart.Fit", "Cart.Spare", "a type", "Tools.Make"] {
         assert!(shown.lines().any(|l| l.contains(name) && l.contains("Parts")), "{name} is left out, naming the assembly:\n{shown}");
     }
