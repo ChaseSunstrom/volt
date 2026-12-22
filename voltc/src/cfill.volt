@@ -199,6 +199,12 @@ attach fn cx_ctype(this: checker&, t: clang::CXType, d: cdecls&, depth: u32) -> 
         if (tag.len() == 0 || clang::clang_Cursor_isAnonymous(decl) != 0) {
             return null;
         }
+        // (one with no tag goes by its typedef's name: typedef struct { ... } point_t)
+        val tn = this.intern(type_spelling(clang::clang_getCursorType(decl)));
+        val own = d.typedefs.get(tn);
+        if (own != null && nameless(own ?? return null)) {
+            return ctype::NAMED(tn);
+        }
         if (k == clang::CXType_Enum) {
             return ctype::ENUM(this.intern(move tag));
         }
@@ -223,6 +229,15 @@ attach fn cx_ctype(this: checker&, t: clang::CXType, d: cdecls&, depth: u32) -> 
         return ctype::PRIM(ss[at]);
     }
     return ctype::PRIM(us[at]);
+}
+
+// is t a struct, union or enum with no tag (the parser made one up)?
+fn nameless(t: ctype&) -> bool {
+    match (*t) {
+        .STRUCT(tag) => { return tag.len > 0 && tag[0] == '#'; },
+        .ENUM(tag) => { return tag.len > 0 && tag[0] == '#'; },
+        default => { return false; },
+    }
 }
 
 // is there a type in t the import's parser couldn't read?

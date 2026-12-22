@@ -1870,6 +1870,11 @@ attach fn params(this: cparser&, variadic: bool&) -> std::vec<cparam>? {
     return out;
 }
 
+// is a struct's or enum's tag a name C programs write (not made up, nor the C library's own)?
+fn public_tag(tag: str) -> bool {
+    return tag.len > 0 && tag[0] != '#' && tag[0] != '_';
+}
+
 // one top-level declaration (the tokens up to its `;`, or up to a function body)
 attach fn top(this: cparser&) -> void {
     val first = this.peek_id() ?? "";
@@ -1934,14 +1939,20 @@ attach fn top(this: cparser&) -> void {
             this.kr_params(&dc);
         }
         if (is_typedef) {
-            // (through the typedefs it's written with: glibc's typedef __sigset_t sigset_t)
+            // (through the typedefs it's written with, glibc's typedef __sigset_t sigset_t, unless the
+            // tag's a name of its own: union sigval is sigval, whatever its __sigval_t is called)
+            var direct = true;
+            match (dc.ty) {
+                .NAMED(n) => { direct = false; },
+                default => {},
+            }
             match (*(this.d.chase(&dc.ty) ?? &dc.ty)) {
                 .STRUCT(tag) => {
                     // the struct's Volt name: its first public typedef (FILE, not __FILE)
                     val e = this.d.typedef_of.get(tag);
                     if (e == null) {
                         this.d.typedef_of.put(tag, name);
-                    } else if (starts_with(*e, "__") && !starts_with(name, "__")) {
+                    } else if (starts_with(*e, "__") && !starts_with(name, "__") && (direct || !public_tag(tag))) {
                         *e = name;
                     }
                 },
@@ -1949,7 +1960,7 @@ attach fn top(this: cparser&) -> void {
                     val e = this.d.enum_typedef_of.get(tag);
                     if (e == null) {
                         this.d.enum_typedef_of.put(tag, name);
-                    } else if (starts_with(*e, "__") && !starts_with(name, "__")) {
+                    } else if (starts_with(*e, "__") && !starts_with(name, "__") && (direct || !public_tag(tag))) {
                         *e = name;
                     }
                 },
