@@ -104,7 +104,6 @@ fn is_type_body(t: ty&) -> bool {
     }
 }
 
-// the generic bound to name in an env (innermost first)
 // a generic value parameter's declared type (<N: usize>'s usize): its one bound
 fn param_ty(gp: gparam&) -> ty* {
     if (gp.bounds.len == 1) {
@@ -126,6 +125,7 @@ attach fn env_generic_ty(this: checker&, e: u32, name: str) -> ty* {
     return null;
 }
 
+// the generic bound to name in an env (innermost first)
 attach fn env_generic(this: checker&, e: u32, name: str) -> gval? {
     val gs = &this.env_at(e).generics;
     var i = gs.len;
@@ -136,6 +136,16 @@ attach fn env_generic(this: checker&, e: u32, name: str) -> gval? {
         }
     }
     return null;
+}
+
+// is name a generic param of env e's decl with nothing bound to it yet?
+attach fn env_unbound(this: checker&, e: u32, name: str) -> bool {
+    for (n) in this.env_at(e).unbound.items() {
+        if (n == name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // A named type: a generic param, a primitive, a comptime type constant, or a struct, enum or
@@ -165,6 +175,9 @@ attach fn resolve_type_path(this: checker&, p: path&, e: u32) -> compile_error!u
                 },
                 default => { return fail(p.span, fmt("'{}' is a value, not a type", S(name))); },
             }
+        }
+        if (this.env_unbound(e, name)) {
+            return fails(p.span, "nothing is bound to this parameter yet");
         }
         val prim = primitive(name);
         if (prim) {
@@ -797,6 +810,9 @@ attach fn const_int_simple(this: checker&, e: expr&, env: u32) -> compile_error!
                         .INT(v) => { return v; },
                         default => {},
                     }
+                }
+                if (this.env_unbound(env, name)) {
+                    return fails(e.span, "nothing is bound to this parameter yet");
                 }
                 val f = this.lookup(this.env_at(env).ns, name);
                 if (f) {

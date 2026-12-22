@@ -46,6 +46,7 @@ struct env {
     ns: u32;
     generics: std::vec<gbind> = {};
     probe: bool = false; // only asking whether a type resolves (resolve_partial): its errors are dropped
+    unbound: std::vec<str> = {}; // params with nothing bound yet: names of no type or value, not a program's own T
 }
 
 // a resolved struct field; fallback is its initializer from the declaration, for literals that

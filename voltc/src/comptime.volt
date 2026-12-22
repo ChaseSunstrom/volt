@@ -661,6 +661,9 @@ attach fn ct_path(this: checker&, p: path&, want: u32?, span: span) -> compile_e
                 return this.gval_cval(&gs.at(i).g);
             }
         }
+        if (this.env_unbound(e, name)) {
+            return fails(span, "nothing is bound to this parameter yet");
+        }
         if (this.ct.len == 1 && this.lookup_local(name) != null) {
             return fail(span, fmt("'{}' is a runtime variable, so its value isn't known at compile time", S(name)));
         }

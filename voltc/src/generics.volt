@@ -367,13 +367,16 @@ attach fn fn_gval(this: checker&, x: expr&, t: u32, e: u32) -> compile_error!gva
     }
 }
 
-// an env with the params bound so far (unbound ones are left out)
+// an env with the params bound so far (the others name nothing: a program's own struct T, or a val N,
+// isn't what an unbound T or N of std's stands for)
 attach fn partial_env(this: checker&, ns: u32, gps: std::vec<gparam>&, binds: std::vec<gval?>&) -> u32 {
     var e: env = { ns: ns };
     for (i) in 0..gps.len {
         val b = *binds.at(i);
         if (b) {
             put(&e.generics, { name: gps.at(i).name, g: b, ty: param_ty(gps.at(i)) });
+        } else {
+            put(&e.unbound, gps.at(i).name);
         }
     }
     return this.new_env(move e);
