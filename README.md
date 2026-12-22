@@ -153,9 +153,10 @@ then through LLVM, and runs the golden suite on both backends. See
 ## Status
 
 Volt is young: the language, std and tools still change, and there's no package registry (bolt uses
-paths and git). It runs on Linux, macOS and Windows, on x86-64 and arm64, and CI runs the whole test
-suite on all six. The LLVM backend is the default on all of them; `--backend c` builds through C. std
-has code for FreeBSD too, which the tests compile but don't run.
+paths and git). It runs on Linux, macOS and Windows, on x86-64 and arm64, and CI runs the tests on all
+six, except those that need another language the machine doesn't have. The LLVM backend is the default
+on all of them; `--backend c` builds through C. std has code for FreeBSD too, which the tests compile
+but don't run.
 
 ## License
 
