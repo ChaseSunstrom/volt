@@ -687,6 +687,10 @@ attach fn ct_path(this: checker&, p: path&, want: u32?, span: span) -> compile_e
                         if (g.mutable && !g.is_comptime) {
                             return fail(span, fmt("'{}' is a runtime var; its value isn't known at compile time", S(p.last())));
                         }
+                        val get = g.c_get;
+                        if (get) {
+                            return fail(span, fmt("the C macro {} is read when the program runs; its value isn't known at compile time", S(p.last())));
+                        }
                         if (g.init == null) {
                             return fails(span, "this global has no value");
                         }

@@ -3250,3 +3250,25 @@ fn libraries_link_after_archives() {
         assert_eq!(ok(Command::new(&exe).output().unwrap(), &format!("{name}'s program")), "42\n");
     }
 }
+
+#[test]
+fn c_libs() {
+    // C libraries as installed: SQLite's queries and callbacks, zlib's round trip through a macro
+    // that calls its function, libcurl's varargs; one that isn't installed is skipped
+    let e = Env::new("c-libs");
+    let libs = [
+        ("sqlite3.h", "libs/sqlite3.volt", "-lsqlite3", "true\ntrue\ntrue\nname=ann n=1\nname=bo n=11\n2 rows\n12 6 bo\ntrue\n"),
+        ("zlib.h", "libs/zlib.volt", "-lz", "true\ntrue\ntrue 39\ntrue\nvolt volt volt volt volt volt volt volt true\ntrue\n"),
+        ("curl/curl.h", "libs/curl.volt", "-lcurl", "true\ntrue\ntrue\ntrue Unsupported protocol\nexample.com\n"),
+    ];
+    for (header, file, lib, want) in libs {
+        // (Debian keeps curl's in its target's directory)
+        if !installed(header) && !installed(&format!("{}-linux-gnu/{header}", std::env::consts::ARCH)) {
+            eprintln!("skipped {file}: {header} isn't installed");
+            continue;
+        }
+        for backend in ["c", "llvm"] {
+            assert_eq!(ok(e.voltc(&["run", file, "--backend", backend, "--cc", lib]), file), want, "{file} ({backend})");
+        }
+    }
+}

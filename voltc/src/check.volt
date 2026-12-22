@@ -535,6 +535,7 @@ struct checker {
     ct_declared: std::map<str, u32> = {}; // fns comptime fns declared, by where and what they saw
     frames: std::vec<fn_frame> = {}; // async fn instance -> frame fields
     c_includes: std::vec<str> = {};
+    c_first: str = ""; // what Volt's C says before its first #include, for the C imports' headers
     c_imports: std::map<str, u32> = {}; // an imported C symbol shared by every import of it
     aliases: std::map<u32, u32> = {}; // an alias decl's type, once resolved
     alias_resolving: idset = {};       // aliases being resolved (one that reaches itself is an error)
