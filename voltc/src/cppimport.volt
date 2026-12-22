@@ -124,6 +124,7 @@ struct cpp_gen {
     variants: std::map<str, str> = {};
     pending: std::vec<std::string> = {};
     inst_src: std::string = {};   // the headers and clang's arguments, for the probes (once probe_head
+    inst_files: std::string = {}; // the files they came to (read_files)
     inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
     head_asked: bool = false;
     inst_opts: u32 = 260;         // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse
@@ -8654,6 +8655,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     g.library_roots(headers, &tu);
     g.inst_src = copy src;
     g.inst_args = copy args;
+    g.inst_files = tu.read_files();
     g.scan(tu.root(), "");
     if (!g.probe(&tu, main.as_str(), base.as_str(), &args)) {
         return fails(span, "libclang couldn't reparse these C++ headers for its probe");
@@ -9082,7 +9084,10 @@ attach fn probe_head(this: cpp_gen&) -> void {
     var args = copy this.inst_args;
     put(&args, "-Xclang");
     put(&args, "-fmodules-validate-system-headers");
+    // (with the files the headers are now: one added since, earlier on the path or where a
+    // __has_include looks, isn't one clang finds out of date)
     var key = copy text;
+    key.append(this.inst_files.as_str());
     for (v&) in libclang_view(true).items() {
         key.append(v.as_str());
         key.push(' ');

@@ -626,6 +626,22 @@ attach fn included_files(this: clang_tu&) -> std::vec<std::string> {
     return out;
 }
 
+// the visitor behind read_files: a line for each file into the string `data` points to
+extern "C" fn volt_clang_read_file(f: clang::CXFile, stack: clang::CXSourceLocation*, n: u32, data: void*) -> void {
+    val out = @cast<std::string*>(data);
+    out->append(cx_str(clang::clang_getFileName(f)).as_str());
+    out->push('\n');
+}
+
+// every file the translation unit read, however deep, a line each
+attach fn read_files(this: clang_tu&) -> std::string {
+    var out: std::string = {};
+    if (this.tu != null) {
+        clang::clang_getInclusions(this.tu, volt_clang_read_file, @cast<void*>(&out));
+    }
+    return copy out;
+}
+
 struct user_files {
     tu: clang::CXTranslationUnitImpl*;
     names: std::vec<std::string> = {};

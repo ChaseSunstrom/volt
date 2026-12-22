@@ -3802,6 +3802,33 @@ fn cpp_cache_emptied() {
 }
 
 #[test]
+fn cpp_header_added() {
+    // a header that's there now, where a __has_include looks or earlier on the path, is read: the
+    // precompiled headers of the run before were taken as they were
+    let e = Env::new("cpp-header-added");
+    let dir = |d: &str| {
+        let d = e.dir.join(d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let (first, second) = (dir("first"), dir("second"));
+    std::fs::write(second.join("lib.hpp"), "#pragma once\n#if __has_include(\"user_cfg.hpp\")\n#include \"user_cfg.hpp\"\n#else\n#include <cfg.hpp>\n#endif\ntemplate <class A> auto scaled(A a) { return (SCALE_T)(a * 1.5); }\n").unwrap();
+    std::fs::write(second.join("cfg.hpp"), "#define SCALE_T int\n").unwrap();
+    std::fs::write(e.dir.join("added.volt"), "use std::io;\nuse { \"lib.hpp\" } as l;\n\nfn main() -> void {\n    std::println(\"{}\", l::scaled(3.0));\n}\n").unwrap();
+    let run = || {
+        let out = Command::new(&e.voltc).args(["run", "added.volt", "--std"]).arg(Path::new(ROOT).join("std"))
+            .arg("--cc").arg(format!("-I{}", first.display())).arg("--cc").arg(format!("-I{}", second.display()))
+            .current_dir(&e.dir).env("VOLT_CACHE", e.dir.join("cache")).output().unwrap();
+        ok(out, "voltc run added.volt")
+    };
+    assert_eq!(run(), "4\n");
+    std::fs::write(first.join("cfg.hpp"), "#define SCALE_T double\n").unwrap();
+    assert_eq!(run(), "4.5\n", "a file earlier on the path");
+    std::fs::write(first.join("user_cfg.hpp"), "#define SCALE_T long\n").unwrap();
+    assert_eq!(run(), "4\n", "a file a __has_include finds");
+}
+
+#[test]
 fn cpp_template_layout() {
     // each field of an instance is what C++ has there, a class template with more to its layout than
     // its fields held by handle: laid out by them alone, its fields were read from the wrong places
