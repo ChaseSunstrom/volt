@@ -468,25 +468,34 @@ fn std_compiles_for_other_systems() {
         };
         undefined.iter().filter(missing).cloned().collect()
     };
-    // Mach-O puts an underscore before every C name
-    let undefined = |os: &str, obj: &Path| -> Vec<String> {
+    // Mach-O puts an underscore before every C name. An archive's names come under its objects' (std.o:),
+    // and the runtime's (volt_rt.o:), which is this system's own, don't count
+    let undefined = |mach_o: bool, obj: &Path| -> Vec<String> {
         let nm = Command::new(common::llvm_tool("llvm-nm")).args(["-u", "-j"]).arg(obj).output().unwrap();
         assert!(nm.status.success(), "llvm-nm {}: {}", obj.display(), String::from_utf8_lossy(&nm.stderr));
-        String::from_utf8_lossy(&nm.stdout).lines().map(|l| if os == "macos" { l.strip_prefix('_').unwrap_or(l) } else { l }.to_string()).collect()
+        let mut runtime = false;
+        let mut names = Vec::new();
+        for l in String::from_utf8_lossy(&nm.stdout).lines() {
+            if let Some(member) = l.strip_suffix(':') {
+                runtime = member.contains("volt_rt.");
+            } else if !runtime && !l.is_empty() {
+                names.push(if mach_o { l.strip_prefix('_').unwrap_or(l) } else { l }.to_string());
+            }
+        }
+        names
     };
     for (os, arch, target) in targets {
+        // (the library's object is this system's, whatever std it's made of)
         let lib = dir.join(format!("libstd-{os}-{arch}.a"));
         let o = Command::new(common::voltc())
             .args(["lib", "std", "--std", "std", "--cfg", &format!("os={os}"), "--cfg", &format!("arch={arch}"), "-o"])
             .arg(&lib)
-            .env("VOLT_TRIPLE", target)
             .current_dir(root)
             .output()
             .unwrap();
         assert!(o.status.success(), "voltc lib std for {os}: {}", String::from_utf8_lossy(&o.stderr));
-        // (errno's is the runtime's, which is this system's own)
-        let names: Vec<String> = undefined("", &lib).into_iter().filter(|u| u != "__errno_location").collect();
-        assert!(names.iter().any(|u| u == "malloc"), "libstd for {os} names no malloc: {names:?}");
+        let names = undefined(cfg!(target_os = "macos"), &lib);
+        assert!(names.iter().any(|u| u == "fread"), "libstd for {os} names no fread: {names:?}");
         let bad = wrong(os, &names);
         assert!(bad.is_empty(), "a library of std for {os} calls C functions that system doesn't have: {bad:?}");
         for prog in programs {
@@ -502,7 +511,7 @@ fn std_compiles_for_other_systems() {
             let obj = dir.join(format!("{name}.o"));
             let cc = Command::new(common::llvm_tool("clang")).arg(format!("--target={target}")).args(["-ffreestanding", "-w", "-c", "-femit-all-decls"]).arg(&c).arg("-o").arg(&obj).output().unwrap();
             assert!(cc.status.success(), "std's {os} code in {prog} doesn't compile for {target}:\n{}", String::from_utf8_lossy(&cc.stderr));
-            let bad = wrong(os, &undefined(os, &obj));
+            let bad = wrong(os, &undefined(os == "macos", &obj));
             assert!(bad.is_empty(), "{prog} for {os} calls C functions that system doesn't have: {bad:?}");
         }
     }
