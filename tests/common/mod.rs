@@ -251,6 +251,12 @@ pub fn voltc() -> std::path::PathBuf {
 /// JAVA_TOOL_OPTIONS: ..."), which is compared
 const NOT_INHERITED: [&str; 6] = ["VOLT_STD", "VOLT_TRIPLE", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JDK_JAVAC_OPTIONS"];
 
+/// the C stage 0 made of voltc/src for this stage 1, which it leaves next to it
+#[allow(dead_code)]
+pub fn stage1_c(voltc: &std::path::Path) -> std::path::PathBuf {
+    voltc.with_extension("c")
+}
+
 fn build_stage1() -> Result<std::path::PathBuf, String> {
     use std::hash::{Hash, Hasher};
     use std::path::{Path, PathBuf};
@@ -284,9 +290,11 @@ fn build_stage1() -> Result<std::path::PathBuf, String> {
     let exe = tmp.join(format!("voltc-stage1-{:016x}{}", h.finish(), std::env::consts::EXE_SUFFIX));
     let lock = std::fs::File::create(tmp.join("voltc-stage1.lock")).unwrap();
     lock.lock().unwrap();
-    if exe.exists() {
+    if exe.exists() && stage1_c(&exe).exists() {
         // its time is when a run last took it, so the clean-up below leaves it to runs still going
-        let _ = std::fs::File::open(&exe).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        for f in [&exe, &stage1_c(&exe)] {
+            let _ = std::fs::File::open(f).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
     } else {
         // the stage 1s of other source states go, once no run has taken one for two hours
         for e in std::fs::read_dir(tmp).unwrap().flatten() {

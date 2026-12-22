@@ -525,6 +525,23 @@ fn stage0_links_export_fns() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// the C stage 0 makes of voltc/src compiles where C has no type for an f128 (macOS, Windows on arm64),
+/// which -DVOLT_SOFT_F128 gives everywhere: a mistake there is one on every system
+#[test]
+fn stage0_c_without_a_quad_type() {
+    let c = common::stage1_c(&common::voltc());
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let mut words = cc.split_whitespace();
+    let o = Command::new(words.next().unwrap())
+        .args(words)
+        .args(["-DVOLT_SOFT_F128", "-fsyntax-only", "-std=gnu11", "-w", "-Wno-error=incompatible-pointer-types", "-Wno-error=int-conversion"])
+        .args(common::llvm_cc_args().iter().filter(|a| a.starts_with("-I")))
+        .arg(&c)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{} with -DVOLT_SOFT_F128: {}", c.display(), String::from_utf8_lossy(&o.stderr).lines().map(|l| l.chars().take(300).collect::<String>() + "\n").collect::<String>());
+}
+
 /// the self-hosted compiler reproduces itself (stage2 == stage3) and stage2 passes the golden suite.
 /// LLVM is found through an llvm-config for a relocated copy of it, as on Debian and Ubuntu, so the
 /// build file's flags and the bootstrap tool's $BOLT_CC_ARGS are what make it link
