@@ -630,19 +630,48 @@ attach fn coerce(this: checker&, v: tval, to: u32, span: span) -> compile_error!
     return type_diff(fail(span, fmt2("expected {}, found {}", this.ty_name(to), this.ty_name(v.ty))));
 }
 
-// Make impure values temps (left to right) when more than one might have side effects, since C
-// leaves argument/operand order unspecified. Returns statements to run first.
+// Make values temps (left to right) where their order shows, since C leaves argument/operand order
+// unspecified: the ones with side effects when there are more than one, and when there are any, what
+// one before them reads that they might change. Returns statements to run first.
 attach fn seq_vals(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
+    var pre: std::vec<u32> = {};
     var impure: usize = 0;
-    for (v&) in vals.items() {
+    var last: usize = 0; // the last with effects
+    for (v&, i) in vals.items() {
         if (!v.pure && v.ty != VOID && v.ty != NEVER) {
             impure += 1;
+            last = i;
         }
     }
-    var pre: std::vec<u32> = {};
-    // (--backtrace: a call notes its site after its arguments, so one making a call goes first too)
-    if (impure < 2 && !(this.cx.traced && impure == 1)) {
+    if (impure == 0) {
         return pre;
+    }
+    var reads: std::vec<bool> = {};
+    // (--backtrace: a call notes its site after its arguments, so one making a call goes first too)
+    var all = impure > 1 || this.cx.traced;
+    for (v&, i) in vals.items() {
+        // (an owned value moves out of its place, which nothing else can change by then)
+        val r = v.pure && v.ty != VOID && v.ty != NEVER && this.reads_shared(v.c) && !(this.needs_drop(v.ty) catch true);
+        put(&reads, r);
+        all = all || (r && i > last);
+    }
+    for (v&, i) in vals.items() {
+        if (*reads.at(i) && i < last || all && !v.pure && v.ty != VOID && v.ty != NEVER) {
+            val t = this.tmp_local("s", v.ty);
+            put(&pre, this.ir.decl(t.id, v.c));
+            v.c = t.c; // (and as pure as it was: with what runs first, what's made of it has its effects)
+        }
+    }
+    return pre;
+}
+
+// the same for an operator's two sides, which it may take by reference: only when both have effects
+attach fn seq_sides(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
+    var pre: std::vec<u32> = {};
+    if (vals.at(0).pure || vals.at(1).pure) {
+        if (!this.cx.traced) {
+            return pre;
+        }
     }
     for (v&) in vals.items() {
         if (!v.pure && v.ty != VOID && v.ty != NEVER) {
@@ -653,6 +682,53 @@ attach fn seq_vals(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
         }
     }
     return pre;
+}
+
+// does value c read what a call could change: a global, what a pointer or reference points at, or a
+// local whose address is taken?
+attach fn reads_shared(this: checker&, c: u32) -> bool {
+    match (this.ir.at(c).kind) {
+        .LOCAL(l) => { return this.ir.at(c).taken; },
+        .GLOBAL(g) => { return this.ir.globals.at(g).mutable; },
+        .DEREF(p) => { return true; },
+        .VLOAD(p) => { return true; },
+        .INDEX(b, i) => {
+            match (*this.t.get(this.ir.at(b).ty)) {
+                .PTR(x) => { return true; },
+                default => {},
+            }
+        },
+        .ADDR(p) => { return this.place_reads(p); },
+        default => {},
+    }
+    var ks: std::vec<u32> = {};
+    this.ir.kids(c, &ks);
+    for (k&) in ks.items() {
+        if (this.reads_shared(*k)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the same for finding place p, without reading it
+attach fn place_reads(this: checker&, p: u32) -> bool {
+    match (this.ir.at(p).kind) {
+        .LOCAL(l) => { return false; },
+        .GLOBAL(g) => { return false; },
+        .FIELD(b, i) => { return this.place_reads(b); },
+        .DEREF(q) => { return this.reads_shared(q); },
+        .INDEX(b, i) => {
+            if (this.reads_shared(i)) {
+                return true;
+            }
+            match (*this.t.get(this.ir.at(b).ty)) {
+                .PTR(x) => { return this.reads_shared(b); },
+                default => { return this.place_reads(b); },
+            }
+        },
+        default => { return this.reads_shared(p); },
+    }
 }
 
 // ---------- expressions ----------

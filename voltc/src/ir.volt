@@ -88,6 +88,7 @@ enum ir_kind {
 struct ir_node {
     kind: ir_kind;
     ty: u32;
+    taken: bool = false; // a LOCAL whose address (or a part's) is taken: a call can change it
 }
 
 struct ir_local {
@@ -299,6 +300,18 @@ attach fn deref(this: ir_prog&, p: u32, t: u32) -> u32 {
 }
 
 attach fn addr(this: ir_prog&, place: u32, t: u32) -> u32 {
+    var root = place;
+    while (true) {
+        match (this.at(root).kind) {
+            .FIELD(b, i) => { root = b; },
+            .INDEX(b, i) => { root = b; },
+            .LOCAL(l) => {
+                this.at(root).taken = true;
+                break;
+            },
+            default => { break; },
+        }
+    }
     return this.node(ir_kind::ADDR(place), t);
 }
 

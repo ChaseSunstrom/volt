@@ -1058,6 +1058,12 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     var cur = l;
     cur.c = target;
     cur = this.c_enum_view(cur);
+    if (!r.pure && this.reads_shared(cur.c)) {
+        // it's read before r runs, which might change it
+        val t = this.tmp_local("s", cur.ty);
+        put(&pre, this.ir.decl(t.id, cur.c));
+        cur.c = t.c;
+    }
     var v = vnew(0, 0);
     val is_ptr = this.t.get(lty);
     var ptr_target = false;
@@ -1327,7 +1333,7 @@ attach fn op_pair(this: checker&, op: binop, a: tval, b: tval, ae: expr&, be: ex
     var pair: std::vec<tval> = {};
     put(&pair, a);
     put(&pair, b);
-    var pre = this.seq_vals(&pair);
+    var pre = this.seq_sides(&pair);
     var recv = *pair.at(0);
     var arg = *pair.at(1);
     var args: std::vec<expr> = {};
