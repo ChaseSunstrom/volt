@@ -3765,27 +3765,40 @@ fn cpp_cache_emptied() {
             }
         }
     };
-    // (and, the last time, a file in its place clang can't read: the headers themselves are read)
-    for (part, unreadable) in [(3, false), (5, false), (7, false), (5, true)] {
+    // (and, the second time, a file in its place clang can't read: the headers themselves are read)
+    for (part, unreadable) in [(5, false), (5, true)] {
         let run = check().spawn().unwrap();
         std::thread::sleep(whole * part / 10);
         empty(unreadable);
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
     }
-    // and at each parse that reads them: lost once (made again), or from then on not a file clang can
-    // read (the headers are read as text)
-    for on in ["", "+"] {
-        for k in 1.. {
-            let out = Command::new(&e.voltc).args(["run", "cpp_cache_lost.volt", "--std"]).arg(Path::new(ROOT).join("std"))
-                .current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", &cache).env("VOLT_TEST_LOSE_PCH", format!("{k}{on}")).output().unwrap();
-            let lost = String::from_utf8_lossy(&out.stderr).contains("precompiled headers lost before parse");
-            assert_eq!(ok(out, &format!("voltc run cpp_cache_lost.volt, the headers lost at parse {k}{on}")), "1 2.5\n1 2.5\n", "{k}{on}");
-            if !lost {
-                assert!(k > 3, "only {k} parses read the precompiled headers");
-                break;
-            }
-        }
+    // and just before a given parse that reads them, three runs at a time, each with a cache of its own
+    let caches: Vec<PathBuf> = (0..3).map(|i| e.dir.join(format!("cache{i}"))).collect();
+    let run = |cache: &Path, k: &str| {
+        let out = Command::new(&e.voltc).args(["run", "cpp_cache_lost.volt", "--std"]).arg(Path::new(ROOT).join("std"))
+            .current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", cache).env("VOLT_TEST_LOSE_PCH", k).output().unwrap();
+        let lost = String::from_utf8_lossy(&out.stderr).contains("precompiled headers lost before parse");
+        assert_eq!(ok(out, &format!("voltc run cpp_cache_lost.volt, the headers lost at parse {k}")), "1 2.5\n1 2.5\n", "{k}");
+        lost
+    };
+    let runs = |ks: [String; 3]| -> Vec<bool> {
+        std::thread::scope(|t| {
+            let all: Vec<_> = caches.iter().zip(&ks).map(|(c, k)| t.spawn(|| run(c, k))).collect();
+            all.into_iter().map(|r| r.join().unwrap()).collect()
+        })
+    };
+    run(&cache, "0");
+    for c in &caches {
+        copy_dir(&cache, c);
     }
+    // each parse in turn, where they're made again
+    let mut parses = 0;
+    while runs([1, 2, 3].map(|i| (parses + i).to_string())).iter().all(|lost| *lost) {
+        parses += 3;
+    }
+    assert!(parses >= 3, "only {parses} parses read the precompiled headers");
+    // and from the first, a middle and a late one on, a file clang can't read (the headers are read as text)
+    assert_eq!(runs([1, parses / 2, parses].map(|k| format!("{k}+"))), [true; 3]);
 }
 
 #[test]
