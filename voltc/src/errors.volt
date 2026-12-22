@@ -29,26 +29,31 @@ attach fn error_coerce(this: checker&, v: tval, to: u32, span: span) -> compile_
             e = x;
             t = y;
         },
-        .ANYERR => { return retyped(&v, ANYERR, this.err_code(v.ty, v.c)); },
+        .ANYERR => { return retyped(&v, ANYERR, try this.just_code(&v)); },
         default => { return fails(span, "not an error union"); },
     }
     match (*this.t.get(v.ty)) {
         .ERR_UNION(x, y) => {
             val tmp = this.tmp_local("e", v.ty);
+            val code = this.eu_code(v.ty, tmp.c);
+            var pre = nodes(this.ir.decl(tmp.id, v.c));
+            if (!v.lv && (try this.needs_drop(x))) {
+                put(&pre, this.ir.if_(this.nonzero(code), try this.drop_err(x, tmp.c), null));
+            }
             var inits: std::vec<field_init> = {};
-            put(&inits, { field: 0, value: this.eu_code(v.ty, tmp.c) });
+            put(&inits, { field: 0, value: code });
             if (t != VOID) {
                 put(&inits, { field: 1, value: this.ir.field(tmp.c, 1, t) });
             }
             val agg = this.ir.node(ir_kind::AGG(move inits), to);
-            return with_prov(vnew(to, this.ir.seq(nodes(this.ir.decl(tmp.id, v.c)), agg, to)), &v);
+            return with_prov(vnew(to, this.ir.seq(move pre, agg, to)), &v);
         },
         default => {},
     }
     if (this.is_error_ty(v.ty) && (v.ty == e || e == ANYERR)) {
         var conv = v.c;
         if (v.ty != e) {
-            conv = this.err_code(v.ty, v.c);
+            conv = try this.just_code(&v);
         }
         var inits: std::vec<field_init> = {};
         put(&inits, { field: 0, value: conv });
@@ -63,6 +68,23 @@ attach fn error_coerce(this: checker&, v: tval, to: u32, span: span) -> compile_
     var inits: std::vec<field_init> = {};
     put(&inits, { field: 1, value: inner.c });
     return retyped(&inner, to, this.ir.node(ir_kind::AGG(move inits), to));
+}
+
+// error value v's code, all an `error` keeps of it: a payload v owned is deleted (a place's stays there)
+attach fn just_code(this: checker&, v: tval&) -> compile_error!u32 {
+    if (v.lv || !(try this.needs_drop(v.ty))) {
+        return this.err_code(v.ty, v.c);
+    }
+    val tmp = this.tmp_local("e", v.ty);
+    val d = try this.drop_fn(v.ty);
+    val drop_it = this.call_fn(d, nodes(this.ir.addr(tmp.c, this.t.ref_to(v.ty))), VOID);
+    return this.ir.seq(nodes2(this.ir.decl(tmp.id, v.c), drop_it), this.err_code(v.ty, tmp.c), ANYERR);
+}
+
+// deletes the error (of set e) that error union c holds; its code stays readable
+attach fn drop_err(this: checker&, e: u32, c: u32) -> compile_error!u32 {
+    val d = try this.drop_fn(e);
+    return this.call_fn(d, nodes(this.ir.addr(this.ir.field(c, 0, e), this.t.ref_to(e))), VOID);
 }
 
 // a call of the error return trace's runtime fn (volt_ert_origin, volt_ert_note) with span's site
@@ -111,7 +133,12 @@ attach fn try_expr(this: checker&, x: expr&, span: span) -> compile_error!tval {
     val out = this.ir.node(ir_kind::AGG(move inits), ret);
     val exit = this.fn_exit(out, move defers, this.ret_slot());
     // (the error passes up through this try: its return trace notes the site)
-    val pass = this.ir.block(nodes2(this.ert_call("volt_ert_note", span), exit));
+    var up = nodes(this.ert_call("volt_ert_note", span));
+    if (e != re && (try this.needs_drop(e))) {
+        put(&up, try this.drop_err(e, tmp.c)); // an `error` keeps the code only
+    }
+    put(&up, exit);
+    val pass = this.ir.block(move up);
     val stmts = nodes2(this.ir.decl(tmp.id, v.c), this.ir.if_(this.nonzero(code), pass, null));
     if (t == VOID) {
         return vnew(t, this.ir.seq(move stmts, null, t));
