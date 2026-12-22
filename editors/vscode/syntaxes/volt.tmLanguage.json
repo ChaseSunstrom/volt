@@ -33,9 +33,9 @@
     "strings": {
       "patterns": [
         { "name": "string.quoted.triple.raw.volt", "begin": "\\br\"\"\"", "end": "\"\"\"" },
-        { "name": "string.quoted.raw.volt", "begin": "\\br\"", "end": "\"" },
+        { "name": "string.quoted.raw.volt", "begin": "\\br\"", "end": "\"|$" },
         { "name": "string.quoted.triple.volt", "begin": "\"\"\"", "end": "\"\"\"", "patterns": [{ "include": "#string-parts" }] },
-        { "name": "string.quoted.double.volt", "begin": "\"", "end": "\"", "patterns": [{ "include": "#string-parts" }] }
+        { "name": "string.quoted.double.volt", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#string-parts" }] }
       ]
     },
     "string-parts": {
@@ -89,7 +89,7 @@
       "comment": "where a name is a type without asking the server (semantic tokens refine it): after ->, in `val x: T`, an attach block's header, a generic parameter list, and a name with generic arguments",
       "patterns": [
         {
-          "match": "(->)\\s*(?!(?:i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type)\\b)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
+          "match": "(->)\\s*(?!(?:[iu](?:1[01][0-9]|12[0-8]|[1-9][0-9]?)|isize|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type|fn|extern|error)\\b)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
           "captures": {
             "1": {
               "name": "keyword.operator.volt"
@@ -100,7 +100,7 @@
           }
         },
         {
-          "match": "\\b(val|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(:)\\s*(?!(?:i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type)\\b)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
+          "match": "\\b(val|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(:)\\s*(?!(?:[iu](?:1[01][0-9]|12[0-8]|[1-9][0-9]?)|isize|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type|fn|extern|error)\\b)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
           "captures": {
             "1": {
               "name": "storage.type.volt"
@@ -111,7 +111,7 @@
           }
         },
         {
-          "match": "\\b(attach)\\s+(?!fn\\b)(?:([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\\s*(?:<[^>]*>)?\\s*)?(->)\\s*(?!(?:i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type)\\b)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
+          "match": "\\b(attach)\\s+(?!fn\\b)(?:([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\\s*(<.*>)?\\s*)?(->)\\s*(?!(?:[iu](?:1[01][0-9]|12[0-8]|[1-9][0-9]?)|isize|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type|fn|extern|error)\\b)([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)",
           "captures": {
             "1": {
               "name": "keyword.other.volt"
@@ -120,9 +120,16 @@
               "name": "entity.name.type.trait.volt"
             },
             "3": {
-              "name": "keyword.operator.volt"
+              "patterns": [
+                {
+                  "include": "#generic-parts"
+                }
+              ]
             },
             "4": {
+              "name": "keyword.operator.volt"
+            },
+            "5": {
               "name": "entity.name.type.volt"
             }
           }
@@ -142,7 +149,7 @@
           },
           "patterns": [
             {
-              "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\.\\.\\.)?\\s*(?=:)",
+              "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\.\\.\\.)?\\s*(?=:(?!:))",
               "captures": {
                 "1": {
                   "name": "entity.name.type.parameter.volt"
@@ -153,17 +160,7 @@
               }
             },
             {
-              "include": "#types"
-            },
-            {
-              "include": "#numbers"
-            },
-            {
-              "include": "#strings"
-            },
-            {
-              "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*",
-              "name": "entity.name.type.volt"
+              "include": "#generic-parts"
             }
           ]
         },
@@ -175,6 +172,18 @@
             }
           }
         }
+      ]
+    },
+    "generic-parts": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#types" },
+        { "include": "#numbers" },
+        { "include": "#strings" },
+        { "include": "#keywords" },
+        { "name": "entity.name.type.volt", "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*" },
+        { "name": "punctuation.separator.volt", "match": "," },
+        { "name": "keyword.operator.volt", "match": "\\.\\.\\.|->|[<>=&*?!]" }
       ]
     },
     "keywords": {
@@ -193,8 +202,17 @@
       ]
     },
     "types": {
-      "name": "support.type.primitive.volt",
-      "match": "\\b(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type)\\b"
+      "comment": "an integer of any width from 1 to 128 bits is a type; the odd widths only where one is written (a variable can be called i1)",
+      "patterns": [
+        {
+          "name": "support.type.primitive.volt",
+          "match": "\\b(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f16|f32|f64|f128|bool|str|cstr|void|never|type)\\b"
+        },
+        {
+          "name": "support.type.primitive.volt",
+          "match": "(?<=: |-> |<|\\bas |\\bfn\\()[iu](?:1[01][0-9]|12[0-8]|[1-9][0-9]?)\\b"
+        }
+      ]
     },
     "constants": {
       "patterns": [
