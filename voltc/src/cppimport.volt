@@ -125,7 +125,7 @@ struct cpp_gen {
     pending: std::vec<std::string> = {};
     inst_src: std::string = {};   // the headers and clang's arguments, for the probes (once probe_head
     inst_files: std::string = {}; // the files they came to (read_files)
-    enumerators: std::vec<unnamed_const> = {}; // unnamed enums' (add_enumerators)
+    enumerators: std::vec<unnamed_const> = {}; // unnamed enums', and macros' (add_enumerators)
     in_field: bool = false;       // a field's type is asked for: where it is counts, not what C++ calls it
     inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
     head_asked: bool = false;
@@ -6526,6 +6526,95 @@ attach fn library_roots(this: cpp_gen&, headers: std::vec<std::string>&, tu: cla
     }
 }
 
+// the text of a macro's definition c, its name left out
+fn macro_text(c: clang::CXCursor) -> std::string {
+    val tu = clang::clang_Cursor_getTranslationUnit(c);
+    var toks: clang::CXToken* = null;
+    var n: u32 = 0;
+    clang::clang_tokenize(tu, clang::clang_getCursorExtent(c), &toks, &n);
+    var out: std::string = {};
+    for (i) in 1..@cast<usize>(n) {
+        if (clang::clang_getTokenKind(toks[i]) != clang::CXToken_Comment) {
+            out.append(cx_str(clang::clang_getTokenSpelling(tu, toks[i])).as_str());
+            out.push(' ');
+        }
+    }
+    clang::clang_disposeTokens(tu, toks, n);
+    return out;
+}
+
+// the import's own object-like macros whose text could be an expression by itself (whole_c), for the
+// probe to ask clang what each is worth: no _name, and none of a module, which exports none
+attach fn value_macros(this: cpp_gen&, root: clang::CXCursor) -> std::vec<str> {
+    var out: std::vec<str> = {};
+    if (this.module_file.len() > 0) {
+        return out;
+    }
+    var at: std::map<str, clang::CXCursor> = {}; // the system's too, which one of these may name
+    var own: std::vec<str> = {};
+    for (ch&) in children(root).items() {
+        if (clang::clang_getCursorKind(*ch) != clang::CXCursor_MacroDefinition || clang::clang_Cursor_isMacroFunctionLike(*ch) != 0) {
+            continue;
+        }
+        val n = this.c.intern(cursor_name(*ch));
+        if (at.get(n) == null && !starts_with(n, "_") && clang::clang_Cursor_isMacroBuiltin(*ch) == 0 && !this.skip(*ch)) {
+            put(&own, n);
+        }
+        at.put(n, *ch);
+    }
+    var defs: std::vec<cdefine> = {};
+    var bodies: std::map<str, usize> = {};
+    var next = copy own;
+    var i: usize = 0;
+    while (i < next.len) {
+        val n = *next.at(i);
+        i += 1;
+        val c = *(at.get(n) ?? continue);
+        if (bodies.get(n) != null) {
+            continue;
+        }
+        val body = c_lex(this.c.intern(macro_text(c)));
+        for (t&) in body.items() {
+            match (*t) {
+                .ID(x) => { put(&next, x); },
+                default => {},
+            }
+        }
+        bodies.put(n, defs.len);
+        put(&defs, { name: n, body: move body });
+    }
+    for (n) in own.items() {
+        val df = defs.at(*(bodies.get(n) ?? continue));
+        if (df.body.len > 0 && whole_c(&defs, &bodies, df.body.items(), 0, false, false)) {
+            put(&out, n);
+        }
+    }
+    return out;
+}
+
+// the macros (names) clang worked out as constants, from the probe's m0, m1 ... (m0 on line first),
+// those with an error (lines) left out: kept for add_enumerators
+attach fn macro_consts(this: cpp_gen&, root: clang::CXCursor, names: std::vec<str>&, first: u32, lines: std::vec<u32>&) -> void {
+    var bad: std::map<u32, bool> = {};
+    for (l) in lines.items() {
+        bad.put(l, true);
+    }
+    for (ns&) in children(root).items() {
+        if (clang::clang_getCursorKind(*ns) != clang::CXCursor_Namespace || cursor_name(*ns).as_str() != "volt_macros") {
+            continue;
+        }
+        for (v&) in children(*ns).items() {
+            val said = cursor_name(*v);
+            val i = hole_index(if (said.len() > 1) said.as_str()[1..said.len()] else "") ?? continue;
+            if (i >= names.len || bad.get(first + @cast<u32>(i)) != null || clang::clang_isInvalidDeclaration(*v) != 0) {
+                continue;
+            }
+            val got = this.const_value(*v, clang::clang_getCanonicalType(clang::clang_getCursorType(*v))) ?? continue;
+            put(&this.enumerators, { at: S(""), name: vname(*names.at(i)), value: 0, cpp: S(*names.at(i)), ty: copy got.0, text: copy got.1 });
+        }
+    }
+}
+
 // what clang says of each class, from the import's parse reparsed with these appended (its
 // precompiled preamble the headers: they aren't read again):
 //     static const bool t0 = __is_trivially_copyable(::geo::Shape); (d0, c0, a0, n0, p0, f0, v0, e0, m0, w0 likewise)
@@ -6559,14 +6648,24 @@ attach fn probe(this: cpp_gen&, tu: clang_tu&, main: str, base: str, args: std::
         this.traits.put(*e.key, {});
     }
     text.append("}\n");
-    if (names.len == 0) {
+    val macros = this.value_macros(tu.root());
+    if (names.len == 0 && macros.len == 0) {
         return true;
     }
     // each class's copy, made for those clang says can be copied (copy_check)
     val first = copies_text(&text, &names, true);
+    // (last: what's wrong in one of these is on its own line)
+    text.append("namespace volt_macros {\n");
+    val first_macro = line_count(text.as_str()) + 1;
+    for (i) in 0..macros.len {
+        text.append(fmt3("static const __typeof__({}) m{} = {};\n", S(*macros.at(i)), unum(@cast<u64>(i)), S(*macros.at(i))).as_str());
+    }
+    text.append("}\n");
     if (tu.tu == null || !tu.reparse(main, text.as_str())) {
         return false;
     }
+    val lines = tu.error_lines(main);
+    this.macro_consts(tu.root(), &macros, first_macro, &lines);
     for (ns&) in children(tu.root()).items() {
         if (clang::clang_getCursorKind(*ns) != clang::CXCursor_Namespace || cursor_name(*ns).as_str() != "volt_probe") {
             continue;
@@ -6625,7 +6724,6 @@ attach fn probe(this: cpp_gen&, tu: clang_tu&, main: str, base: str, args: std::
             put(&subs, *n);
         }
     }
-    val lines = tu.error_lines(main);
     this.copy_failures(&cands, &lines, first, &names, false);
     if (cands.len > 0 || subs.len > 0) {
         this.copy_check(base, args, cands, subs);
@@ -7753,6 +7851,8 @@ struct unnamed_const {
     name: std::string;
     value: i128;
     cpp: std::string; // C++'s name for it, for a comment
+    ty: std::string = {}; // a macro's: its type, and its value's text
+    text: std::string = {};
 }
 
 // an unnamed enum's names, kept for add_enumerators
@@ -7790,7 +7890,8 @@ attach fn unnamed_enum(this: cpp_gen&, c: clang::CXCursor) -> void {
     }
 }
 
-// a C++ import's unnamed enums' constants, each an integer of the type C's import gives it. They come
+// a C++ import's unnamed enums' constants, each an integer of the type C's import gives it, and its
+// macros' (macro_consts). They come
 // once the rest is declared in namespace ns, one whose name is taken by then (a struct's, a macro's, one
 // Volt made) left out
 attach fn add_enumerators(this: checker&, all: std::vec<unnamed_const>&, ns: u32, file: str) -> compile_error!void {
@@ -7822,7 +7923,10 @@ attach fn add_enumerators(this: checker&, all: std::vec<unnamed_const>&, ns: u32
         seen.put(this.intern(copy key), true);
         val v = enumerator(e.value);
         val of = if (v.long) (if (v.unsigned) "u64" else "i64") else (if (v.unsigned) "u32" else "i32");
-        val line = fmt3("val {}: {} = {};", copy e.name, S(of), num(e.value));
+        var line = fmt3("val {}: {} = {};", copy e.name, S(of), num(e.value));
+        if (e.ty.len() > 0) {
+            line = fmt3("val {}: {} = {};", copy e.name, copy e.ty, copy e.text);
+        }
         if (e.at.len() > 0) {
             out.append(fmt2("namespace {} {{ {} }}\n", S(e.at.as_str()[0..e.at.len() - 2]), move line).as_str());
         } else {
@@ -8461,16 +8565,32 @@ fn last_part(path: str?, own: str) -> std::string {
 
 // a namespace constant (const or constexpr) of a number, bool, enum or text: a val of its value
 attach fn constant(this: cpp_gen&, v: clang::CXCursor) -> void {
-    val none: std::vec<str> = {};
     val t = clang::clang_getCursorType(v);
     if (clang::clang_isConstQualifiedType(t) == 0) {
         this.variable(v, true); // a variable C++ may change
         return;
     }
+    val got = this.const_value(v, t);
+    if (got) {
+        this.line(fmt3("val {}: {} = {};", vname(cursor_name(v).as_str()), copy got.0, copy got.1).as_str());
+    } else {
+        this.variable(v, false); // a constant clang can't work out
+    }
+}
+
+// is t text of bytes, not a wide literal's: char's or char8_t's array or pointer?
+fn narrow_text(t: clang::CXType) -> bool {
+    val of = if (t.kind == clang::CXType_Pointer) clang::clang_getPointeeType(t) else clang::clang_getArrayElementType(t);
+    return clang::clang_Type_getSizeOf(of) == 1;
+}
+
+// the constant v of type t as Volt has it, its type and its value's text, when clang works it out as a
+// number, bool, enum or text
+attach fn const_value(this: cpp_gen&, v: clang::CXCursor, t: clang::CXType) -> (std::string, std::string)? {
+    val none: std::vec<str> = {};
     val ev = clang::clang_Cursor_Evaluate(v);
     if (ev == null) {
-        this.variable(v, false); // a constant clang can't work out
-        return;
+        return null;
     }
     val ct = clang::clang_getCanonicalType(t);
     val kind = clang::clang_EvalResult_getKind(ev);
@@ -8515,7 +8635,7 @@ attach fn constant(this: cpp_gen&, v: clang::CXCursor) -> void {
                 vty = S("");
             }
         }
-    } else if (kind == clang::CXEval_StrLiteral) {
+    } else if (kind == clang::CXEval_StrLiteral && narrow_text(ct)) {
         vty = S("str");
         text = S("\"");
         val c = clang::clang_EvalResult_getAsStr(ev);
@@ -8540,11 +8660,10 @@ attach fn constant(this: cpp_gen&, v: clang::CXCursor) -> void {
         text.push('"');
     }
     clang::clang_EvalResult_dispose(ev);
-    if (vty.len() > 0) {
-        this.line(fmt3("val {}: {} = {};", vname(cursor_name(v).as_str()), move vty, move text).as_str());
-    } else {
-        this.variable(v, false);
+    if (vty.len() == 0) {
+        return null;
     }
+    return (move vty, move text);
 }
 
 // a namespace variable read (and when it can change, written) through wrappers: name() a reference

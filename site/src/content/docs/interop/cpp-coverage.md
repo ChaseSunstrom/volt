@@ -32,7 +32,7 @@ with the way around each.
 | methods, static methods, method templates, operators | methods, `T::f(...)`, generic methods, `op_add`, `to_T()`, `assign(v)` |
 | public fields (bit-fields too), static data members | fields, in a class held by value; getters and `set_` methods for bit-fields, static members and a handle's fields (a `std::function` field's takes a closure and keeps it) |
 | namespace variables, constants clang can't work out | `name()`: a reference into a variable (or a copy and `set_name(v)`), a constant read through a wrapper |
-| `const`/`constexpr` constants | `val`s |
+| `const`/`constexpr` constants, macros with a constant value (`#define LIMIT 12`) | `val`s |
 | enums (scoped or not) | enums (an unscoped one's names also constants beside it) |
 | unnamed enums, in a namespace or a class (not a class template) | integer constants (`ns::LIMIT`, `ns::ring::N`) |
 | virtual methods | overridden by name in an `attach C -> T` block (private ones too; a later overload by a suffixed name, `draw_double`; `std::string&` parameters and reference results); `C::derive` makes the subclass (no RTTI; C++ calls each override directly, not through a table of Volt functions) |

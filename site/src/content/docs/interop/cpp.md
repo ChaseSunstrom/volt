@@ -79,6 +79,7 @@ fn main() -> void {
 | a `T&&` result | `T`: a copy of what it refers to (for a class held by handle, a new object moved from it, or a borrowed handle when it can't be moved) |
 | a `const` or `constexpr` constant (a number, `bool`, enum or text) in a namespace | a `val` of its value |
 | a constant clang can't work out (`const std::string`, `const int x = f()`) | `name()`, read through a wrapper |
+| a macro with a constant value (`#define LIMIT 12`, `"1.2"`, `(A \| B)`) | a `val` of its value, `ns::LIMIT`. One with another meaning isn't there: `@cpp<i32>("errno")` reads one that has a value only when the program runs |
 | a namespace variable | `name()`: a reference into it (`*cpp::ns::count() = 3`), a borrowed handle for a class held by handle, or for others (a `std::string`) a copy, with `set_name(v)` |
 | a static data member `m` | `T::m()` (a copy) and `T::set_m(v)` when it can be assigned |
 | a bit-field | `f()` and `set_f(v)`, on a class held by value or by handle (C++ does the bit work) |

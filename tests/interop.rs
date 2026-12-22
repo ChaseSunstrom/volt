@@ -2296,6 +2296,23 @@ fn cpp_module() {
 }
 
 #[test]
+fn cpp_macros() {
+    // object-like macros: constants of their values, and those that aren't left out
+    let e = Env::new("cpp-macros");
+    let want = "52 dec deck!\n1.25 116 4294967295 18446744073709551615\n-9223372036854775808 -7 true 8\ntrue 4 99\n53 2 52\n52 8\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_macros.volt", "--backend", backend]), "voltc run cpp_macros.volt"), want, "C++ macros ({backend})");
+    }
+    for name in ["DECK_WIDE", "DECK_PAIR", "DECK_BEGIN", "DECK_PUBLIC", "DECK_STATEMENT", "DECK_NOWHERE", "DECK_TOP", "DECK_GUARD", "DECK_GONE"] {
+        let src = format!("use {{ \"{}\" }} as cpp;\nfn main() -> void {{\n    val x = cpp::{name};\n}}\n", Path::new(ROOT).join("tests/interop/cpp_macros.hpp").display().to_string().replace('\\', "/"));
+        std::fs::write(e.dir.join("cpp_no_macro.volt"), src).unwrap();
+        let o = e.voltc(&["check", &e.path("cpp_no_macro.volt")]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains(&format!("unknown name '{name}'")), "a macro that's no constant: {err}");
+    }
+}
+
+#[test]
 fn cpp_rtti() {
     // casts between classes (multiple inheritance, a base held by value), dynamic types, and a
     // cpp_error variant each exception: the standard ones and the library's own
