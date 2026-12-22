@@ -338,7 +338,7 @@ attach fn garg_gval(this: checker&, g: garg&, kind: pkind, e: u32) -> compile_er
                     .INT(n, nt) => {
                         // a bool generic parameter passed on by name (sg<T, B> in a method's this):
                         // its binding is 1 or 0, as here (an int generic in a bool's place passes
-                        // too while bindings carry no type: T-0524)
+                        // too while bindings carry no type)
                         if (generic && (n == 0 || n == 1)) {
                             return gval::INT(n);
                         }
@@ -843,7 +843,7 @@ attach fn cpp_dyn_fits(this: checker&, d: u32, rv: tval?, static_ty: u32?) -> bo
 }
 
 // the type static fn d is attached to, as its receiver names it ("T" when that's generic), for an
-// error saying to call it through its type (T-0631)
+// error saying to call it through its type
 attach fn static_owner(this: checker&, d: u32) -> std::string {
     match (this.recv_of(d)) {
         .STATIC(pat) => {
@@ -1578,7 +1578,7 @@ attach fn resolve_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tva
         }
     }
     // ...and with no plain function there, it doesn't call a type's static one (beside a method of
-    // that name or not): a static is called through its type, T::f() (T-0631)
+    // that name or not): a static is called through its type, T::f()
     if (cands.len > 0 && rv == null && static_ty == null) {
         var plain = false;
         var first_static: u32? = null;

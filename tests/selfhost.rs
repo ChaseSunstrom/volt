@@ -163,7 +163,7 @@ fn bare_metal_boards() {
 }
 
 /// @align(16) on ARM, whose data layout aligns a 16-byte vector to 8: an fp128 aligner carries it
-/// (T-0619; it was refused by name before), and 32 a vector does: the global is that aligned
+/// (it was refused by name before), and 32 a vector does: the global is that aligned
 #[test]
 fn bare_metal_align() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

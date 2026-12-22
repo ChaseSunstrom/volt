@@ -279,7 +279,7 @@ impl Gen {
                 let from = self.rng.below(TYS.len());
                 format!("@cast<{ty}>({})", self.expr(from, depth - 1))
             }
-            // the arms cast: a literal arm is i32 before the other arm is seen (T-0264)
+            // the arms cast: a literal arm is i32 before the other arm is seen
             7 => format!("(if ({}) @cast<{ty}>({}) else @cast<{ty}>({}))", self.cond(depth - 1), self.expr(t, depth - 1), self.expr(t, depth - 1)),
             8 if t == 0 => format!("arr[@cast<usize>({} & 7)]", self.expr(0, depth - 1)),
             // no calls in loops, so the work stays small: each function runs its loops a few times

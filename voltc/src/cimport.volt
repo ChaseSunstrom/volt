@@ -2411,7 +2411,7 @@ attach fn c_text(this: cmapper&, t: ctype&, c_names: std::map<str, str>&) -> std
 
 // what a wrapper's declaration of its callee uses: VOLT_CW_SYM, the symbol with the platform's prefix
 // (Mach-O's _); VOLT_CW_WEAK and VOLT_CW_CHECK, nothing but in a unit kept out of Volt's C on ELF,
-// where the callee is weak and one nothing defines panics when called, as an unwrapped one does (T-0320)
+// where the callee is weak and one nothing defines panics when called, as an unwrapped one does
 val CW_PRELUDE: str = "#ifndef VOLT_CW_SYM\n#define VOLT_CW_STR2(x) #x\n#define VOLT_CW_STR(x) VOLT_CW_STR2(x)\n#define VOLT_CW_SYM(n) __asm__(VOLT_CW_STR(__USER_LABEL_PREFIX__) n)\n#endif\n#ifndef VOLT_CW_WEAK\n#define VOLT_CW_WEAK\n#define VOLT_CW_CHECK(f, n)\n#endif\n";
 
 // a static inline C function `volt_cw_NAME` calling fn f with its long doubles as doubles and its
@@ -2933,7 +2933,7 @@ attach fn lay_out_partial(this: checker&, res: c_imported&, items: std::vec<usiz
 // runs it once per input (opts.pp_memo: the flags and the #include lines, whichever compiler, so a
 // later script with no compiler at hand reads an earlier one's headers), and again when a file it
 // read (-H lists them) changed (a file removed since keeps its last read, but not for the load's
-// own script; what the compiler reads is run, its copies of those: T-0612)
+// own script; what the compiler reads is run, its copies of those)
 attach fn preprocess(this: checker&, src: str, run: str, extra: str, span: span) -> compile_error!std::string {
     var args: std::vec<str> = {};
     val cc = c_command(&args);
@@ -3031,7 +3031,7 @@ fn memo_file(memo: std::string&, path: str) -> bool {
 
 // a pp_memo entry's output, when the files it lists still have the text they had. A file that's gone
 // keeps its last read when keep_gone: an earlier script built from it stays loaded, and each later
-// load re-reads that script's imports (T-0599)
+// load re-reads that script's imports
 fn pp_fresh(have: str, keep_gone: bool) -> str? {
     val (files, out) = have.split_once("\0") ?? return null;
     for (l) in files.lines().items() {
@@ -3054,7 +3054,7 @@ attach fn own_script(this: checker&, span: span) -> bool {
 
 // an embedded VM's header named by its full path: its text, kept (opts.hdr_texts); one an earlier
 // script imported, removed since, is read and built from a copy of its last text in the VM's
-// directory (opts.gone_dir): that copy's path. The load's own script finds it gone (T-0612).
+// directory (opts.gone_dir): that copy's path. The load's own script finds it gone.
 // ponytail: only the named header is kept, not the ones it includes; keep every file -H lists (and
 // copy them under their own paths) if a removed header's own includes go too
 attach fn kept_header(this: checker&, path: str, span: span) -> compile_error!(std::string?) {

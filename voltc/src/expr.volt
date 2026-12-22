@@ -220,7 +220,7 @@ fn past_i128(v: u128) -> std::string {
 }
 
 // a float literal of the wanted float type, else f64, given its nearest f64 v and binary128 q: an
-// f128 is a QUAD of q's bits, so it keeps all of its precision (T-0477)
+// f128 is a QUAD of q's bits, so it keeps all of its precision
 attach fn float_lit(this: checker&, v: f64, q: u128, want: u32?) -> tval {
     var t = F64;
     if (want != null && this.t.is_float(want ?? 0)) {
@@ -1085,7 +1085,7 @@ attach fn path_expr(this: checker&, p: path&, want: u32?, span: span) -> compile
                     if (many) {
                         return fail(span, fmt("'{}' is overloaded, so it can't be used as a value here", S(fd.name)));
                     }
-                    // (a static fn is named through its type, as it's called: T-0631)
+                    // (a static fn is named through its type, as it's called)
                     match (this.recv_of(d)) {
                         .STATIC(x) => {
                             return fail(span, fmt3("{} is a static fn: name it through its type, {}::{}", S(fd.name), this.static_owner(d), S(fd.name)));

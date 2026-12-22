@@ -51,8 +51,7 @@ namespace mem {
     // A block goes on the list of the thread that frees it, wherever it came from. So that one thread
     // can free what another allocates for as long as it likes, a thread keeps two lists of SMALL_CHUNK
     // bytes at most for each size; more than that, and all of them when it ends, go where any thread can
-    // take them.
-    // ponytail: memory isn't handed back to the system, so a program keeps what it had at its peak
+    // take them. None of it is handed back to the system: a program keeps what it had at its peak.
     public struct default_allocator;
 
     val SMALL_MAX: usize = 256;

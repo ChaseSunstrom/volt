@@ -34,6 +34,9 @@ fn help_and_version() {
     assert_eq!(text(&voltc(&d, &["check", "--help"]).stdout), text(&voltc(&d, &["--help"]).stdout));
     let v = voltc(&d, &["--version"]);
     assert_eq!((v.status.code(), text(&v.stdout)), (Some(0), format!("voltc {}\n", env!("CARGO_PKG_VERSION"))));
+    // (its own package says the same)
+    let toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/voltc/bolt.toml")).unwrap();
+    assert!(toml.contains(concat!("version = \"", env!("CARGO_PKG_VERSION"), "\"")), "{toml}");
     // without a command it's a mistake: the same text, on stderr
     let none = voltc(&d, &[]);
     assert_eq!(none.status.code(), Some(2));

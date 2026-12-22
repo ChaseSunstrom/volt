@@ -427,7 +427,7 @@ fn targets_and_commands() {
 }
 
 /// a dependency's export fn taking a trait union: its prebuilt library switches on the tags it saw,
-/// so a program attaching another type builds the package from source instead, and says why (T-0601)
+/// so a program attaching another type builds the package from source instead, and says why
 #[test]
 fn export_fn_union_builds_from_source() {
     let e = Env::new("union");

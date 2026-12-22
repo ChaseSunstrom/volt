@@ -1,4 +1,4 @@
-// match's null pattern on optionals that aren't pointers underneath (T-0175)
+// match's null pattern on optionals that aren't pointers underneath
 use std::io;
 
 fn show(x: i32?) -> void {

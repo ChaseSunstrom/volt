@@ -953,7 +953,7 @@ attach fn plain_if_value(this: checker&, stmts: std::vec<u32>&, res: u32, brk: u
             val y = this.arm_value(b ?? return null, res, brk) ?? return null;
             // `if (c) 1 else 0` is c as a number: gcc's jump threading copies the code between two
             // branches on c into both arms, and a ?: is still a branch to it (bigint's checked store
-            // before `carry = if (over) 1 else 0` stayed a mispredicted branch, T-0259)
+            // before `carry = if (over) 1 else 0` stayed a mispredicted branch)
             if (this.t.int_of(t) != null && this.ir.ty_of(c) == BOOL && this.int_is(x, 1) && this.int_is(y, 0)) {
                 return this.ir.conv(c, t);
             }

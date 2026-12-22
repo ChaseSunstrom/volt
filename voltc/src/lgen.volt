@@ -1256,7 +1256,7 @@ attach fn decl_fn(this: lg&, i: u32) -> llvm::LLVMOpaqueValue* {
     val fresh = fv == null;
     if (!fresh && (f.body != null || llvm::LLVMIsDeclaration(fv) == 0) && llvm::LLVMGlobalGetValueType(fv) != a.ty) {
         // two Volt fns bound to one C name with different signatures, one of them defined: the body
-        // would read its params as the other's types, or calls would pass them so (T-0423's memcpy)
+        // would read its params as the other's types, or calls would pass them so (a second memcpy, say)
         @panic("voltc: a function's definition and another declaration of its C name disagree on its signature");
     }
     if (fresh) {

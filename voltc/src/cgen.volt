@@ -700,7 +700,7 @@ fn q_op(op: binop_ir) -> str? {
 
 // an f128 constant of these bits for the prelude, exact on every path: volt_q_hex and the hex float
 // text (-0x1.8p+1) a native quad type reads when it's finite, else volt_q_lit and the double text
-// that is the same inf or NaN; the soft path's vector holds the bits (T-0477)
+// that is the same inf or NaN; the soft path's vector holds the bits
 fn quad_lit(out: std::string&, bits: u128) -> void {
     val e = @cast<i64>((bits >> 112) & 32767);
     var frac = bits & ((@cast<u128>(1) << 112) - 1);

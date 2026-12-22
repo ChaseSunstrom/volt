@@ -1,5 +1,5 @@
 // std::softfloat::parse128: decimal text to the nearest binary128 (ties to even, subnormals, inf),
-// checked against Python Fractions (scratch t0477/oracle.py); f128 literals read through it (T-0477)
+// checked against Python's Fractions; f128 literals read through it
 use std::io;
 use std::time;
 

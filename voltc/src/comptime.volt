@@ -1620,7 +1620,7 @@ fn ct_int_float(x: i128, from: u32, t: u32) -> cval {
 
 // a float value of type t from its f64 reading f and binary128 reading q: an untyped one (VOID) keeps
 // both, an f128 is q (f becomes q narrowed, as a conversion to f64 would give), and a narrower float
-// is f (q becomes f widened), so a conversion between types reads the right one (T-0477)
+// is f (q becomes f widened), so a conversion between types reads the right one
 fn ct_float(f: f64, t: u32, q: u128) -> cval {
     if (t == F128) {
         return cval::FLOAT(@bitcast<f64>(std::softfloat::f128_to_f64(q)), t, q);

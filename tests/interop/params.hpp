@@ -347,7 +347,7 @@ struct Picker {
 inline int pick(const Item &) { return 2; }
 inline int pick(Item &) { return 1; }
 }
-// strings through @cpp (T-0570): a std::string_view parameter only reads; cat2 changes its first
+// strings through @cpp: a std::string_view parameter only reads; cat2 changes its first
 // string (S&) from its second (const S&), a placed one and a fixed one in one call
 namespace pr {
 namespace sw {

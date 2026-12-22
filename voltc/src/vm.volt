@@ -554,7 +554,7 @@ fn vm_native(chk: checker&, hdr: std::vec<str>&, n: u64, triple: str?, keep: str
 
 // C text without its #include lines of headers named by an absolute path that's gone: one an earlier
 // script imported, removed since (its load built what that script's code calls, and the pp_memo
-// keeps its last read for the checks: T-0599)
+// keeps its last read for the checks)
 fn present_includes(text: str) -> std::string {
     var out = S("");
     for (l) in text.lines().items() {

@@ -299,7 +299,7 @@ fn f128_soft_c() {
         assert!(text.matches(op).count() > prelude.matches(op).count(), "floats_wide's C has no {op}");
     }
     // f128_ops through both C compilers, natively and soft (golden runs them all through LLVM), and
-    // f128_exact's constants (T-0477): a native quad type reads volt_q_hex's text, the soft path its bits
+    // f128_exact's constants: a native quad type reads volt_q_hex's text, the soft path its bits
     let runs = [("floats_wide", "cc", true), ("softquad", "cc", true), ("f128_ops", "gcc", true), ("f128_ops", "clang", true), ("f128_ops", "gcc", false), ("f128_ops", "clang", false), ("f128_rem", "gcc", true), ("f128_rem", "clang", false), ("f128_exact", "gcc", false), ("f128_exact", "clang", false), ("f128_exact", "clang", true)];
     // Windows: PATH's clang is LLVM's own (MSVC's ABI and libraries) and its gcc another MinGW's, so
     // each runs through $CC, the program's compiler, the way a program builds there: natively on

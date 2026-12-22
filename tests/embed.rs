@@ -133,7 +133,7 @@ fn embedded_volt() {
 fn prelude_alone_links() {
     // a load's C unit (an embedded VM script's, a library's) has the prelude's helpers, weak, but
     // not runtime.h: they must link with nothing else defined, as macOS and Windows refuse a shared
-    // object's undefined symbols (Linux's --no-undefined does too; T-0748)
+    // object's undefined symbols (Linux's --no-undefined does too)
     if cfg!(windows) {
         return;
     }

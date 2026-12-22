@@ -632,7 +632,7 @@ fn bindings_names() {
 }
 
 // a shared library calling a C function nothing defines is refused when it links, on Linux too
-// (whose linker would leave it for load time), as macOS's and Windows' linkers refuse it (T-0749)
+// (whose linker would leave it for load time), as macOS's and Windows' linkers refuse it
 #[test]
 fn lib_shared_undefined() {
     let e = Env::new("undef");
@@ -1502,8 +1502,8 @@ fn go_direct() {
         return;
     };
     if cfg!(all(windows, target_arch = "aarch64")) {
-        // the program stops at start with an access violation (0xc0000005) and no output: T-0630
-        eprintln!("Windows arm64: a program linking Go's c-archive doesn't start yet (T-0630): skipping use go");
+        // the program stops at start with an access violation (0xc0000005) and no output
+        eprintln!("Windows arm64: a program linking Go's c-archive doesn't start yet: skipping use go");
         return;
     }
     let e = Env::new("go_direct");
@@ -2234,7 +2234,7 @@ fn cpp_module() {
     // LLVM voltc is built with (Homebrew's, whose libc++ has one) builds the program's C++
     let llvm_cxx = cfg!(target_os = "macos").then(|| common::llvm_tool("clang++"));
     // no std module where libclang's clang++ looks (an LLVM built without libc++, as the Intel macOS
-    // job's; Windows', whose C++ library is llvm-mingw's, T-0548): skipped, as a missing toolchain is
+    // job's; Windows', whose C++ library is llvm-mingw's): skipped, as a missing toolchain is
     let first = e.voltc_cxx(&["check", "cpp_module.volt"], llvm_cxx.as_deref());
     if String::from_utf8_lossy(&first.stderr).contains("finds no modules manifest") {
         eprintln!("skipped cpp_module: {}", String::from_utf8_lossy(&first.stderr).lines().next().unwrap_or(""));
@@ -2886,7 +2886,7 @@ fn cpp_peruse5() {
     // held by handle (its objects copied in and back), nested bool slices, a slice of handles (their
     // objects copied into the std::vector), T(&)[M][N] (a Volt T[N][M]), a pointer to a Volt struct's
     // mirrors, and giving back a std::vector of a class held by handle (owning handles), with a class
-    // held by handle as an explicit template argument (T-0686)
+    // held by handle as an explicit template argument
     let e = Env::new("cpp-peruse5");
     let want = "modes 12 2\nwidgets xy z\nbits 3\nnames xz\ngrid 21 9\nlast 3 4\nmade 2 ab\n";
     for backend in ["c", "llvm"] {
@@ -2900,7 +2900,7 @@ fn cpp_peruse4() {
     // deduced, with the template argument given, named only in the result (zero<point>(), its try_
     // form), other than the parameter's (conv<point, shape>(p)) or pointed to: that Volt value back;
     // a reference result with nothing to be into (global<point>()), or into the wrapper's own copy of
-    // an argument (h.pick(p)): a copy; one into the object (h.at_n(0)): a reference (T-0633)
+    // an argument (h.pick(p)): a copy; one into the object (h.at_n(0)): a reference
     let e = Env::new("cpp-peruse4");
     let want = "struct 3 2.5 3 2.5\ntuple (4, 0.5) (4, 0.5)\nenum 1.25 7\nzero 0 0 (0, 0) 0\ntry 0\nconv 0 global 9 0\naddr 6 1.5 true\npick 3 2.5 at_n 8\n";
     for backend in ["c", "llvm"] {
@@ -2911,7 +2911,7 @@ fn cpp_peruse4() {
 #[test]
 fn cpp_twin_ct() {
     // a class template Volt declares: its method templates (instance, static, deduced and with the
-    // template argument given) worked out per use, under C++98 too (T-0640)
+    // template argument given) worked out per use, under C++98 too
     let e = Env::new("cpp-twin-ct");
     let want = "bag 8 9 9 7\nsz 8 2\ntag 11 6\n";
     for backend in ["c", "llvm"] {
@@ -3073,7 +3073,7 @@ fn cpp_params_refused() {
 #[test]
 fn cpp_ref_mix() {
     // an int& and an int* parameter in one per-use call take each Volt reference as it wants it;
-    // f(T&) beside f(T*) still gets f(&x) as f(T&) (T-0694)
+    // f(T&) beside f(T*) still gets f(&x) as f(T&)
     let e = Env::new("cpp-ref-mix");
     let want = "mix 11 22\nmix 1.5 3.5\nswap 22 11\npick 1 3\n";
     for backend in ["c", "llvm"] {
@@ -3215,20 +3215,20 @@ fn cpp_aligned_field() {
         assert!(src.contains(&format!("@cpp_handle(\"af::{c}\")")), "af::{c} held by handle: {src}");
     }
     // below C++17 the ones aligned to 8 or less are still handles (plain new); cell (16) is left out,
-    // and cell_x, which takes one, is only worked out per use: the rest of the header imports (T-0634)
+    // and cell_x, which takes one, is only worked out per use: the rest of the header imports
     assert_eq!(ok(e.voltc(&["run", "cpp_aligned_field14.volt", "--cc", "-std=c++14"]), "voltc run cpp_aligned_field14.volt"), "c++14 9 11\npacked 9\n", "handles under C++14");
     let shown = Command::new(&e.voltc).args(["check", "cpp_aligned_field14.volt", "--cc", "-std=c++14", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let src = String::from_utf8_lossy(&shown.stderr);
     assert!((cfg!(windows) || (src.contains("@cpp_handle(\"af::tight\")") && src.contains("@cpp_handle(\"af::mixed\")"))) && src.contains("left out: class af::cell") && src.contains("needs C++17") && src.contains("af::cell_x(const cell & v) (worked out per use"), "C++14: tight and mixed handles, cell left out, cell_x per use: {src}");
     // and the class templates aligned by alignas or an aligned typedef are left out too; the packed
-    // one, aligned to 1, is still a handle (T-0638)
+    // one, aligned to 1, is still a handle
     // (tholder, holding a twide, with it)
     for t in ["tcell", "twide", "tslot", "tholder"] {
         assert!(src.contains(&format!("left out: class template af::{t} ")) && !src.contains(&format!("@cpp_handle(\"af::{t}\")")), "C++14: af::{t} left out: {src}");
     }
     assert!(src.contains("@cpp_handle(\"af::tpacked\")"), "C++14: af::tpacked a handle: {src}");
     // an instance of a template handle on a 32-aligned class (tbox<v32>): below C++17 plain new
-    // doesn't align it, so it doesn't build (T-0645)
+    // doesn't align it, so it doesn't build
     // (and as a function's result, and a class held by handle aligned to 32: nbig)
     for f in ["cpp_aligned_field14_new.volt", "cpp_aligned_field14_result.volt", "cpp_aligned_field14_class.volt"] {
         let o = e.voltc(&["run", f, "--cc", "-std=c++14"]);

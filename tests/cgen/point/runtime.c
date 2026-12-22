@@ -210,9 +210,9 @@ typedef struct { uint64_t magic, size; } volt_hdr;
 #define VOLT_LIVE 0x766f6c746c697665ULL
 #define VOLT_DEAD 0x766f6c7464656164ULL
 #define VOLT_Q_CAP 65536u
-#define VOLT_Q_BYTES (64u << 20) /* the golden suite ran as fast with it as with 256 blocks (T-0476) */
+#define VOLT_Q_BYTES (64u << 20) /* the golden suite ran as fast with it as with 256 blocks */
 /* each block with the size it was freed with: its header sits outside the poison, where an overflow
-   from a live neighbour can rewrite it, so it is checked, never trusted (T-0500) */
+   from a live neighbour can rewrite it, so it is checked, never trusted */
 typedef struct { volt_hdr *h; size_t size; } volt_q_entry;
 static volt_q_entry volt_quarantine[VOLT_Q_CAP]; /* a FIFO ring: volt_q_len blocks from volt_q_head */
 static size_t volt_q_head, volt_q_len, volt_q_bytes;
