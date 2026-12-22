@@ -2772,7 +2772,8 @@ extern "C" fn free(p: void*) -> void;
 extern "C" fn strlen(s: cstr) -> usize;
 
 // the --cc arguments the preprocessor needs too, to find and read headers: -I, -D, -U (joined to
-// their value or before it) and -isystem, -iquote, -idirafter, -include (and the argument after them)
+// their value or before it) and -isystem, -iquote, -idirafter, -include (and the argument after them);
+// and the two that say whether char is signed, which '\xff' is read by
 fn preprocessor_flags(cc_args: std::vec<str>&) -> std::vec<str> {
     var out: std::vec<str> = {};
     var i: usize = 0;
@@ -2784,7 +2785,7 @@ fn preprocessor_flags(cc_args: std::vec<str>&) -> std::vec<str> {
                 put(&out, *cc_args.at(i + 1));
             }
             i += 1;
-        } else if (a.len > 2 && a[0] == '-' && (a[1] == 'I' || a[1] == 'D' || a[1] == 'U')) {
+        } else if (a == "-funsigned-char" || a == "-fsigned-char" || (a.len > 2 && a[0] == '-' && (a[1] == 'I' || a[1] == 'D' || a[1] == 'U'))) {
             put(&out, a);
         }
         i += 1;

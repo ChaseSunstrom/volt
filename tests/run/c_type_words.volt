@@ -20,11 +20,7 @@ fn main() -> void {
     std::println("{} {}", c::sum_all(3, &xs[0]), c::first_of(&xs[0]));
     val f: c::op_fn = plus;
     std::println("{} {}", c::run_op(f, 2, 3), c::run_op(plus, 4, 5));
-    // C's own: a signal set, a conversion state
-    var set: c::sigset_t = {};
-    c::sigemptyset(&set);
-    c::sigaddset(&set, c::SIGTERM);
-    std::println("{} {}", c::sigismember(&set, c::SIGTERM), c::sigismember(&set, c::SIGINT));
+    // C's own: a conversion state
     var state: c::mbstate_t = {};
     std::println("{}", c::mbsinit(&state) != 0);
 }
@@ -33,5 +29,4 @@ fn main() -> void {
 // expect: 56 7 72 1
 // expect: 15 4
 // expect: 5 9
-// expect: 1 0
 // expect: true

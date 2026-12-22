@@ -16,7 +16,7 @@ fn main() -> void {
     show("SHIFTED", c::SHIFTED);
     show("BELL", c::BELL);
     show("NUL_CHAR", c::NUL_CHAR);
-    show("HIGH_CHAR", c::HIGH_CHAR);
+    show("HIGH_CHAR", c::HIGH_CHAR == c::high_char());
     show("TWO_CHARS", c::TWO_CHARS);
     show("CUT", c::CUT);
     show("CUT_TYPEDEF", c::CUT_TYPEDEF);
@@ -46,7 +46,7 @@ fn main() -> void {
 // expect: SHIFTED i32 -2147483648
 // expect: BELL i32 7
 // expect: NUL_CHAR i32 0
-// expect: HIGH_CHAR i32 -1
+// expect: HIGH_CHAR bool true
 // expect: TWO_CHARS i32 24930
 // expect: CUT u8 44
 // expect: CUT_TYPEDEF u8 1
