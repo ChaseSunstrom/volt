@@ -5622,7 +5622,12 @@ attach fn field_accessors(this: cpp_gen&, f: clang::CXCursor, vn: str, at: str, 
         return;
     }
     val fv = vname(cursor_name(f).as_str());
-    var r = this.result(ft, tp) ?? return;
+    val got = this.result(ft, tp);
+    if (got == null) {
+        this.line(fmt2("// left out: field {} ({} has no Volt form as a result; @cpp reads it)", cpp_qual(f), type_spelling(ft)).as_str());
+        return;
+    }
+    var r = got ?? return;
     // the getter gives a copy of it
     if (this.copies_out(ft) && this.first_time(fmt2("attach fn {}(this: {}&", copy fv, S(vn)).as_str(), "")) {
         this.fn_text(gen, fmt3("attach fn {}(this: {}&) -> {}", copy fv, S(vn), copy r.vty).as_str(), &r, at, fmt(", {}", S(self)).as_str(), extra);

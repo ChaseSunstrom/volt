@@ -3054,6 +3054,8 @@ fn cpp_leftout() {
     let shown = Command::new(&e.voltc).args(["check", "cpp_leftout.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let src = String::from_utf8_lossy(&shown.stderr);
     assert!(src.contains("@cpp_handle(\"lo::vec8\")") && src.contains("@cpp_handle(\"lo::guarded\")") && !src.contains("a field's type isn't one Volt can use") && !src.contains("attach fn delete(this: session&"), "vec8 and guarded handles (no partial struct), session never deleted by Volt: {src}");
+    // a handle class's field with no form as a result says so, with the way to it
+    assert!(src.contains("// left out: field lo::vec8::v (float[8] has no Volt form as a result; @cpp reads it)"), "vec8's array field: {src}");
     // below C++17 there's no aligned new: left out, saying so
     let shown = Command::new(&e.voltc).args(["check", "cpp_leftout14.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let err = String::from_utf8_lossy(&shown.stderr);
