@@ -58,6 +58,7 @@ namespace platform {
     }
 
     // text as UTF-16 with a NUL after it; null if it holds a NUL or isn't UTF-8
+    @attributes([@cfg("os", "windows")])
     fn wide(text: str) -> std::vec<u16>? {
         for (b) in text {
             if (b == 0) {
@@ -98,6 +99,7 @@ namespace platform {
     // a path as UTF-16 with a NUL after it, as wide. The calls refuse a path past 260 characters (a
     // directory's past 248) unless it's a full one behind "\\?\", so a long one goes to them as that.
     // null if it can't be a path
+    @attributes([@cfg("os", "windows")])
     fn wide_path(path: str) -> std::vec<u16>? {
         var given = wide(path) ?? return null;
         if (path.starts_with("\\\\?\\") || path.starts_with("\\\\.\\")) {
@@ -144,6 +146,7 @@ namespace platform {
     }
 
     // how many units text has before its NUL
+    @attributes([@cfg("os", "windows")])
     fn wide_len(text: u16*) -> usize {
         var n: usize = 0;
         while (text[n] != 0) {

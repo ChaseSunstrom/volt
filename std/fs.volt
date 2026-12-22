@@ -54,6 +54,7 @@ namespace fs {
         extern "C" fn rename(from: cstr, to: cstr) -> i32;
         extern "C" fn stat(path: cstr, out: void*) -> i32;
         extern "C" fn lstat(path: cstr, out: void*) -> i32; // a link itself, not what it points at
+        extern "C" fn fstat(fd: i32, out: void*) -> i32;
     }
     extern "C" fn opendir(path: cstr) -> void*;
     extern "C" fn readdir(dir: void*) -> u8*;
@@ -157,21 +158,31 @@ namespace fs {
         size: u64;
     }
 
-    // what's at path: where a link there leads, or the link itself with follow false
-    @attributes([@cfg("unix")])
+    // what's at path: where a link there leads, or the link itself with follow false (not on Windows,
+    // which has win_attributes)
     fn look(path: str, follow: bool) -> fs_error!file_info {
-        var pb: u8[4096];
-        val p = try c_text(path, pb[..]);
-        var st: file_info;
-        var rc = 0;
-        if (follow) {
-            rc = sys::stat(p, @cast<void*>(&st.words));
+        comptime if (@cfg("os", "windows")) {
+            return fs_error::IO;
         } else {
-            rc = sys::lstat(p, @cast<void*>(&st.words));
+            var pb: u8[4096];
+            val p = try c_text(path, pb[..]);
+            var st: file_info;
+            var rc = 0;
+            if (follow) {
+                rc = sys::stat(p, @cast<void*>(&st.words));
+            } else {
+                rc = sys::lstat(p, @cast<void*>(&st.words));
+            }
+            if (rc != 0) {
+                return from_errno();
+            }
+            st.read_words();
+            return st;
         }
-        if (rc != 0) {
-            return from_errno();
-        }
+    }
+
+    // the fields of a file_info, from its words
+    attach fn read_words(this: file_info&) -> void {
         // where struct stat keeps st_mode and st_size: Linux on x86-64, and on the other 64-bit CPUs;
         // macOS's (on x86-64, plain stat is the old one, with 32-bit inode numbers); FreeBSD 12's
         var mode_at: usize = 24;
@@ -187,12 +198,11 @@ namespace fs {
         } else if (!@cfg("arch", "x86_64")) {
             mode_at = 16;
         }
-        val mode = @cast<u32>(st.words[mode_at / 8] >> @cast<u64>(mode_at % 8 * 8)) & 0xffff;
-        st.dir = (mode & 0xf000) == 0x4000;
-        st.plain = (mode & 0xf000) == 0x8000;
-        st.mode = mode & 0o777;
-        st.size = st.words[size_at];
-        return st;
+        val mode = @cast<u32>(this.words[mode_at / 8] >> @cast<u64>(mode_at % 8 * 8)) & 0xffff;
+        this.dir = (mode & 0xf000) == 0x4000;
+        this.plain = (mode & 0xf000) == 0x8000;
+        this.mode = mode & 0o777;
+        this.size = this.words[size_at];
     }
 
     // whether path is a directory itself, not a link to one
@@ -238,7 +248,20 @@ namespace fs {
             m[n] = 'e';
             m[n + 1] = 0;
             var pb: u8[4096];
-            return fopen(try c_text(path, pb[..]), @cast<cstr>(&m[0])) ?? return from_errno();
+            val f = fopen(try c_text(path, pb[..]), @cast<cstr>(&m[0])) ?? return from_errno();
+            if (mode == "rb") {
+                // a directory opens for reading, and only a read says what it is (on FreeBSD before 13
+                // not even that: it gives the raw entries). Windows says so here too
+                var st: file_info;
+                if (sys::fstat(fileno(f), @cast<void*>(&st.words)) == 0) {
+                    st.read_words();
+                    if (st.dir) {
+                        fclose(f);
+                        return fs_error::IS_A_DIR;
+                    }
+                }
+            }
+            return f;
         }
     }
 

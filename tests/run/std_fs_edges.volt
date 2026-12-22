@@ -29,7 +29,9 @@ fn main() -> !void {
     try std::fs::write_file(file.as_str(), "precious");
 
     // a directory isn't a file, and one that can't be copied leaves the target alone
-    std::println("{} {}", std::fs::size(root).err, std::fs::read_file(root).err);
+    std::println("{} {} {}", std::fs::size(root).err, std::fs::read_file(root).err, std::fs::read_file("/").err);
+    show("open a directory", opened(root, "r"));
+    show("write a directory", opened(root, "w"));
     show("copy a directory", std::fs::copy_file(root, file.as_str()));
     show("remove a directory as a file", std::fs::remove_file(root));
     show("list a file", list(file.as_str()));
@@ -98,10 +100,16 @@ fn main() -> !void {
     std::println("{} {}", std::path::extension("a/.."), std::path::stem(".."));
 }
 
+fn opened(path: str, mode: str) -> std::fs::fs_error!void {
+    try std::fs::open(path, mode);
+}
+
 fn list(path: str) -> std::fs::fs_error!void {
     try std::fs::list_dir(path);
 }
-// expect: IS_A_DIR IS_A_DIR
+// expect: IS_A_DIR IS_A_DIR IS_A_DIR
+// expect: open a directory: IS_A_DIR
+// expect: write a directory: IS_A_DIR
 // expect: copy a directory: IS_A_DIR
 // expect: remove a directory as a file: IS_A_DIR
 // expect: list a file: NOT_A_DIR
