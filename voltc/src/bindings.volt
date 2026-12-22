@@ -17171,6 +17171,15 @@ fn kt_keyword(s: str) -> bool {
     return false;
 }
 
+// an enum's member in Kotlin: as kt_ident, but init(1L) in an enum is its initializer, and
+// constructor(1L) and context(1L) begin declarations too
+fn kt_entry(s: str) -> std::string {
+    if (s == "init" || s == "constructor" || s == "context") {
+        return fmt("`{}`", S(s));
+    }
+    return kt_ident(s);
+}
+
 fn kt_ident(s: str) -> std::string {
     if (kt_keyword(s)) {
         return fmt("`{}`", S(s));
@@ -18199,7 +18208,7 @@ attach fn kt_text(this: bind&) -> std::string {
         val tag = S(kt_int(info.tag));
         out.append(fmt2("\nenum class {}(val value: {}) {{\n", copy n, copy tag).as_str());
         val own: str[] = { "name", "ordinal", "entries", "value", "Companion" };
-        val ms = this.members(info, kt_ident, own);
+        val ms = this.members(info, kt_entry, own);
         for (i) in 0..ms.len {
             var sep = ",";
             if (i + 1 == ms.len) {

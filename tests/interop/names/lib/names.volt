@@ -3,7 +3,7 @@
 use std::string;
 
 // types named like keywords
-public enum lambda: u8 { off, on }
+public enum lambda: u8 { off, on, init, constructor, context }
 // (values that need all the tag's bits, and none that is 0)
 public enum level: i64 { low = -5, high = 9000000000 }
 public enum huge: u64 { one = 1, most = 18446744073709551615 }
