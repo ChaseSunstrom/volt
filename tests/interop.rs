@@ -3890,9 +3890,12 @@ fn cpp_unnamed() {
 
 #[test]
 fn cpp_template_tag() {
-    // a template's instance with an argument its Volt generic has no place for is a type of its own
+    // a template's instance with an argument its Volt generic has no place for, or would give C++ back
+    // as another type (a char as signed char), is a type of its own
     let e = Env::new("cpp-template-tag");
-    assert_eq!(ok(e.voltc(&["run", "cpp_template_tag.volt"]), "voltc run cpp_template_tag.volt"), "5 6\n5\n2 0 3 0\n");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_template_tag.volt", "--backend", backend]), "voltc run cpp_template_tag.volt"), "5 6\n5\n2 0 3 0\n98 5 6 99\n1 5 21\n98 7 118\n", "{backend}");
+    }
 }
 
 #[test]
