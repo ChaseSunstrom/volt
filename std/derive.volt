@@ -499,7 +499,7 @@ public attach fn from_json(static this: std::vec<T, B>, v: std::json::value<A>&)
                 val x = T::from_json(&xs[i]) catch |e| {
                     return std::derive::within(e, std::fmt::format("[{}]", i).as_str());
                 };
-                out.push(x);
+                out.push(x) catch @panic("out of memory");
             }
         },
         default => { return std::derive::mismatch("an array", v); },
@@ -513,7 +513,7 @@ public attach fn hash(this: T?&) -> u64 {
     if (*this == null) {
         return 0;
     }
-    return std::map_mix(this.value.hash() + 1);
+    return std::map_mix(this.value.hash() +% 1);
 }
 
 <T: type, A: std::mem::allocator>
