@@ -276,9 +276,10 @@ function.
 ## Class templates
 
 A class template Volt can lay out (public fields, no bases) is a generic struct: `ns::Box<f64>`. Any
-other is a generic handle, `ns::box<i32>`: one with private fields, bases, virtual methods, a field
-with no Volt form, or a layout from `alignas`, `aligned` or `packed`. It's made by `{}` or
-`T::new(...)`, its public fields are getters and `set_` methods, and its other members are
+other is a generic handle, `ns::box<i32>`: one with private fields, bases, virtual methods or
+destructor, a field with no Volt form, or more to its layout than its fields (bit-fields, an
+anonymous union or struct, `[[no_unique_address]]`, `alignas`, `aligned` or `packed`). It's made by
+`{}` or `T::new(...)`, its public fields are getters and `set_` methods, and its other members are
 [worked out per use](#calls-worked-out-per-use).
 
 - **Number parameters** (`int`, `unsigned`, `long`, `short`, `char`, `std::size_t`, `bool`, an enum)
@@ -294,6 +295,12 @@ with no Volt form, or a layout from `alignas`, `aligned` or `packed`. It's made 
   C++'s write to it is seen; `k.bump(n)` is an error naming the parameter), and its `const T&` takes
   a value, `x: T`, which C++ only reads (`Vec2<f32>::new(1.0, 2.0)` for `Vec2(const T&, const T&)`).
   A generic handle's member takes `&n` for its `T&` the same way.
+- **Instances that aren't the generic's**: a header's `box<char>`, `box<long long>` (where `int64_t`
+  is `long`) or `val<int, 5>` of `template <class T, int Tag = 0> struct val` is a handle of its own
+  (`box_0`), as `box<i8>`, `box<i64>` and `val<i32>` are other C++ types.
+- **Layout**: C++ checks the size and alignment of each instance Volt lays out, on 64-bit targets.
+  One under `#pragma pack`, which the import can't see, is an error there ("Volt and C++ lay this
+  class out differently"); `packed` on the template makes it a handle.
 - **Alignment**: below C++17, `new` doesn't align past what the platform's does, so a template an
   alignment attribute aligns, whatever its value, or one holding such a type, is left out; making an
   instance its type argument aligns past 16 on a 64-bit target doesn't build, its error naming
