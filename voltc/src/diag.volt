@@ -73,17 +73,81 @@ fn text_line(text: str, n: usize) -> str {
     return text[i..j];
 }
 
-// display width: characters, a tab counting 4 (the human format shows tabs as 4 spaces)
+// display width in terminal columns: a character is one, a tab 4 (the human format shows it as 4
+// spaces), a CJK character or an emoji 2, a combining mark none
 fn width(s: str) -> usize {
     var w: usize = 0;
-    for (c) in s {
-        if (c == '\t') {
-            w += 4;
-        } else if ((c & 0xC0) != 0x80) {
-            w += 1;
+    var i: usize = 0;
+    while (i < s.len) {
+        val c = s[i];
+        if (c < 0x80) {
+            w += if (c == '\t') 4 else 1;
+            i += 1;
+            continue;
         }
+        val n = utf8_len(s, i);
+        if (n == 0) {
+            w += 1;
+            i += 1;
+            continue;
+        }
+        w += char_width(utf8_at(s, i).cp);
+        i += n;
     }
     return w;
+}
+
+fn char_width(cp: u32) -> usize {
+    if ((cp >= 0x300 && cp < 0x370) || (cp >= 0x200b && cp < 0x2010) || (cp >= 0xfe00 && cp < 0xfe10)) {
+        return 0;
+    }
+    // Hangul, CJK and its punctuation, full-width forms, emoji, the later CJK planes
+    val wide = (cp >= 0x1100 && cp < 0x1160) || (cp >= 0x2e80 && cp < 0xa4d0) || (cp >= 0xac00 && cp < 0xd7a4) || (cp >= 0xf900 && cp < 0xfb00) || (cp >= 0xfe30 && cp < 0xfe70) || (cp >= 0xff00 && cp < 0xff61) || (cp >= 0xffe0 && cp < 0xffe7) || (cp >= 0x1f300 && cp < 0x1f650) || (cp >= 0x1f680 && cp < 0x1f700) || (cp >= 0x1f900 && cp < 0x1fa00) || (cp >= 0x20000 && cp < 0x40000);
+    return if (wide) 2 else 1;
+}
+
+// a source line longer than this many columns (generated or minified code) is shown in part, around
+// the error
+val LINE_MAX: usize = 200;
+
+// a source line as the human format shows it, from column `from` (0: its start) on: tabs as spaces,
+// control characters as their symbols (they'd act on the terminal), … where a part is left out
+fn shown_line(line: str, from: usize) -> std::string {
+    var out: std::string = {};
+    if (from > 0) {
+        out.append("…");
+    }
+    var at: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (at >= from + LINE_MAX) {
+            out.append("…");
+            return out;
+        }
+        val c = line[i];
+        val n: usize = if (c < 0x80) 1 else utf8_len(line, i);
+        val part = line[i..i + (if (n == 0) 1 else n)];
+        if (at >= from) {
+            if (c == '\t') {
+                out.append("    ");
+            } else if (c < 0x20) {
+                out.append("\xe2\x90"); // U+2400 + c, ␛ for an escape
+                out.push(0x80 + c);
+            } else if (c == 0x7f) {
+                out.append("␡");
+            } else {
+                out.append(part);
+            }
+        }
+        at += width(part);
+        i += part.len;
+    }
+    // no trailing spaces
+    var n = out.len();
+    while (n > 0 && out.as_str()[n - 1] == ' ') {
+        n -= 1;
+    }
+    return S(out.as_str()[0..n]);
 }
 
 fn digits(v: usize) -> usize {
@@ -258,6 +322,7 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
             }
         }
         var last: usize = 0;
+        var from: usize = 0; // the column the line is shown from
         for (r&) in rows.items() {
             if (last != r.line) {
                 if (last != 0 && r.line > last + 1) {
@@ -273,24 +338,11 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
                 paint(&out, color, BLUE, num_s.as_str());
                 out.push(' ');
                 paint(&out, color, BLUE, "│");
-                var shown: std::string = {};
-                for (c) in text_line(text, r.line) {
-                    if (c == '\t') {
-                        shown.append("    ");
-                    } else {
-                        shown.push(c);
-                    }
-                }
-                var n = shown.len();
-                while (n > 0 && (*shown.bytes.at(n - 1) == ' ' || *shown.bytes.at(n - 1) == '\t' || *shown.bytes.at(n - 1) == '\r')) {
-                    n -= 1;
-                }
-                if (n > 0) {
-                    out.push(' ');
-                    out.append(shown.as_str()[0..n]);
-                } else {
-                    out.push(' ');
-                }
+                val line = text_line(text, r.line);
+                // (the line's first row starts leftmost)
+                from = if (r.start > LINE_MAX / 2 && width(line) > LINE_MAX) r.start - LINE_MAX / 4 else 0;
+                out.push(' ');
+                out.append(shown_line(line, from).as_str());
                 last = r.line;
             }
             var style = BLUE;
@@ -299,8 +351,13 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
                 style = tone;
                 ch = '^';
             }
+            // its columns in the part of the line that's shown (after the … when that isn't its start)
+            val skip: usize = if (from > 0) from - 1 else 0;
+            val most = from + LINE_MAX;
+            val start = (if (r.start < most) r.start else most) - skip;
+            val end = (if (r.end < most) r.end else most) - skip;
             var marks: std::string = {};
-            push_n(&marks, ch, r.end - r.start);
+            push_n(&marks, ch, if (end > start) end - start else 1);
             if (r.msg.len > 0) {
                 marks.push(' ');
                 marks.append(r.msg);
@@ -309,7 +366,7 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
             out.append(pad.as_str());
             paint(&out, color, BLUE, "│");
             out.push(' ');
-            push_n(&out, ' ', r.start);
+            push_n(&out, ' ', start);
             paint(&out, color, style, marks.as_str());
         }
     }
@@ -344,10 +401,21 @@ fn render_human(files: std::vec<source_file>&, d: diag&, color: bool) -> std::st
     return out;
 }
 
-// a JSON string literal
+// a JSON string literal. JSON is UTF-8, so a byte that isn't (in a message quoting such a source, or
+// a file's name) is written as U+FFFD
 fn json_str(out: std::string&, s: str) -> void {
     out.push('"');
-    for (c) in s {
+    var good: usize = 0; // up to here s is UTF-8
+    for (i) in 0..s.len {
+        val c = s[i];
+        if (c >= 0x80 && i >= good) {
+            val n = utf8_len(s, i);
+            if (n == 0) {
+                out.append("\\ufffd");
+                continue;
+            }
+            good = i + n;
+        }
         if (c == '"') {
             out.append("\\\"");
         } else if (c == '\\') {
