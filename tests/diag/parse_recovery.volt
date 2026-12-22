@@ -23,3 +23,16 @@ namespace geo {
 fn main() -> void {
     val x = ;
 }
+
+// a type and a test are items too: what's wrong in them is said, and so is what follows
+type broken = ;
+type also_broken = 1 +;
+
+test "t" {
+    val y = ;
+}
+
+fn unclosed() -> void {
+    if (true) {
+
+type after = u32;

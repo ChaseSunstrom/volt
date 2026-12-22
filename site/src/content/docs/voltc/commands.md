@@ -33,10 +33,12 @@ the files and packages and calls voltc with them.
 | `voltc parse FILE --sexp` | print the parse tree, in a canonical text form (`--sexp` is required) |
 | `voltc lsp` | the [language server](/volt/editors/lsp/) (it accepts the `--stdio` that LSP clients add) |
 | `voltc std-dir` | print where the std package is |
+| `voltc --help`, `voltc --version` | the commands and options, or voltc's version, on stdout |
 
 ## Options
 
-They go anywhere after the command, before or after the files.
+They go anywhere after the command, before or after the files. An option's value is the next argument,
+or after an `=`: `--backend c`, `--backend=c`.
 
 ### What's built
 
@@ -71,7 +73,7 @@ They go anywhere after the command, before or after the files.
 | --- | --- |
 | `--target T` | build for another machine through LLVM, with no C compiler or C library: bare metal (`riscv32-none`, `riscv64-none`, `thumbv6m-none`, `thumbv7m-none`, `thumbv7em-none`, `aarch64-none`), linked by `ld.lld` ([Bare metal](/volt/voltc/bare-metal/)), or WebAssembly (`wasm32-none` for a page, `wasm32-wasi` for a WASI host), linked by `wasm-ld` ([WebAssembly](/volt/voltc/webassembly/)) |
 | `--link-script FILE` | the linker script for a bare-metal `--target`: the board's memory and the symbols the start code reads |
-| `--backend c\|llvm` | generate C, or native code through LLVM, the default on x86-64 and aarch64 but for Windows. A program LLVM can't lower is built through C by default, with a note saying so; with `--backend llvm` it's an error ([Backends](/volt/voltc/backends/)) |
+| `--backend c\|llvm` | generate C, or native code through LLVM, the default on x86-64 and aarch64. A program LLVM can't lower is built through C by default, with a note saying so; with `--backend llvm` it's an error ([Backends](/volt/voltc/backends/)) |
 
 ### Messages
 
@@ -91,7 +93,7 @@ They go anywhere after the command, before or after the files.
 | `SDKROOT` | macOS: the SDK whose headers C and C++ imports read (default: what `xcrun` says) |
 | `VOLT_CLANG_RESOURCE_DIR` | libclang's resource directory, when `clang -print-resource-dir` can't find it |
 | `NO_COLOR` | turn colour off (with `--color auto`) |
-| `VOLT_CACHE` | where voltc keeps what it builds once: its compiled runtime and imported code in other languages (default `$XDG_CACHE_HOME/volt`, then `~/.cache/volt`; `%LOCALAPPDATA%\volt` on Windows; with none of these set, an import is refused). Deleting it is safe |
+| `VOLT_CACHE` | where voltc keeps what it builds once: its compiled runtime, imported code in other languages and precompiled C++ headers (default `$XDG_CACHE_HOME/volt`, then `~/.cache/volt`; `%LOCALAPPDATA%\volt` on Windows; with none of these set, an import is refused). Deleting it is safe |
 | `VOLT_TRIPLE` | with `emit-llvm`: the LLVM triple to lower for instead of the host's (`aarch64-unknown-linux-gnu`, say) |
 
 An import of code in another language but C and C++ (`use { "geom.rs" }`, `use { "Geo.cs" }`...) goes
@@ -120,7 +122,7 @@ And to see what an import became:
 | --- | --- |
 | `0` | success |
 | `1` | compile errors, an unknown option or a bad option value |
-| `2` | voltc printed its usage: no command, an unknown one, no files, or an option without its value |
+| `2` | a command line that can't be carried out, which one line on stderr explains: no command, an unknown one, no files, or an option without its value |
 
 A program built by voltc exits with what `main` returns, `1` when `main` returns an error, `101` on
 a panic and `102` for a leak under `--leak-check`.

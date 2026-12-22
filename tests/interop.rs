@@ -72,6 +72,15 @@ fn node_include() -> Option<String> {
     None
 }
 
+/// a command, with .NET's tool told to print no notices and to leave no build or compiler server
+/// running (they'd outlive the test, and "MSBuild server unavailable" goes to stderr)
+fn dotnet_cmd(program: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
+    c.env("DOTNET_CLI_USE_MSBUILD_SERVER", "0").env("MSBUILDDISABLENODEREUSE", "1").env("UseSharedCompilation", "false");
+    c
+}
+
 /// a tool on the PATH, or in ~/.local/bin (where a downloaded toolchain goes); `arg` makes it
 /// succeed when it works
 fn local_tool(name: &str, arg: &str) -> Option<PathBuf> {
@@ -270,7 +279,7 @@ fn bindings_round_trip() {
                 std::fs::copy(e.dir.join("mathlib.cs"), proj.join("mathlib.cs")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/Client.cs"), proj.join("Client.cs")).unwrap();
                 std::fs::write(proj.join("Client.csproj"), format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net{major}.0</TargetFramework>\n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n    <Nullable>enable</Nullable>\n    <InvariantGlobalization>true</InvariantGlobalization>\n    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n  </PropertyGroup>\n</Project>\n")).unwrap();
-                let o = Command::new(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).env("PATH", common::path_with(&lib_dir)).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
+                let o = dotnet_cmd(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).env("PATH", common::path_with(&lib_dir)).output().unwrap();
                 assert_eq!(ok(o, "dotnet run"), MATHLIB_OUT, "C# ({backend})");
             }
             None => eprintln!("dotnet isn't installed: skipping the C# client"),
@@ -506,8 +515,8 @@ fn bindings_names() {
     let write = |file: &str, text: &str| std::fs::write(e.dir.join(file), text).unwrap();
     let dir = e.path("");
     let at = |sub: &str, program: &Path, args: &[&str]| {
-        let mut c = Command::new(program);
-        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
+        let mut c = dotnet_cmd(program);
+        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
         ok(c.output().unwrap(), &format!("{} {}", program.display(), args.join(" ")))
     };
     let tool = |name: &str, arg: &str| {
@@ -623,7 +632,7 @@ fn bindings_names() {
 }
 
 // a shared library calling a C function nothing defines is refused when it links, on Linux too
-// (whose linker would leave it for load time), as macOS's and Windows' linkers refuse it (T-0749)
+// (whose linker would leave it for load time), as macOS's and Windows' linkers refuse it
 #[test]
 fn lib_shared_undefined() {
     let e = Env::new("undef");
@@ -756,7 +765,7 @@ fn bindings_shapes() {
             std::fs::copy(e.dir.join("shapelib.cs"), proj.join("shapelib.cs")).unwrap();
             std::fs::copy(Path::new(ROOT).join("tests/interop/client_shapes.cs"), proj.join("client_shapes.cs")).unwrap();
             std::fs::write(proj.join("Client.csproj"), format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net{major}.0</TargetFramework>\n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n    <Nullable>enable</Nullable>\n    <InvariantGlobalization>true</InvariantGlobalization>\n    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n  </PropertyGroup>\n</Project>\n")).unwrap();
-            let o = Command::new(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).env("PATH", common::path_with(&lib)).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
+            let o = dotnet_cmd(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).env("PATH", common::path_with(&lib)).output().unwrap();
             // (Console.Error.WriteLine ends a line with \r\n on Windows)
             let err = String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n");
             let out = ok(o, "dotnet run client_shapes.cs");
@@ -1164,7 +1173,7 @@ fn dotnet_package() {
     std::fs::write(app.join("bolt.toml"), format!("[package]\nname = \"dotnet_app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndotnet = {{ path = '{}' }}\n\n[std]\npath = '{}'\n", Path::new(ROOT).join("interop/dotnet").display(), Path::new(ROOT).join("std").display())).unwrap();
     // the C# library, for the installed .NET (its project says so)
     let lib = e.dir.join("cs/bin");
-    let o = Command::new(&dotnet).args(["build", "-c", "Release", "--nologo", "-o"]).arg(&lib).current_dir(e.dir.join("cs")).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
+    let o = dotnet_cmd(&dotnet).args(["build", "-c", "Release", "--nologo", "-o"]).arg(&lib).current_dir(e.dir.join("cs")).output().unwrap();
     ok(o, "dotnet build");
     let want = "add 42\nmean 2.625\nhello, volt from .NET\njson {\"x\":3,\"y\":4}\napply 41\ndivide 0 3\ndivide by zero 1\nmissing true\n";
     for backend in ["c", "llvm"] {
@@ -1493,8 +1502,8 @@ fn go_direct() {
         return;
     };
     if cfg!(all(windows, target_arch = "aarch64")) {
-        // the program stops at start with an access violation (0xc0000005) and no output: T-0630
-        eprintln!("Windows arm64: a program linking Go's c-archive doesn't start yet (T-0630): skipping use go");
+        // the program stops at start with an access violation (0xc0000005) and no output
+        eprintln!("Windows arm64: a program linking Go's c-archive doesn't start yet: skipping use go");
         return;
     }
     let e = Env::new("go_direct");
@@ -2136,15 +2145,6 @@ fn cpp_derive_any() {
     // with or without RTTI
     let e = Env::new("cpp-derive-any");
     let want = "31 10 701 140 4\ncopy 1031 1001\nsummer 1001 gone\n7 summer\nsink 109 top 5\nmid -1 plain true\nsame 1 summer\npassed 1031 summer\nsummer 1001 gone\nsummer 1 gone\n";
-    // macOS x86-64 (the job's own LLVM with Apple's libc++): v.push_back on the std::vector a
-    // virtual is handed misses its instance (T-0660): reported, not failed, until that's fixed
-    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        let o = e.voltc(&["run", "cpp_derive2.volt", "--backend", "c"]);
-        if !o.status.success() {
-            common::known_failure("cpp_derive_any: fails on macOS x86-64 (T-0660)", &String::from_utf8_lossy(&o.stderr));
-            return;
-        }
-    }
     for backend in ["c", "llvm"] {
         assert_eq!(ok(e.voltc(&["run", "cpp_derive2.volt", "--backend", backend]), "voltc run cpp_derive2.volt"), want, "C++ derive, any types ({backend})");
     }
@@ -2234,7 +2234,7 @@ fn cpp_module() {
     // LLVM voltc is built with (Homebrew's, whose libc++ has one) builds the program's C++
     let llvm_cxx = cfg!(target_os = "macos").then(|| common::llvm_tool("clang++"));
     // no std module where libclang's clang++ looks (an LLVM built without libc++, as the Intel macOS
-    // job's; Windows', whose C++ library is llvm-mingw's, T-0548): skipped, as a missing toolchain is
+    // job's; Windows', whose C++ library is llvm-mingw's): skipped, as a missing toolchain is
     let first = e.voltc_cxx(&["check", "cpp_module.volt"], llvm_cxx.as_deref());
     if String::from_utf8_lossy(&first.stderr).contains("finds no modules manifest") {
         eprintln!("skipped cpp_module: {}", String::from_utf8_lossy(&first.stderr).lines().next().unwrap_or(""));
@@ -2886,7 +2886,7 @@ fn cpp_peruse5() {
     // held by handle (its objects copied in and back), nested bool slices, a slice of handles (their
     // objects copied into the std::vector), T(&)[M][N] (a Volt T[N][M]), a pointer to a Volt struct's
     // mirrors, and giving back a std::vector of a class held by handle (owning handles), with a class
-    // held by handle as an explicit template argument (T-0686)
+    // held by handle as an explicit template argument
     let e = Env::new("cpp-peruse5");
     let want = "modes 12 2\nwidgets xy z\nbits 3\nnames xz\ngrid 21 9\nlast 3 4\nmade 2 ab\n";
     for backend in ["c", "llvm"] {
@@ -2900,7 +2900,7 @@ fn cpp_peruse4() {
     // deduced, with the template argument given, named only in the result (zero<point>(), its try_
     // form), other than the parameter's (conv<point, shape>(p)) or pointed to: that Volt value back;
     // a reference result with nothing to be into (global<point>()), or into the wrapper's own copy of
-    // an argument (h.pick(p)): a copy; one into the object (h.at_n(0)): a reference (T-0633)
+    // an argument (h.pick(p)): a copy; one into the object (h.at_n(0)): a reference
     let e = Env::new("cpp-peruse4");
     let want = "struct 3 2.5 3 2.5\ntuple (4, 0.5) (4, 0.5)\nenum 1.25 7\nzero 0 0 (0, 0) 0\ntry 0\nconv 0 global 9 0\naddr 6 1.5 true\npick 3 2.5 at_n 8\n";
     for backend in ["c", "llvm"] {
@@ -2911,7 +2911,7 @@ fn cpp_peruse4() {
 #[test]
 fn cpp_twin_ct() {
     // a class template Volt declares: its method templates (instance, static, deduced and with the
-    // template argument given) worked out per use, under C++98 too (T-0640)
+    // template argument given) worked out per use, under C++98 too
     let e = Env::new("cpp-twin-ct");
     let want = "bag 8 9 9 7\nsz 8 2\ntag 11 6\n";
     for backend in ["c", "llvm"] {
@@ -3073,7 +3073,7 @@ fn cpp_params_refused() {
 #[test]
 fn cpp_ref_mix() {
     // an int& and an int* parameter in one per-use call take each Volt reference as it wants it;
-    // f(T&) beside f(T*) still gets f(&x) as f(T&) (T-0694)
+    // f(T&) beside f(T*) still gets f(&x) as f(T&)
     let e = Env::new("cpp-ref-mix");
     let want = "mix 11 22\nmix 1.5 3.5\nswap 22 11\npick 1 3\n";
     for backend in ["c", "llvm"] {
@@ -3189,6 +3189,8 @@ fn cpp_leftout() {
     let shown = Command::new(&e.voltc).args(["check", "cpp_leftout.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let src = String::from_utf8_lossy(&shown.stderr);
     assert!(src.contains("@cpp_handle(\"lo::vec8\")") && src.contains("@cpp_handle(\"lo::guarded\")") && !src.contains("a field's type isn't one Volt can use") && !src.contains("attach fn delete(this: session&"), "vec8 and guarded handles (no partial struct), session never deleted by Volt: {src}");
+    // a handle class's field with no form as a result says so, with the way to it
+    assert!(src.contains("// left out: field lo::vec8::v (float[8] has no Volt form as a result; @cpp reads it)"), "vec8's array field: {src}");
     // below C++17 there's no aligned new: left out, saying so
     let shown = Command::new(&e.voltc).args(["check", "cpp_leftout14.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let err = String::from_utf8_lossy(&shown.stderr);
@@ -3213,20 +3215,20 @@ fn cpp_aligned_field() {
         assert!(src.contains(&format!("@cpp_handle(\"af::{c}\")")), "af::{c} held by handle: {src}");
     }
     // below C++17 the ones aligned to 8 or less are still handles (plain new); cell (16) is left out,
-    // and cell_x, which takes one, is only worked out per use: the rest of the header imports (T-0634)
+    // and cell_x, which takes one, is only worked out per use: the rest of the header imports
     assert_eq!(ok(e.voltc(&["run", "cpp_aligned_field14.volt", "--cc", "-std=c++14"]), "voltc run cpp_aligned_field14.volt"), "c++14 9 11\npacked 9\n", "handles under C++14");
     let shown = Command::new(&e.voltc).args(["check", "cpp_aligned_field14.volt", "--cc", "-std=c++14", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_SHOW_CPP", "1").output().unwrap();
     let src = String::from_utf8_lossy(&shown.stderr);
     assert!((cfg!(windows) || (src.contains("@cpp_handle(\"af::tight\")") && src.contains("@cpp_handle(\"af::mixed\")"))) && src.contains("left out: class af::cell") && src.contains("needs C++17") && src.contains("af::cell_x(const cell & v) (worked out per use"), "C++14: tight and mixed handles, cell left out, cell_x per use: {src}");
     // and the class templates aligned by alignas or an aligned typedef are left out too; the packed
-    // one, aligned to 1, is still a handle (T-0638)
+    // one, aligned to 1, is still a handle
     // (tholder, holding a twide, with it)
     for t in ["tcell", "twide", "tslot", "tholder"] {
         assert!(src.contains(&format!("left out: class template af::{t} ")) && !src.contains(&format!("@cpp_handle(\"af::{t}\")")), "C++14: af::{t} left out: {src}");
     }
     assert!(src.contains("@cpp_handle(\"af::tpacked\")"), "C++14: af::tpacked a handle: {src}");
     // an instance of a template handle on a 32-aligned class (tbox<v32>): below C++17 plain new
-    // doesn't align it, so it doesn't build (T-0645)
+    // doesn't align it, so it doesn't build
     // (and as a function's result, and a class held by handle aligned to 32: nbig)
     for f in ["cpp_aligned_field14_new.volt", "cpp_aligned_field14_result.volt", "cpp_aligned_field14_class.volt"] {
         let o = e.voltc(&["run", f, "--cc", "-std=c++14"]);
@@ -3386,6 +3388,181 @@ fn libraries_link_after_archives() {
     }
 }
 
+#[test]
+fn c_libs() {
+    // C libraries as installed: SQLite's queries and callbacks, zlib's round trip through a macro
+    // that calls its function, libcurl's varargs; one that isn't installed is skipped
+    let e = Env::new("c-libs");
+    let libs = [
+        ("sqlite3.h", "libs/sqlite3.volt", "-lsqlite3", "true\ntrue\ntrue\nname=ann n=1\nname=bo n=11\n2 rows\n12 6 bo\ntrue\n"),
+        ("zlib.h", "libs/zlib.volt", "-lz", "true\ntrue\ntrue 39\ntrue\nvolt volt volt volt volt volt volt volt true\ntrue\n"),
+        ("curl/curl.h", "libs/curl.volt", "-lcurl", "true\ntrue\ntrue\ntrue Unsupported protocol\nexample.com\n"),
+    ];
+    for (header, file, lib, want) in libs {
+        // (Debian keeps curl's in its target's directory)
+        if !installed(header) && !installed(&format!("{}-linux-gnu/{header}", std::env::consts::ARCH)) {
+            eprintln!("skipped {file}: {header} isn't installed");
+            continue;
+        }
+        for backend in ["c", "llvm"] {
+            assert_eq!(ok(e.voltc(&["run", file, "--backend", backend, "--cc", lib]), file), want, "{file} ({backend})");
+        }
+    }
+}
+
+#[test]
+fn c_header_mistake() {
+    // a mistake in a header's inline function, which the import reads past: the C compiler's error
+    // is the header's, and voltc says so instead of calling it a bug of its own
+    let e = Env::new("c-mistake");
+    std::fs::write(e.dir.join("half.h"), "static inline int half(int x) { return x / two; }\n").unwrap();
+    std::fs::write(e.dir.join("half.volt"), "use std::io;\nuse { \"half.h\" } as h;\nfn main() -> void { std::println(\"{}\", h::half(4)); }\n").unwrap();
+    for backend in ["c", "llvm"] {
+        let o = e.voltc(&["run", &e.path("half.volt"), "--backend", backend]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("can't compile a header the program imports: ") && err.contains("half.h:1") && !err.contains("voltc bug"), "{backend}: {err}");
+    }
+}
+
+#[test]
+fn cpp_std_alone() {
+    // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
+    // to_chars writes into a char array a cstr would hide the constness of
+    let e = Env::new("cpp-std-alone");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), "4 1234\nC\ntrue\n", "C++ headers alone ({backend})");
+    }
+}
+
+#[test]
+fn cpp_cxx_flags() {
+    // $CXX's own words reach the import too: the C++ library -stdlib= names is the one read, wrapped
+    // and linked, and a -D holds in the headers (the struct's size)
+    let e = Env::new("cpp-cxx-flags");
+    let run = |cxx: Option<&str>| e.voltc_cxx(&["run", "cpp_cxx_flags.volt"], cxx);
+    if !cfg!(any(target_os = "macos", windows)) {
+        assert_eq!(ok(run(None), "voltc run cpp_cxx_flags.volt"), "libstdc++ 1\n123\n");
+    }
+    assert!(ok(run(Some("c++ -DFROM_CXX=2")), "with CXX=c++ -DFROM_CXX=2").ends_with("+ 2\n123\n"));
+    let clang = common::llvm_tool("clang++");
+    let probe = Command::new(&clang).args(["-stdlib=libc++", "-fsyntax-only", "-x", "c++", "-include", "string", "/dev/null"]).output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped libc++: {clang} -stdlib=libc++ has no headers");
+        return;
+    }
+    assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    // a C++ library named in place of the compiler's own is the only one read, not one of two
+    if cfg!(target_os = "linux") {
+        let said = Command::new(&clang).args(["-stdlib=libc++", "-E", "-v", "-x", "c++", "/dev/null"]).output().unwrap();
+        let said = String::from_utf8_lossy(&said.stderr).into_owned();
+        let dir = said.lines().map(str::trim).find(|l| l.ends_with("c++/v1")).expect("libc++'s directory");
+        std::fs::write(e.dir.join("one.hpp"), "#include <vector>\n#if __has_include(<bits/c++config.h>)\n#error libstdc++ is here too\n#endif\ninline int one() { return 1; }\n").unwrap();
+        std::fs::write(e.dir.join("one.volt"), "use cpp { \"one.hpp\" } as cpp;\nfn main() -> void { val x = cpp::one(); }\n").unwrap();
+        ok(e.voltc_cxx(&["check", &e.path("one.volt")], Some(&format!("{clang} -nostdinc++ -isystem {dir}"))), "with clang++ -nostdinc++ -isystem DIR");
+    }
+}
+
+#[test]
+fn cpp_header_changed() {
+    // an import's probes read its headers precompiled once (kept in Volt's cache): a header that
+    // changes is read again, by the same program
+    let e = Env::new("cpp-changed");
+    let cache = e.path("cache");
+    std::fs::write(e.dir.join("p.volt"), "use std::io;\nuse cpp { \"p.hpp\" } as p;\nfn main() -> void {\n    val b = p::pick::Box<i32>::new(4);\n    std::println(\"{}\", b.twice());\n}\n").unwrap();
+    for k in [2, 3] {
+        std::fs::write(e.dir.join("p.hpp"), format!("#include <vector>\nnamespace pick {{ template <class T> class Box {{ T v; public: Box(T x) : v(x) {{}} T twice() const {{ return v * {k}; }} }}; }}\n")).unwrap();
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").arg(e.path("p.volt")).arg("--std").arg(Path::new(ROOT).join("std")).env("VOLT_CACHE", &cache);
+        assert_eq!(ok(c.output().unwrap(), "voltc run p.volt"), format!("{}\n", 4 * k), "times {k}");
+    }
+}
+
+#[test]
+fn cpp_enum_again() {
+    // enumerators with a value an earlier one has (color::first = red): constants of that one, so
+    // the enum has a variant per value and a match over it is whole
+    let e = Env::new("cpp-enum-again");
+    let want = "red true blue\nred of 3\n4 true\nblue ON\n7 large\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_enum_again.volt", "--backend", backend]), "voltc run cpp_enum_again.volt"), want, "enumerators sharing a value ({backend})");
+    }
+}
+
+#[test]
+fn imported_headers_are_deps() {
+    // the program's own headers an import read, the ones they include too, are in OUT.deps, so a
+    // build tool (bolt) remakes the program when one changes; the system's aren't
+    let e = Env::new("header-deps");
+    std::fs::create_dir_all(e.dir.join("inc")).unwrap();
+    std::fs::write(e.dir.join("v.h"), "#include <stdio.h>\n#include \"inner.h\"\nstatic inline int v(void) { return INNER; }\n").unwrap();
+    std::fs::write(e.dir.join("inner.h"), "#include <from_flag.h>\n#define INNER 1\n").unwrap();
+    std::fs::write(e.dir.join("inc/from_flag.h"), "#define FLAGGED 1\n").unwrap();
+    std::fs::write(e.dir.join("w.hpp"), "#include <vector>\n#include \"deep.hpp\"\ninline int w() { return deep(); }\n").unwrap();
+    std::fs::write(e.dir.join("deep.hpp"), "#pragma once\ninline int deep() { return 2; }\n").unwrap();
+    std::fs::write(e.dir.join("main.volt"), "use std::io;\nuse { \"v.h\" } as c;\nuse cpp { \"w.hpp\" } as cpp;\nfn main() -> void { std::println(\"{} {}\", c::v(), cpp::w()); }\n").unwrap();
+    for backend in ["c", "llvm"] {
+        let exe = e.path(&format!("prog-{backend}{}", std::env::consts::EXE_SUFFIX));
+        ok(e.voltc(&["build", &e.path("main.volt"), "--backend", backend, "--cc", &format!("-I{}", e.path("inc")), "-o", &exe]), "voltc build main.volt");
+        assert_eq!(ok(Command::new(&exe).output().unwrap(), "main.volt's program"), "1 2\n");
+        let deps = std::fs::read_to_string(format!("{exe}.deps")).expect("OUT.deps");
+        let mut names: Vec<_> = deps.lines().map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["deep.hpp", "from_flag.h", "inner.h", "v.h", "w.hpp"], "{backend}: {deps}");
+        assert!(deps.lines().all(|l| Path::new(l).is_absolute()), "{deps}");
+    }
+}
+
+#[test]
+fn cpp_default_between() {
+    // a class template's default argument on a declaration that's neither the first (a friend) nor
+    // the definition, as libc++ 19 has std::vector's: its instances are the template's
+    let e = Env::new("cpp-default-between");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_default_between.volt", "--backend", backend]), "voltc run cpp_default_between.volt"), "15 4\n8\n1.5 8\n12 12\n", "{backend}");
+    }
+}
+
+#[test]
+fn cpp_array_fields() {
+    // array members (numbers, text, enums, pointers, classes, arrays of arrays) are the Volt
+    // struct's fields, in a class and in a class template
+    let e = Env::new("cpp-array-fields");
+    let want = "97 2 60 9\nBLUE 8 5\n84\n1.25 120 8\n15 98\nn 6\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_array_fields.volt", "--backend", backend]), "voltc run cpp_array_fields.volt"), want, "{backend}");
+    }
+}
+
+#[test]
+fn cpp_matrix() {
+    // a class with data() and size() that isn't a container (Eigen's matrices) is held by handle,
+    // its shape and methods kept, where it came back as a std::vec of its numbers
+    let e = Env::new("cpp-matrix");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_matrix.volt", "--backend", backend]), "voltc run cpp_matrix.volt"), "2 3 6 3\n3 2 5\n5\n3 3\n", "{backend}");
+    }
+}
+
+#[test]
+fn cpp_derive7() {
+    // virtual methods called name and drop, which the fns the import makes a subclass from were
+    // called too ("'part_volt_name' is overloaded")
+    let e = Env::new("cpp-derive7");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_derive7.volt", "--backend", backend]), "voltc run cpp_derive7.volt"), "bolt 21 7\npart 3 2\n", "{backend}");
+    }
+}
+
+#[test]
+fn cpp_use_field() {
+    // a public field of an instance whose members are worked out per use (a std::map's pair) has a
+    // getter too, as a declared class's field has: kv.first(), and kv.first as before
+    let e = Env::new("cpp-use-field");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_use_field.volt", "--backend", backend]), "voltc run cpp_use_field.volt"), "ann 30\nbo 4\nann 30\nbo 4\n", "{backend}");
+    }
+}
+
 /// an import whose toolchain isn't there says which program that is and the variable that names
 /// another; and one with no directory of the user's to build in is refused, for /tmp is everyone's
 #[test]
@@ -3524,4 +3701,48 @@ fn inventory_swift() {
         return;
     };
     inventory("swift", &[], &[("SWIFTC", &swiftc)]);
+}
+
+#[test]
+fn cpp_compare() {
+    // a class's <=> gives op_lt, op_le, op_gt and op_ge (and op_eq, when it's defaulted), one outside
+    // the class functions of the same names, and a friend defined in its class is a function: all
+    // three went missing without a word
+    let e = Env::new("cpp-compare");
+    for backend in ["c", "llvm"] {
+        assert_eq!(
+            ok(e.voltc(&["run", "cpp_compare.volt", "--backend", backend]), "voltc run cpp_compare.volt"),
+            "true true false false false\ntrue true\ntrue false\nfalse true volt-3\ntrue false\n",
+            "{backend}"
+        );
+    }
+}
+
+#[test]
+fn cpp_cache_emptied() {
+    // the precompiled headers going away while a build uses them, as when another one empties a full
+    // cache: they're made again, where a std::map "can't be made from nothing"
+    let e = Env::new("cpp-cache-emptied");
+    let cache = e.dir.join("cache");
+    let check = || {
+        let mut c = Command::new(&e.voltc);
+        c.args(["check", "cpp_stdlib.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", &cache);
+        c.stderr(std::process::Stdio::piped());
+        c
+    };
+    ok(check().output().unwrap(), "voltc check cpp_stdlib.volt");
+    let start = std::time::Instant::now();
+    ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
+    let whole = start.elapsed();
+    for part in [3, 5, 7] {
+        let run = check().spawn().unwrap();
+        std::thread::sleep(whole * part / 10);
+        for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
+            let f = f.unwrap().path();
+            if f.extension().is_some_and(|x| x == "pch") {
+                let _ = std::fs::remove_file(f); // (Windows keeps one that's open)
+            }
+        }
+        ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
+    }
 }

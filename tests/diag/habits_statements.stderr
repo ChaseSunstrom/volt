@@ -1,0 +1,298 @@
+error: a declaration is val (or var, to change it later), the name, then its type
+  ┌─ tests/diag/habits_statements.volt:5:5
+  │
+5 │     int count = 5;
+  │     ^^^^^^^^^
+  │
+  = help: val count: i32 = ...;
+
+error: Volt declares with val (or var, to change it later): val name = ...
+  ┌─ tests/diag/habits_statements.volt:9:5
+  │
+9 │     const char* name = "a";
+  │     ^^^^^
+
+error: a declaration is val (or var, to change it later), the name, then its type
+   ┌─ tests/diag/habits_statements.volt:13:5
+   │
+13 │     static int calls = 0;
+   │     ^^^^^^^^^^^^^^^^
+   │
+   = help: static var calls: i32 = ...;
+
+error: a declaration starts with val (or var, to change it later)
+   ┌─ tests/diag/habits_statements.volt:17:5
+   │
+17 │     count: i32 = 5;
+   │     ^^^^^
+   │
+   = help: val count: i32 = ...;
+
+error: a declaration starts with val (or var, to change it later)
+   ┌─ tests/diag/habits_statements.volt:21:5
+   │
+21 │     count := 5;
+   │     ^^^^^
+   │
+   = help: val count = ...;
+
+error: expected ':' or '=', found '['
+   ┌─ tests/diag/habits_statements.volt:25:10
+   │
+25 │     val a[3]: i32 = { 1, 2, 3 };
+   │          ^
+   │
+   = help: an array's size is part of its type: val a: i32[3] = { 1, 2, 3 };
+
+error: expected an expression, found '['
+   ┌─ tests/diag/habits_statements.volt:29:21
+   │
+29 │     val a: i32[3] = [1, 2, 3];
+   │                     ^
+   │
+   = help: an array's values go in braces: { 1, 2, 3 }
+
+error: for goes over a range or a collection
+   ┌─ tests/diag/habits_statements.volt:33:10
+   │
+33 │     for (int i = 0; i < 10; i++) {
+   │          ^^^
+   │
+   = help: for (i) in 0..10 { ... }; with any other step, while (i < 10) { ... i += 2; }
+
+error: expected '(' after if, found 'x'
+   ┌─ tests/diag/habits_statements.volt:38:8
+   │
+38 │     if x == 1 {
+   │        ^
+   │
+   = help: if (...) { ... }
+
+error: expected '(' after for, found 'x'
+   ┌─ tests/diag/habits_statements.volt:43:9
+   │
+43 │     for x in xs {
+   │         ^
+   │
+   = help: for (x) in xs { ... }, or for (i) in 0..10 { ... }
+
+error: this assigns, and a condition is a bool
+   ┌─ tests/diag/habits_statements.volt:48:9
+   │
+48 │     if (x = 2) {
+   │         ^^^^^
+   │
+   = help: compare with ==
+
+error: expected 'else' (an if without { } is a value: if (c) a else b), found ';'
+   ┌─ tests/diag/habits_statements.volt:54:12
+   │
+54 │         f();
+   │            ^
+   │
+   = help: an if that does something has its body in braces: if (c) { ... }
+
+error: expected ')', found 'and'
+   ┌─ tests/diag/habits_statements.volt:58:11
+   │
+58 │     if (a and b) {
+   │           ^^^
+   │
+   = help: Volt writes and as &&
+
+error: expected ';', found '?'
+   ┌─ tests/diag/habits_statements.volt:63:14
+   │
+63 │     return a ? 1 : 2;
+   │              ^
+   │
+   = help: an if is a value: if (a) b else c
+
+error: Volt has no 'elif'
+   ┌─ tests/diag/habits_statements.volt:68:7
+   │
+68 │     } elif (!a) {
+   │       ^^^^
+   │
+   = help: write else if (...) { ... }
+
+error: Volt has no 'switch'
+   ┌─ tests/diag/habits_statements.volt:73:5
+   │
+73 │     switch (a) {
+   │     ^^^^^^
+   │
+   = help: match (x) { 1 => f(), 2 | 3 => g(), default => {} }
+
+error: expected '=>', found number 1
+   ┌─ tests/diag/habits_statements.volt:79:14
+   │
+79 │         case 1: f();
+   │              ^
+   │
+   = help: a match's arm is a pattern, => and what it does, and a ',' goes between two: 1 => f(), default => {}
+
+error: expected ';', found '{'
+   ┌─ tests/diag/habits_statements.volt:84:19
+   │
+84 │     val p = point { x: 1, y: 2 };
+   │                   ^
+   │
+   = help: a struct literal has no type in front, it takes the one that's wanted: val v: point = { ... };
+
+error: a literal's field is set with ':', not '='
+   ┌─ tests/diag/habits_statements.volt:88:22
+   │
+88 │     val p: point = { x = 1, y = 2 };
+   │                      ^^^^^
+   │
+   = help: x: ...
+
+error: expected ';', found 'a'
+   ┌─ tests/diag/habits_statements.volt:92:18
+   │
+92 │     val b = (int)a;
+   │                  ^
+   │
+   = help: a cast goes after its value: x as i32
+
+error: expected ';', found '!'
+   ┌─ tests/diag/habits_statements.volt:96:12
+   │
+96 │     println!("hi");
+   │            ^
+   │
+   = help: Volt has no macros: a function is called without the !
+
+error: expected ';', found '=>'
+    ┌─ tests/diag/habits_statements.volt:100:17
+    │
+100 │     val f = (x) => x + 1;
+    │                 ^^
+    │
+    = help: a closure says what it captures, then its parameters: |a, b| (x: i32) -> i32 { return x + a; }
+
+error: Volt has no 'throw': an error is a value, and it's returned
+    ┌─ tests/diag/habits_statements.volt:104:5
+    │
+104 │     throw error;
+    │     ^^^^^
+    │
+    = help: return parse_error::EMPTY; from a fn that returns parse_error!T
+
+error: expected ';' after ')'
+    ┌─ tests/diag/habits_statements.volt:108:12
+    │
+108 │     f(1, 2)
+    │            ^
+
+error: expected ',' or ')', found ';'
+    ┌─ tests/diag/habits_statements.volt:113:14
+    │
+113 │     f(g(1, 2);
+    │      - this '(' isn't closed
+    │              ^
+
+error: expected a name, found 'match'
+    ┌─ tests/diag/habits_statements.volt:117:9
+    │
+117 │     val match = 1;
+    │         ^^^^^
+    │
+    = help: 'match' is a keyword, so it can't be a name
+
+error: Volt has no power operator
+    ┌─ tests/diag/habits_statements.volt:121:14
+    │
+121 │     return x ** 2;
+    │              ^^
+    │
+    = help: it's x * x, or std::math::pow(x, y) for floats
+
+error: expected an expression, found '++'
+    ┌─ tests/diag/habits_statements.volt:130:5
+    │
+130 │     ++n;
+    │     ^^
+    │
+    = help: it goes after, as a statement of its own: n++;
+
+error: expected an expression, found '.'
+    ┌─ tests/diag/habits_statements.volt:134:12
+    │
+134 │     return .5;
+    │            ^
+    │
+    = help: a number has a digit before its '.': 0.5
+
+error: expected ';', found '.'
+    ┌─ tests/diag/habits_statements.volt:138:13
+    │
+138 │     return 5.;
+    │             ^
+    │
+    = help: a number has a digit after its '.': 5.0
+
+error: expected ',' or ')', found string
+    ┌─ tests/diag/habits_statements.volt:142:19
+    │
+142 │     std::println(f"hello {name}");
+    │                   ^^^^^^^^^^^^^^
+    │
+    = help: a string has no letter in front: std::println("{} {}", a, b) fills in the {}, and std::fmt::format("{} {}", a, b) makes a string of it
+
+error: Volt has no 'goto'
+    ┌─ tests/diag/habits_statements.volt:146:5
+    │
+146 │     goto end;
+    │     ^^^^
+    │
+    = help: break :name leaves the loop labeled so, however deep in it (:name for (x) in xs { ... }), and defer runs f(); on every way out
+
+error: expected ',' or ')', found ':'
+    ┌─ tests/diag/habits_statements.volt:150:10
+    │
+150 │     add(a: 1, b: 2);
+    │          ^
+    │
+    = help: a call's arguments go by their place, without the parameters' names: f(1, 2)
+
+error: struct is for outside functions
+    ┌─ tests/diag/habits_statements.volt:154:5
+    │
+154 │     struct inner {
+    │     ^^^^^^
+    │
+    = help: move it above this one
+
+error: expected a name, found 'else'
+    ┌─ tests/diag/habits_statements.volt:162:9
+    │
+162 │         else => g(),
+    │         ^^^^
+    │
+    = help: the arm for everything else is default => ...
+
+error: expected '(', found '{'
+    ┌─ tests/diag/habits_statements.volt:167:16
+    │
+167 │     if (x) |v| {
+    │                ^
+    │
+    = help: if (x) { ... } has x's value as x inside, and if (val v = x) { ... } as v
+
+error: expected ';', found '?'
+    ┌─ tests/diag/habits_statements.volt:173:8
+    │
+173 │     f()?;
+    │        ^
+    │
+    = help: try f() passes an error up, and x ?? y is y when x is null (or when it's an error)
+
+error: expected ';' after '1'
+    ┌─ tests/diag/habits_statements.volt:176:33
+    │
+176 │ fn same_line() -> i32 { return 1 }
+    │                                 ^
+
+error: aborting due to 38 errors

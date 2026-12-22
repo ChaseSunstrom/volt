@@ -1,5 +1,5 @@
 // a header kept out of Volt's C whose functions nothing defines: the one called directly (no wrapper)
-// panics naming it, as c_kept_undefined.volt's wrapped one does (T-0320)
+// panics naming it, as c_kept_undefined.volt's wrapped one does
 // os: linux
 // (only ELF linkers take a weak reference to what nothing defines and leave it null: Mach-O's refuses
 // it; on Windows this one alone would panic, but c_kept_undefined.h also declares a wrapped function,

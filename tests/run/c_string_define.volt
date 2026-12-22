@@ -1,5 +1,5 @@
 // a string #define imports as a str constant: adjacent literals joined, escapes decoded, a define
-// naming another one (T-0678); a wide one (L"...") isn't bytes and stays out
+// naming another one; a wide one (L"...") isn't bytes and stays out
 use std::io;
 use { "c_string_define.h" } as h;
 

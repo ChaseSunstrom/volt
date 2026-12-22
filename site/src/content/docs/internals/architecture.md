@@ -45,13 +45,13 @@ source ─▶ lexer ─▶ parser ─▶ checker ─▶ typed IR ─┬─▶ cg
 | `errors.volt`, `enums.volt`, `matching.volt` | error unions and optionals, enums, match |
 | `closures.volt`, `asyncs.volt`, `comptime.volt` | closures, async frames, the comptime interpreter |
 | `print.volt` | checked format strings |
-| `cimport.volt`, `cuse.volt`, `cppimport.volt`, `clang.volt` | C and C++ headers (libclang for layouts, C++, and C macros and varargs calls per use) |
+| `cimport.volt`, `cfill.volt`, `cuse.volt`, `cppimport.volt`, `clang.volt` | C and C++ headers (libclang for layouts, C++, what the C parser leaves, and C macros and varargs calls per use) |
 | `langimport.volt`, `rustgen.volt` | `use` of code in other languages (bolt imports it), and instances of its generics |
 | `ir.volt` | the typed IR |
 | `cgen.volt`, `lgen.volt` | the C and LLVM backends |
 | `target.volt` | `--target`: the bare-metal and WebAssembly targets, and voltc's start code for them |
-| `diag.volt`, `suggest.volt` | diagnostics and "did you mean" |
-| `bindings.volt`, `doc.volt`, `lsp.volt`, `lsp_inline.volt` | bindings for other languages, `voltc doc`, the language server |
+| `diag.volt`, `suggest.volt`, `habits.volt` | diagnostics, "did you mean", and how Volt writes what other languages do |
+| `bindings.volt`, `doc.volt`, `lsp.volt`, `lsp_complete.volt`, `lsp_inline.volt` | bindings for other languages, `voltc doc`, the language server |
 | `vm.volt` | Volt embedded in another program (`voltc/embed`), run by LLVM's JIT |
 | `main.volt` | the command line |
 | `sys.volt` | what voltc asks of the system where std has no call for it (build directories, canonical paths, the language server's streams), on Unix and Windows |

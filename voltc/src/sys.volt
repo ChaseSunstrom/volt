@@ -1,7 +1,7 @@
 // What voltc asks of the system itself, where std has no call for it: a private build directory, a
 // file's canonical path, whether input is waiting on stdin, the language server's raw reads and
-// writes, whether stderr is a terminal, and the process's id. POSIX's calls on Unix; on Windows the C
-// runtime's and kernel32's (64-bit only, where they're plain C calls)
+// writes, whether stderr is a terminal, the process's id, and a stack deep enough. POSIX's calls on
+// Unix; on Windows the C runtime's and kernel32's (64-bit only, where they're plain C calls)
 
 namespace sys {
     extern "C" fn mkdtemp(template: u8*) -> cstr?;
@@ -11,6 +11,15 @@ namespace sys {
     extern "C" fn isatty(fd: i32) -> i32;
     extern "C" fn getpid() -> i32;
     extern "C" fn poll(fds: pollfd*, n: u64, timeout: i32) -> i32;
+
+    extern "C" fn getrlimit(what: i32, r: rlimit*) -> i32;
+    extern "C" fn setrlimit(what: i32, r: rlimit*) -> i32;
+
+    // struct rlimit, the soft and the hard limit
+    struct rlimit {
+        now: u64;
+        most: u64;
+    }
 
     // struct pollfd
     struct pollfd {
@@ -182,5 +191,25 @@ fn process_id() -> u64 {
         return @cast<u64>(sys::win::GetCurrentProcessId());
     } else {
         return @cast<u64>(sys::getpid());
+    }
+}
+
+// set how far the stack grows, to `size` bytes (or what the system allows), and say what it was: a
+// deeply nested source takes a deeply nested walk (the parser's MAX_NESTING), more than the usual 8 MB
+// holds. A program started from here would have the same limit, so its caller puts the old one back
+// first. On Windows the exe asks for its stack when it's linked (build.volt): nothing to do, and 0
+fn stack_limit(size: u64) -> u64 {
+    comptime if (@cfg("os", "windows")) {
+        return 0;
+    } else {
+        var r: sys::rlimit = { now: 0, most: 0 };
+        val stack: i32 = 3; // RLIMIT_STACK, on Linux, macOS and the BSDs
+        if (sys::getrlimit(stack, &r) != 0) {
+            return 0;
+        }
+        val was = r.now;
+        r.now = if (size < r.most) size else r.most;
+        sys::setrlimit(stack, &r);
+        return was;
     }
 }

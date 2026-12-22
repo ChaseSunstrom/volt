@@ -9,6 +9,9 @@ use std::mem;
 attach fn unary(this: checker&, op: unop, x: expr&, want: u32?, span: span) -> compile_error!tval {
     match (op) {
         .NEG => {
+            if (is_i128_min(x)) {
+                return this.int_lit(@cast<i128>(@cast<u128>(1) << 127), want);
+            }
             val v = this.c_enum_view(try this.expr(x, want));
             if (v.lit) {
                 match (v.lit) {
@@ -16,6 +19,9 @@ attach fn unary(this: checker&, op: unop, x: expr&, want: u32?, span: span) -> c
                         var w = want;
                         if (w == null) {
                             w = v.ty;
+                        }
+                        if (v.fixed) {
+                            return this.fold_as(0 -% n, v.ty, false, span);
                         }
                         return this.int_lit(0 -% n, w);
                     },
@@ -153,6 +159,48 @@ attach fn unify(this: checker&, a: tval, b: tval, span: span) -> compile_error!(
         return { a: a, b: try this.coerce(b, a.ty, span) };
     }
     return type_diff(fail(span, fmt2("mismatched types {} and {}", this.ty_name(a.ty), this.ty_name(b.ty))));
+}
+
+// the type an operator on the integer literals a (value x) and b (value y) works in, when one has its
+// type already: that one's, the wider of two, or the one the other's value fits (none does: they're
+// untyped, as two plain literals are)
+attach fn fold_ty(this: checker&, a: tval&, x: i128, b: tval&, y: i128) -> u32? {
+    if (!a.fixed && !b.fixed) {
+        return null;
+    }
+    val ka = this.t.int_of(a.ty) ?? return null;
+    val kb = this.t.int_of(b.ty) ?? return null;
+    if (a.ty == b.ty) {
+        return a.ty;
+    }
+    if (a.fixed && b.fixed) {
+        if (ka.widens_to(kb)) {
+            return b.ty;
+        }
+        if (kb.widens_to(ka)) {
+            return a.ty;
+        }
+    }
+    if (a.fixed && ka.fits(y)) {
+        return a.ty;
+    }
+    if (b.fixed && kb.fits(x)) {
+        return b.ty;
+    }
+    return null;
+}
+
+// n, worked out from literals, as a value of int type t: one past t wraps, or is an error when the
+// operator doesn't
+attach fn fold_as(this: checker&, n: i128, t: u32, wrapping: bool, span: span) -> compile_error!tval {
+    val k = this.t.int_of(t) ?? return fails(span, "");
+    if (wrapping) {
+        return this.typed_int(wrap_bits(n, k.bits(), k.signed()), t);
+    }
+    if (!k.fits(n)) {
+        return fail(span, fmt2("{} doesn't fit in {}", num(n), k.fit_name()));
+    }
+    return this.typed_int(n, t);
 }
 
 fn is_cmp_op(op: binop) -> bool {
@@ -296,6 +344,13 @@ fn is_plain_place(e: expr&) -> bool {
     }
 }
 
+fn is_null_lit(e: expr&) -> bool {
+    match (e.kind) {
+        .NULL => { return true; },
+        default => { return false; },
+    }
+}
+
 // Binary operators. The right operand is checked expecting the left's type (so literals adapt),
 // integer constants fold, and integer arithmetic traps on overflow in debug builds.
 attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, span: span) -> compile_error!tval {
@@ -322,6 +377,17 @@ attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, sp
     // a literal past i128's maximum on the left is a u128, the one type that holds it
     if (operand_want == null && past_i128_lit(ae)) {
         operand_want = int_id(int_ty::U128);
+    }
+    if ((op == binop::EQ || op == binop::NE) && (is_null_lit(ae) || is_null_lit(be))) {
+        // a narrowed optional or pointer tested against null again
+        var x = ae;
+        if (is_null_lit(ae)) {
+            x = be;
+        }
+        val whole = this.whole_place(x);
+        if (whole) {
+            return this.compare(op, whole, vpure(NULL_TY, this.ir.zero(VOIDPTR)), span);
+        }
     }
     // a C enum's value is its number to operators, as in C
     val a = this.c_enum_view(try this.expr(ae, operand_want));
@@ -397,6 +463,10 @@ attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, sp
             // a wrapping operator's value wraps in the type it's wanted as; with none yet it stays
             // exact, and wraps when it gets one (coerce)
             val wrapping = op == binop::WADD || op == binop::WSUB || op == binop::WMUL;
+            val ft = this.fold_ty(&a, x, &b, y);
+            if (r != null && ft != null) {
+                return this.fold_as(r ?? 0, ft ?? I32, wrapping, span);
+            }
             if (r != null && wrapping && want != null) {
                 val k = this.t.int_of(want ?? I32);
                 if (k) {
@@ -460,8 +530,9 @@ attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, sp
         },
         default => { return fail(span, fmt2("can't use {} on {}", S(binop_text(op)), this.ty_name(t))); },
     }
+    val pure = pre.len == 0 && av.pure && bv.pure && this.opts.release;
     var r = vnew(t, this.wrap_pre(move pre, c, t));
-    r.pure = av.pure && bv.pure && this.opts.release;
+    r.pure = pure;
     return r;
 }
 
@@ -547,8 +618,9 @@ attach fn vector_binary(this: checker&, op: binop, a: tval, b: tval, span: span)
     put(&pair, b);
     val pre = this.seq_vals(&pair);
     val t = a.ty;
+    val pure = pre.len == 0 && pair.at(0).pure && pair.at(1).pure;
     var r = vnew(t, this.wrap_pre(move pre, this.ir.binary(oo, pair.at(0).c, pair.at(1).c, t), t));
-    r.pure = pair.at(0).pure && pair.at(1).pure;
+    r.pure = pure;
     return r;
 }
 
@@ -667,7 +739,13 @@ attach fn pointer_arith(this: checker&, op: binop, a: tval, b: tval, span: span)
         return vnew(isz, this.wrap_pre(move pre, c, isz));
     }
     if (!ap && bp && op == binop::ADD) {
-        return this.pointer_arith(op, b, a, span); // n + p is p + n, like C
+        // n + p is p + n, like C, with n still evaluated first
+        var pair: std::vec<tval> = {};
+        put(&pair, a);
+        put(&pair, b);
+        val pre = this.seq_vals(&pair);
+        val r = (try this.pointer_arith(op, *pair.at(1), *pair.at(0), span)) ?? return null;
+        return vnew(r.ty, this.wrap_pre(move pre, r.c, r.ty));
     }
     if (ap && !bp && (op == binop::ADD || op == binop::SUB)) {
         var bb = b;
@@ -904,8 +982,9 @@ attach fn compare(this: checker&, op: binop, a: tval, b: tval, span: span) -> co
         default => {},
     }
     val code = c ?? return fail(span, fmt3("can't compare {} with {}{}", this.ty_name(av.ty), S(sym), this.op_hint(av.ty, "==")));
+    val pure = pre.len == 0 && av.pure && bv.pure;
     var r = vnew(BOOL, this.wrap_pre(move pre, code, BOOL));
-    r.pure = av.pure && bv.pure;
+    r.pure = pure;
     return r;
 }
 
@@ -991,26 +1070,27 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     this.note_write(&l);
     this.note_mut(&l);
     if (op == null) {
-        // a narrowed optional takes either its payload type or the full optional back; a narrowed
-        // pointer is always stored whole (its checked read would trap on a null one)
+        // a narrowed optional or pointer is always stored whole, so it takes a value or null (and
+        // storing one isn't a read of what it holds, which is checked)
         val key = this.place_key(le);
         if (key) {
             val lo = this.lookup_local(key);
             if (lo != null && (lo ?? { c: 0, ty: 0, mutable: false }).orig_c != null) {
                 val loc = lo ?? { c: 0, ty: 0, mutable: false };
-                val r = try this.expr(re, l.ty);
+                var want = l.ty;
+                if (this.t.opt_inner(loc.orig_ty) != null) {
+                    want = loc.orig_ty;
+                }
+                val r = try this.expr(re, want);
                 this.note_store(&l, &r);
                 this.assigned(le, l.ty, span);
                 if (fresh) {
                     this.note_loan(fresh, fresh_name, &r);
                 }
-                if (!this.coercible(&r, l.ty) || this.narrow_recheck(&loc)) {
-                    var whole = vpure(loc.orig_ty, loc.orig_c ?? 0);
-                    whole.lv = true;
-                    whole.mutable = l.mutable;
-                    return this.store(whole, r, re.span);
-                }
-                return this.store(l, r, re.span);
+                var whole = vpure(loc.orig_ty, loc.orig_c ?? 0);
+                whole.lv = true;
+                whole.mutable = l.mutable;
+                return this.store(whole, r, re.span);
             }
         }
         val rr = try this.expr(re, l.ty);
@@ -1049,7 +1129,17 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     // evaluate the target once
     var pre: std::vec<u32> = {};
     var target = l.c;
-    if (!l.pure) {
+    var checked = false; // a narrowed optional's place, which checks that it holds a value
+    match (this.ir.at(l.c).kind) {
+        .DEREF(p) => {
+            match (this.ir.at(p).kind) {
+                .SEQ(ss, v) => { checked = true; },
+                default => {},
+            }
+        },
+        default => {},
+    }
+    if (!l.pure || checked) {
         val pt = this.t.ref_to(place_ty);
         val p = this.tmp_local("p", pt);
         put(&pre, this.ir.decl(p.id, this.ir.addr(l.c, pt)));
@@ -1058,6 +1148,12 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     var cur = l;
     cur.c = target;
     cur = this.c_enum_view(cur);
+    if (!r.pure && this.reads_shared(cur.c)) {
+        // it's read before r runs, which might change it
+        val t = this.tmp_local("s", cur.ty);
+        put(&pre, this.ir.decl(t.id, cur.c));
+        cur.c = t.c;
+    }
     var v = vnew(0, 0);
     val is_ptr = this.t.get(lty);
     var ptr_target = false;
@@ -1149,7 +1245,7 @@ attach fn store(this: checker&, l: tval, r: tval, span: span) -> compile_error!t
 attach fn cast(this: checker&, x: expr&, to: u32, span: span) -> compile_error!tval {
     var v = try this.expr(x, to);
     // a literal made an f64 (or narrower) by `as` is that value from here on: an f128 reads it widened,
-    // not the literal's own binary128 (T-0477)
+    // not the literal's own binary128
     if (to != F128 && this.t.is_float(to)) {
         match (v.lit ?? lit::INT(0)) {
             .FLOAT(f, q) => { v.lit = lit::FLOAT(f, std::softfloat::f64_to_f128(@bitcast<u64>(f))); },
@@ -1221,7 +1317,7 @@ attach fn cast(this: checker&, x: expr&, to: u32, span: span) -> compile_error!t
         r.pure = v.pure;
         return r;
     }
-    return this.coerce(v, to, span);
+    return this.take_into(v, to, span); // (into a trait value or an optional: an owned one moves in)
 }
 
 // ---------- operators of structs and enums ----------
@@ -1327,7 +1423,7 @@ attach fn op_pair(this: checker&, op: binop, a: tval, b: tval, ae: expr&, be: ex
     var pair: std::vec<tval> = {};
     put(&pair, a);
     put(&pair, b);
-    var pre = this.seq_vals(&pair);
+    var pre = this.seq_sides(&pair);
     var recv = *pair.at(0);
     var arg = *pair.at(1);
     var args: std::vec<expr> = {};

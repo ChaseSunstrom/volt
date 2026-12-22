@@ -17,6 +17,15 @@ namespace mem {
     // n bytes from s to d, which don't overlap (bare metal has its own memcpy in std::bare)
     @attributes([@intrinsic("volt_memcpy")])
     fn c_memcpy(d: void*, s: void*, n: usize) -> void*;
+    // std::thread's, bound again here: every program loads std::mem, and few need the rest of that file
+    @attributes([@intrinsic("volt_rt_atomic_cas32")])
+    fn cas32(p: i32&, expected: i32, desired: i32) -> bool;
+    @attributes([@intrinsic("volt_rt_atomic_swap32")])
+    fn swap32(p: i32&, v: i32) -> i32;
+    @attributes([@intrinsic("volt_rt_wait")])
+    fn rt_wait(word: i32&, expected: i32) -> void;
+    @attributes([@intrinsic("volt_rt_wake")])
+    fn rt_wake(word: i32&, all: bool) -> void;
 
     // What everything in std that owns memory allocates through: box, vec, string, map, set, deque,
     // heap, sorted_map, shared, channel, and the functions that return such values. A failed malloc or
@@ -39,21 +48,34 @@ namespace mem {
     // realloc against it, so a caller that gives back a different size (which would corrupt a free
     // list) stops right there. On bare metal (no OS) it's the heap's allocator as is, since a chunk can
     // be more memory than the board has. Empty, so a box using it is just a pointer.
-    // ponytail: freed small blocks stay on their free list (memory isn't handed back to the system,
-    // and a thread's lists outlive it); trim them if a long-running program needs that.
+    // A block goes on the list of the thread that frees it, wherever it came from. So that one thread
+    // can free what another allocates for as long as it likes, a thread keeps two lists of SMALL_CHUNK
+    // bytes at most for each size; more than that, and all of them when it ends, go where any thread can
+    // take them. None of it is handed back to the system: a program keeps what it had at its peak.
     public struct default_allocator;
 
     val SMALL_MAX: usize = 256;
     val SMALL_CHUNK: usize = 65536;
     val HEADER: usize = 16; // debug builds: the block's size, keeping 16-byte alignment
 
-    // each size class's free list on this thread: the first block's address (0: empty); a free block
-    // holds the next one's. Class c holds c * 16-byte blocks, 1 to 16 (0 is never used: n bytes are
-    // class (n + 15) / 16, which doesn't wrap at n = 0 the way (n - 1) / 16 would. gcc copies paths it
-    // never runs, a size of 0 among them, and a wrapped class there is a thread-local offset too big
-    // for the instruction: the link fails)
+    // each size class's free list on this thread: the first block's address (0: empty). A free block
+    // holds the next one's, then how many bytes the list has from this block on. Class c holds c *
+    // 16-byte blocks, 1 to 16 (0 is never used: n bytes are class (n + 15) / 16, which doesn't wrap at
+    // n = 0 the way (n - 1) / 16 would. gcc copies paths it never runs, a size of 0 among them, and a
+    // wrapped class there is a thread-local offset too big for the instruction: the link fails)
     @attributes([@thread_local])
     var small_free: usize[17];
+
+    // a second list, full or 0: taken from when small_free is empty, and what a full small_free
+    // becomes. With two, a thread that frees and allocates around that point doesn't go to
+    // small_shared every time
+    @attributes([@thread_local])
+    var small_spare: usize[17];
+
+    // each class's lists that no thread holds, for any to take. A list's first block holds the next
+    // list where its byte count was
+    var small_shared: usize[17];
+    var small_lock: i32 = 0; // for small_shared: 0 free, 1 held, 2 held and someone may be waiting
 
     // n bytes' size class
     fn class_of(n: usize) -> usize {
@@ -70,18 +92,35 @@ namespace mem {
         return try small_refill(c);
     }
 
-    // class c's list is empty: a new chunk cut into its blocks, the first one returned (out of line,
-    // so what's inlined into callers is just the pop above)
+    // class c's list is empty: the spare one, one from small_shared or a new chunk cut into blocks, the
+    // first block returned (out of line, so what's inlined into callers is just the pop above)
     @attributes([@noinline])
     fn small_refill(c: usize) -> mem_error!(void*) {
+        var list = small_spare[c];
+        small_spare[c] = 0;
+        if (list == 0) {
+            lock_shared();
+            list = small_shared[c];
+            if (list != 0) {
+                small_shared[c] = *second_word(list);
+            }
+            unlock_shared();
+        }
+        if (list != 0) {
+            small_free[c] = *@cast<usize*>(list);
+            return @cast<void*>(list);
+        }
         val size = c * 16;
         val chunk = @cast<usize>(c_malloc(SMALL_CHUNK) ?? return mem_error::OUT_OF_MEMORY);
         // the first block is this one; the rest go on the list, in address order
         var next: usize = 0;
+        var left: usize = 0;
         var i = SMALL_CHUNK / size - 1;
         while (i > 0) {
             val b = chunk + i * size;
             *@cast<usize*>(b) = next;
+            left += size;
+            *second_word(b) = left;
             next = b;
             i -= 1;
         }
@@ -94,8 +133,71 @@ namespace mem {
         if (b == 0) {
             return;
         }
-        *@cast<usize*>(b) = small_free[c];
+        val head = small_free[c];
+        var held = c * 16;
+        if (head != 0) {
+            held += *second_word(head);
+            if (held > SMALL_CHUNK) {
+                small_full(b, c);
+                return;
+            }
+        }
+        *@cast<usize*>(b) = head;
+        *second_word(b) = held;
         small_free[c] = b;
+    }
+
+    // class c's list is as long as they get: it's the spare one now, and b starts another
+    @attributes([@noinline])
+    fn small_full(b: usize, c: usize) -> void {
+        small_share(small_spare[c], c);
+        small_spare[c] = small_free[c];
+        *@cast<usize*>(b) = 0;
+        *second_word(b) = c * 16;
+        small_free[c] = b;
+    }
+
+    // a list (0: none) for any thread to take
+    fn small_share(list: usize, c: usize) -> void {
+        if (list == 0) {
+            return;
+        }
+        lock_shared();
+        *second_word(list) = small_shared[c];
+        small_shared[c] = list;
+        unlock_shared();
+    }
+
+    // this thread is about to end (std::thread's call this): its lists are for the others now
+    fn thread_done() -> void {
+        comptime if (@cfg("release") && @cfg("hosted")) {
+            for (c) in 1..small_free.len {
+                small_share(small_free[c], c);
+                small_share(small_spare[c], c);
+                small_free[c] = 0;
+                small_spare[c] = 0;
+            }
+        }
+    }
+
+    // where a free block has its second word
+    fn second_word(b: usize) -> usize* {
+        return @cast<usize*>(b + @sizeof(usize));
+    }
+
+    fn lock_shared() -> void {
+        if (cas32(&small_lock, 0, 1)) {
+            return;
+        }
+        while (swap32(&small_lock, 2) != 0) {
+            rt_wait(&small_lock, 2);
+        }
+    }
+
+    fn unlock_shared() -> void {
+        if (swap32(&small_lock, 0) == 2) {
+            rt_wake(&small_lock, false);
+        }
     }
 
     // n bytes of T's go in the small blocks

@@ -1,8 +1,13 @@
 // Fuzzing, seeded so a failure repeats. checker_survives_mutants: broken variants of the test
 // programs (a token deleted, doubled or swapped, lines swapped or dropped, the file cut short) must
-// get diagnostics, never a crash or a hang. VOLT_FUZZ=N checks N mutants (default 1500) and
-// VOLT_FUZZ_SEED=S starts elsewhere; what fails is saved under target/tmp/fuzz.
+// get diagnostics, never a crash or a hang. checker_survives_extremes does the same with sources no one
+// writes by hand: nesting thousands deep, a 1 MB line, bytes that aren't text. backends_agree: random
+// programs print the same through both backends, debug and release. VOLT_FUZZ=N checks N mutants
+// (default 1500) and N/20 programs, and VOLT_FUZZ_SEED=S starts elsewhere; what fails is saved under
+// target/tmp/fuzz and fuzz-backends.
 mod common;
+#[path = "fuzz/wide.rs"]
+mod wide;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -146,6 +151,76 @@ fn checker_survives_mutants() {
     assert!(bad.is_empty(), "{} of {n} mutants crash or hang voltc check (seed {seed:#x}):\n{}", bad.len(), bad.join("\n"));
 }
 
+/// nesting too deep for the stack is an error, and as deep as the parser allows it works; what makes
+/// a parser try things twice takes no longer for being nested; a line may be as long as a file
+#[test]
+fn checker_survives_extremes() {
+    // (what goes before, one level's opening, what's inside, one level's closing, what goes after)
+    let shapes = [
+        ("parens", "fn main() -> void { val x = ", "(", "1", ")", "; }"),
+        ("unclosed parens", "fn main() -> void { val x = ", "(", "", "", ""),
+        ("calls", "fn main() -> void { val x = ", "f(", "1", ")", "; }"),
+        ("sum", "fn main() -> void { val x = ", "1 + ", "1", "", "; }"),
+        ("not", "fn main() -> void { val x = ", "!", "true", "", "; }"),
+        ("fields", "fn main() -> void { val x = a", ".b", "", "", "; }"),
+        ("value ifs", "fn main() -> void { val x = ", "if (true) 1 else ", "1", "", "; }"),
+        ("blocks", "fn main() -> void { ", "{", "", "}", " }"),
+        ("else ifs", "fn main() -> void { ", "if (true) { } else ", "{ }", "", " }"),
+        ("ifs", "fn main() -> void { ", "if (true) { ", "", "}", " }"),
+        ("matches", "fn main() -> void { ", "match (1) { default => { ", "", "} }", " }"),
+        ("closures", "fn main() -> void { ", "val f = || () { ", "", "};", " }"),
+        ("literals", "fn main() -> void { val x: i32 = ", "{ a: ", "1", " }", "; }"),
+        ("generics", "fn main() -> void { val x: ", "std::vec<", "i32", ">", " = {}; }"),
+        ("pointers", "fn main() -> void { val x: i32", "*", "", "", " = null; }"),
+        ("arrays", "fn main() -> void { val x: i32", "[1]", "", "", " = {}; }"),
+        ("fn types", "fn main() -> void { val x: ", "fn(", "i32", ") -> void", " = f; }"),
+        ("patterns", "fn main() -> void { match (1) { ", ".a(", "b", ")", " => {} } }"),
+        ("namespaces", "", "namespace a { ", "", "}", " fn main() -> void { }"),
+        ("structs", "type t = ", "struct { a: ", "i32", "; }", "; fn main() -> void { }"),
+    ];
+    let mut sources: Vec<(String, Vec<u8>, &str)> = Vec::new();
+    for (name, before, open, inside, close, after) in shapes {
+        for n in [100, 100_000] {
+            let text = format!("{before}{}{inside}{}{after}\n", open.repeat(n), close.repeat(n));
+            sources.push((format!("{name}, {n} deep"), text.into_bytes(), if n > 1000 { "nests more than" } else { "" }));
+        }
+    }
+    // each of these is a type or an expression only once all of it is read
+    for (name, open, close) in [("@sizeof(f(", "@sizeof(f(", ") + 1)"), ("@cast<i32>(f(", "@cast<i32>(f(", ") + 1)"), ("@sizeof(S[", "@sizeof(S[", "])"), ("std::vec<", "std::vec<", "")] {
+        sources.push((format!("{name} nested"), format!("fn main() -> void {{ val x = {}1{}; }}\n", open.repeat(60), close.repeat(60)).into_bytes(), "error"));
+    }
+    sources.push(("a 1 MB line".into(), format!("fn main() -> void {{ var x = 0; {}}}\n", "x = 1; ".repeat(150_000)).into_bytes(), ""));
+    sources.push(("a 100 KB number".into(), format!("fn main() -> void {{ val x = {}; }}\n", "9".repeat(100_000)).into_bytes(), "too big"));
+    sources.push(("many errors".into(), "fn f( -> void { }\n".repeat(20_000).into_bytes(), "aborting due to"));
+    let never_changed: String = (0..20_000).map(|i| format!("fn f{i}(var x: i32) -> i32 {{ return x; }}\n")).collect();
+    sources.push(("many warnings".into(), (never_changed + "fn main() -> void { }\n").into_bytes(), "warning"));
+    sources.push(("NULs".into(), vec![0; 1000], "0x00"));
+    sources.push(("Latin-1".into(), b"fn main() -> void { val x = \xe9; }\n".to_vec(), "isn't"));
+    sources.push(("UTF-16".into(), b"\xff\xfef\0n\0 \0".to_vec(), "UTF-16"));
+    sources.push(("a byte order mark and CRLF".into(), b"\xef\xbb\xbffn main() -> void {\r\n}\r\n".to_vec(), ""));
+    sources.push(("nothing".into(), Vec::new(), "no main function"));
+
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("extremes");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let mut bad = Vec::new();
+    for (i, (what, text, want)) in sources.iter().enumerate() {
+        let f = out.join(format!("x{i}.volt"));
+        std::fs::write(&f, text).unwrap();
+        let o = common::run_for(Command::new(common::voltc()).arg("check").arg(&f).arg("--std").arg(Path::new(ROOT).join("std")), 60);
+        let err = String::from_utf8_lossy(&o.stderr);
+        // (one asked nothing of may still have errors: most shapes aren't a program that makes sense. And
+        // errors are cut off at --error-limit, warnings aren't)
+        if !matches!(o.code, Some(0) | Some(1)) || !err.contains(want) || (want.is_empty() && err.contains("nests more than")) || (err.len() > 20_000 && *want != "warning") {
+            let how = if o.timed_out { "takes over a minute".to_string() } else { format!("exits {:?}, {} bytes of errors", o.code, err.len()) };
+            bad.push(format!("{what} ({}) {how}: {}", f.display(), err.chars().take(300).collect::<String>()));
+        } else {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 // ---- backends_agree: random programs that always end, through both backends, debug and release
 
 const TYS: [(&str, u32, bool); 5] = [("u64", 64, false), ("u32", 32, false), ("u8", 8, false), ("i64", 64, true), ("i32", 32, true)];
@@ -204,7 +279,7 @@ impl Gen {
                 let from = self.rng.below(TYS.len());
                 format!("@cast<{ty}>({})", self.expr(from, depth - 1))
             }
-            // the arms cast: a literal arm is i32 before the other arm is seen (T-0264)
+            // the arms cast: a literal arm is i32 before the other arm is seen
             7 => format!("(if ({}) @cast<{ty}>({}) else @cast<{ty}>({}))", self.cond(depth - 1), self.expr(t, depth - 1), self.expr(t, depth - 1)),
             8 if t == 0 => format!("arr[@cast<usize>({} & 7)]", self.expr(0, depth - 1)),
             // no calls in loops, so the work stays small: each function runs its loops a few times
@@ -326,7 +401,7 @@ impl Gen {
 
 #[test]
 fn backends_agree() {
-    let n = (env_num("VOLT_FUZZ", 1500) / 40).max(1);
+    let n = (env_num("VOLT_FUZZ", 1500) / 20).max(1);
     let seed = env_num("VOLT_FUZZ_SEED", 0x5eed);
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz-backends");
     let _ = std::fs::remove_dir_all(&out);
@@ -340,10 +415,13 @@ fn backends_agree() {
             let (out, voltc, std_dir, bad) = (&out, &voltc, &std_dir, &bad);
             sc.spawn(move || {
                 for i in (t..n).step_by(threads as usize) {
-                    let src = Gen::program(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ (i + 1));
+                    // the two kinds of program take turns
+                    let own = seed.wrapping_mul(0x9E3779B97F4A7C15) ^ (i + 1);
+                    let (src, may_panic) = if i % 2 == 0 { (Gen::program(own), false) } else { wide::Wide::program(own) };
                     let f = out.join(format!("p{i}.volt"));
                     std::fs::write(&f, &src).unwrap();
                     let mut runs = Vec::new();
+                    let mut panicked = false;
                     for (backend, release) in [("c", false), ("llvm", false), ("c", true), ("llvm", true)] {
                         let mut c = Command::new(voltc);
                         c.args(["run"]).arg(&f).arg("--std").arg(std_dir).args(["--backend", backend]);
@@ -353,10 +431,18 @@ fn backends_agree() {
                         let o = common::run_for(&mut c, 60);
                         let what = format!("{backend}{}", if release { " --release" } else { "" });
                         let code = if o.timed_out { Some(124) } else { o.code };
-                        let text = if o.success() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { format!("exit {code:?}: {}", String::from_utf8_lossy(&o.stderr).lines().take(3).collect::<Vec<_>>().join(" / ")) };
+                        let mut text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if !o.success() {
+                            let err = String::from_utf8_lossy(&o.stderr).lines().take(3).collect::<Vec<_>>().join(" / ");
+                            panicked |= !release && err.contains("panic: integer overflow");
+                            text += &format!("\nexit {code:?}: {err}");
+                        }
                         runs.push((what, text));
                     }
-                    if runs.iter().any(|r| r.1 != runs[0].1) || runs[0].1.starts_with("exit") {
+                    // (release doesn't check for the overflow that stopped the debug build: it goes on)
+                    let stopped = may_panic && panicked;
+                    let release_differs = runs[2].1 != runs[3].1 || (!stopped && runs[2].1 != runs[0].1);
+                    if runs[0].1 != runs[1].1 || release_differs || runs[2].1.contains("\nexit ") {
                         let all: Vec<String> = runs.iter().map(|(w, t)| format!("  {w}: {t}")).collect();
                         bad.lock().unwrap().push(format!("{} (program {i}):\n{}", f.display(), all.join("\n")));
                     } else {

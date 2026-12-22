@@ -159,6 +159,7 @@ int volt_win_vsnprintf(char *, size_t, const char *, va_list) VOLT_SYM("__mingw_
 #define volt_win_vsnprintf volt_vsnprintf
 #endif
 int volt_win_write(int, const void *, unsigned) VOLT_SYM("_write");
+#define volt_write(fd, p, n) ((ptrdiff_t)volt_win_write(fd, p, (unsigned)((n) < 0x40000000u ? (n) : 0x40000000u)))
 VOLT_RT_LINKAGE int volt_vdprintf(int fd, const char *fmt, va_list ap) {
     char small[1024];
     va_list again;
@@ -182,18 +183,23 @@ VOLT_RT_LINKAGE int volt_dprintf(int fd, const char *fmt, ...) {
     va_end(ap);
     return n;
 }
-/* stdin, stdout and stderr in binary mode, as main starts: "\n" goes out as written and "\r\n"
-   comes in as read, as on every other system (the C runtime's text mode would write "\r\n" and
-   read it as "\n", so a message framed by its byte count, the language server's, came up short) */
-int volt_win_setmode(int, int) VOLT_SYM("_setmode");
-VOLT_RT_LINKAGE void volt_rt_binary_stdio(void) {
-    volt_win_setmode(0, 0x8000);
-    volt_win_setmode(1, 0x8000);
-    volt_win_setmode(2, 0x8000);
-}
+/* called as main starts (runtime.h): stdin, stdout and stderr in binary mode, UTF-8 to a console, and
+   the arguments in UTF-8 */
+void volt_rt_binary_stdio(void);
 #else
 /* nothing to change elsewhere (a program checked with --cfg os=windows still calls it) */
 VOLT_RT_LINKAGE void volt_rt_binary_stdio(void) {}
+ptrdiff_t volt_write(int, const void *, size_t) VOLT_SYM("write");
+#endif
+/* whether the last call failed only because a signal handler ran (EINTR, 4 everywhere) */
+#if defined(__linux__) && !defined(__ANDROID__)
+int *volt_errno_at(void) VOLT_SYM("__errno_location");
+#define VOLT_INTERRUPTED() (*volt_errno_at() == 4)
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+int *volt_errno_at(void) VOLT_SYM("__error");
+#define VOLT_INTERRUPTED() (*volt_errno_at() == 4)
+#else
+#define VOLT_INTERRUPTED() 0
 #endif
 
 typedef struct { const uint8_t *ptr; size_t len; } volt_str;
@@ -331,6 +337,37 @@ VOLT_FIT(i8, int8_t, uint8_t) VOLT_FIT(i16, int16_t, uint16_t) VOLT_FIT(i32, int
 VOLT_FIT(i128, volt_i128, volt_u128)
 VOLT_FIT(u8, uint8_t, uint8_t) VOLT_FIT(u16, uint16_t, uint16_t) VOLT_FIT(u32, uint32_t, uint32_t) VOLT_FIT(u64, uint64_t, uint64_t)
 VOLT_FIT(u128, volt_u128, volt_u128)
+/* Signed division and remainder in a release build, where the divisor may be -1: the smallest value
+   divided by it wraps to itself, remainder 0 (C leaves both undefined, and x86's idiv stops the
+   program). Debug builds check first and use plain / and % */
+#define VOLT_SDIV(N, T, UT) \
+    static inline T volt_div_##N(T a, T b) { return b == -1 ? (T)(0 - (UT)a) : (T)(a / b); } \
+    static inline T volt_rem_##N(T a, T b) { return b == -1 ? 0 : (T)(a % b); }
+VOLT_SDIV(i8, int8_t, uint8_t) VOLT_SDIV(i16, int16_t, uint16_t) VOLT_SDIV(i32, int32_t, uint32_t)
+VOLT_SDIV(i64, int64_t, uint64_t) VOLT_SDIV(i128, volt_i128, volt_u128) VOLT_SDIV(isize, ptrdiff_t, size_t)
+/* A float converted to an int: toward zero, what's past the int's range to its nearest end and a NaN
+   to 0, as LLVM's fptosi.sat and fptoui.sat give (a C cast leaves both undefined). volt_f64_to_i32
+   takes any float up to a double, volt_f128_to_i32 a quad; a narrower or odd-width int's result comes
+   through volt_sat_i32(volt_f64_to_i32(x), 7) */
+#define VOLT_I128_MAX ((volt_i128)((volt_u128)-1 >> 1))
+#define VOLT_FLOAT_TO(N, T, MIN, MAX, LO, HI, QLO, QHI) \
+    static inline T volt_f64_to_##N(double x) { return x != x ? 0 : x <= LO ? MIN : x >= HI ? MAX : (T)x; } \
+    static inline T volt_f128_to_##N(volt_f128 x) { \
+        return volt_q_ne(x, x) ? 0 : volt_q_le(x, volt_q_hex(LO, QLO, 0)) ? MIN : volt_q_ge(x, volt_q_hex(HI, QHI, 0)) ? MAX : (T)volt_q_to(N, x); \
+    }
+VOLT_FLOAT_TO(i32, int32_t, INT32_MIN, INT32_MAX, -0x1p31, 0x1p31, 0xC01E000000000000ULL, 0x401E000000000000ULL)
+VOLT_FLOAT_TO(i64, int64_t, INT64_MIN, INT64_MAX, -0x1p63, 0x1p63, 0xC03E000000000000ULL, 0x403E000000000000ULL)
+VOLT_FLOAT_TO(i128, volt_i128, -VOLT_I128_MAX - 1, VOLT_I128_MAX, -0x1p127, 0x1p127, 0xC07E000000000000ULL, 0x407E000000000000ULL)
+VOLT_FLOAT_TO(u32, uint32_t, 0, UINT32_MAX, 0x0p0, 0x1p32, 0, 0x401F000000000000ULL)
+VOLT_FLOAT_TO(u64, uint64_t, 0, UINT64_MAX, 0x0p0, 0x1p64, 0, 0x403F000000000000ULL)
+VOLT_FLOAT_TO(u128, volt_u128, 0, (volt_u128)-1, 0x0p0, 0x1p128, 0, 0x407F000000000000ULL)
+#define VOLT_SAT(N, T, UT) \
+    static inline T volt_sat_##N(T v, unsigned n) { \
+        T hi = (T)((T)-1 < (T)0 ? ((UT)1 << (n - 1)) - 1 : ((UT)1 << n) - 1), lo = (T)-1 < (T)0 ? -hi - 1 : 0; \
+        return v < lo ? lo : v > hi ? hi : v; \
+    }
+VOLT_SAT(i32, int32_t, uint32_t) VOLT_SAT(i64, int64_t, uint64_t) VOLT_SAT(i128, volt_i128, volt_u128)
+VOLT_SAT(u32, uint32_t, uint32_t) VOLT_SAT(u64, uint64_t, uint64_t) VOLT_SAT(u128, volt_u128, volt_u128)
 /* Atomics for libraries (std::thread binds them with @intrinsic): sequentially consistent load, store,
    swap, add (giving the old value) and compare-and-swap on 32- and 64-bit words */
 #define VOLT_ATOMICS(N, T) \
@@ -388,6 +425,10 @@ extern void *volt_c_stdout VOLT_SYM("__stdoutp");
 #elif defined(__linux__)
 #define VOLT_C_STDOUT 1
 extern void *volt_c_stdout VOLT_SYM("stdout");
+#elif defined(_WIN32)
+#define VOLT_C_STDOUT 1
+void *volt_c_stream(unsigned) VOLT_SYM("__acrt_iob_func");
+#define volt_c_stdout volt_c_stream(1)
 #endif
 #if defined(VOLT_C_STDOUT) && defined(__GLIBC__)
 size_t volt_fwrite(const void *, size_t, size_t, void *) VOLT_SYM("fwrite_unlocked");
@@ -399,10 +440,20 @@ VOLT_RT_LINKAGE void volt_to_stdout(void *ctx, volt_str s) {
 #ifdef VOLT_C_STDOUT
     volt_fwrite(s.ptr, 1, s.len, volt_c_stdout);
 #else
-    volt_printf("%.*s", (int)s.len, (const char *)s.ptr);
+    volt_printf("%.*s", s.len < 0x7fffffff ? (int)s.len : 0x7fffffff, (const char *)s.ptr);
 #endif
 }
-VOLT_RT_LINKAGE void volt_to_stderr(void *ctx, volt_str s) { (void)ctx; volt_dprintf(2, "%.*s", (int)s.len, (const char *)s.ptr); }
+VOLT_RT_LINKAGE void volt_to_stderr(void *ctx, volt_str s) {
+    (void)ctx;
+    /* every byte, a NUL too (printf's %s would stop there) */
+    while (s.len) {
+        ptrdiff_t n = volt_write(2, s.ptr, s.len);
+        if (n < 0 && VOLT_INTERRUPTED()) continue;
+        if (n <= 0) return;
+        s.ptr += n;
+        s.len -= (size_t)n;
+    }
+}
 VOLT_RT_LINKAGE volt_sink *volt_stdout(void) { static volt_sink s = { volt_to_stdout, 0 }; return &s; }
 VOLT_RT_LINKAGE volt_sink *volt_stderr(void) { static volt_sink s = { volt_to_stderr, 0 }; return &s; }
 /* printf-style text to a sink; the streams take it straight, a writer gets it in one piece */
@@ -547,7 +598,7 @@ VOLT_RT_LINKAGE void volt_fmt_c(const volt_sink *s, uint32_t cp, uint32_t fill, 
     volt_pad(s, fill, align, flags, width, false, "", 0, b, n);
 }
 VOLT_RT_LINKAGE void volt_fmt_u(const volt_sink *s, volt_u128 v, int neg, uint32_t fill, int align, int flags, int width, int type) {
-    if (type == 'c') { volt_fmt_c(s, (uint32_t)v, fill, align, flags, width); return; }
+    if (type == 'c') { volt_fmt_c(s, v > 0x10FFFF ? 0xFFFD : (uint32_t)v, fill, align, flags, width); return; }
     unsigned base = type == 'x' || type == 'X' ? 16 : type == 'b' ? 2 : type == 'o' ? 8 : 10;
     const char *digits = type == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
     char buf[130];
@@ -637,6 +688,8 @@ extern int volt_argc;
 extern char **volt_argv;
 int volt_rt_argc(void);
 volt_str volt_rt_arg(int i);
+/* what's printed so far goes out, before a child process that shares stdout prints */
+void volt_rt_flush_out(void);
 /* threads (std::thread binds these with @intrinsic): see runtime.h */
 int volt_rt_thread_start(void *job, uint64_t *handle);
 void volt_rt_thread_join(uint64_t handle);

@@ -368,6 +368,44 @@ fn broken_links_fail_the_build() {
 
 /// the landing page's chart shows each program's Volt (C, clang) and Volt (LLVM) ratios from the
 /// benchmarks table, whatever columns the table has
+/// Volt in a code block has the colours the VS Code grammar gives it (editors/vscode/tests/grammar):
+/// k a keyword or an operator, t a type, f a function, s a string
+#[test]
+fn volt_code_is_coloured_as_the_editor_does() {
+    let site = temp("colours");
+    copy_dir(&Path::new(ROOT).join("site"), &site.join("site"));
+    let page = site.join("site/src/content/docs/guide/basics.md");
+    let code = [
+        "fn pick() -> fn(u3) -> i24 {",
+        "    val f: fn(i32) -> bool = same;",
+        "attach source<i32> -> circle {",
+        "<S: geom::source<i32>, F: fn(i32) -> u7, Args: type...>",
+        "    val i1 = 3;",
+        "    val a = \"half",
+        "    val b = r\"half",
+        "    val c = 1;",
+    ];
+    std::fs::write(&page, format!("{}\n```volt ignore\n{}\n```\n", read(&page), code.join("\n"))).unwrap();
+    let r = generate(&site.join("site"), &site.join("dist"));
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let html = read(&site.join("dist/guide/basics/index.html"));
+    for line in [
+        "<span class=\"k\">fn </span><span class=\"f\">pick</span>() <span class=\"k\">-&gt; fn</span>(<span class=\"t\">u3</span>) <span class=\"k\">-&gt; </span><span class=\"t\">i24 </span>{",
+        "<span class=\"k\">val </span>f: <span class=\"k\">fn</span>(<span class=\"t\">i32</span>) <span class=\"k\">-&gt; </span><span class=\"t\">bool </span><span class=\"k\">= </span>same;",
+        "<span class=\"k\">attach </span><span class=\"t\">source</span><span class=\"k\">&lt;</span><span class=\"t\">i32</span><span class=\"k\">&gt; -&gt; </span><span class=\"t\">circle </span>{",
+        "&lt;<span class=\"t\">S</span>: <span class=\"t\">geom::source</span><span class=\"k\">&lt;</span><span class=\"t\">i32</span><span class=\"k\">&gt;</span>, <span class=\"t\">F</span>: <span class=\"k\">fn</span>(<span class=\"t\">i32</span>) <span class=\"k\">-&gt; </span><span class=\"t\">u7</span>, <span class=\"t\">Args</span>: <span class=\"t\">type</span><span class=\"k\">...</span>&gt;",
+        "<span class=\"k\">val </span>i1 <span class=\"k\">= </span><span class=\"n\">3</span>;",
+        // a string left open ends with its line
+        "<span class=\"k\">val </span>a <span class=\"k\">= </span><span class=\"s\">&quot;half</span>",
+        "<span class=\"k\">val </span>b <span class=\"k\">= </span><span class=\"s\">r&quot;half</span>",
+        "<span class=\"k\">val </span>c <span class=\"k\">= </span><span class=\"n\">1</span>;",
+    ] {
+        let at = html.rfind("pick</span>").expect("the block");
+        assert!(html[at - 60..].contains(line), "no {line}\nin {}", &html[at - 60..(at + 1800).min(html.len())]);
+    }
+    let _ = std::fs::remove_dir_all(&site);
+}
+
 #[test]
 fn landing_chart_shows_the_volt_columns() {
     let html = read(&dist().join("index.html"));

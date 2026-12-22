@@ -9,12 +9,12 @@ Builtins start with `@`. They're part of the language, not a library.
 
 | Builtin | Gives | |
 | --- | --- | --- |
-| `@cast<T>(x)` | `T` | converts anything to anything, unchecked. Prefer `x as T`, which only allows safe conversions |
+| `@cast<T>(x)` | `T` | converts anything to anything, unchecked. A float past an int's range gives the int's nearest end, and a NaN 0. Prefer `x as T`, which only allows safe conversions |
 | `@bitcast<T>(x)` | `T` | the same bits read as type `T`, which must be the same size; plain data only (no destructor). `@bitcast<u64>(1.0)` is `0x3FF0000000000000`, and `@bitcast<f64>` turns it back. A struct's padding bytes come through undefined |
 | `@sizeof(T)` | `usize` | a type's size in bytes |
 | `@alignof(T)` | `usize` | a type's alignment |
 | `@offsetof(T, field)` | `usize` | a field's offset in its struct |
-| `@typeof(x)` | `type` | the type of a variable, a parameter or a compile-time value (comptime): put another expression in a `val` first |
+| `@typeof(x)` | `type` | the type of an expression, which is never run (comptime) |
 | `@typeinfo(T)` | typeinfo | a type's description (comptime): names, size, kind, fields... |
 | `@typeid(T)`, `@typeid(x)` | `u64` | a type's id, the same in every build; for a trait value, the id of the type it holds. See [Comptime](/volt/guide/comptime/#type-ids-typeid) |
 | `@expand(expr)` | `expr`'s | `expr`, noting at compile time what it became: a comptime value, or the generic instance a call runs. See [Comptime](/volt/guide/comptime/#what-comptime-code-became-expand-and-voltc-expand) |

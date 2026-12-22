@@ -35,7 +35,7 @@ struct __attribute__((packed)) squeezed {
 };
 
 // class templates laid out by an aligned typedef's field and by alignas on the class: held by
-// handle too, not Volt generic structs (T-0632)
+// handle too, not Volt generic structs
 template <class T>
 struct tcell {
     T c;
@@ -64,13 +64,13 @@ struct __attribute__((packed)) tpacked {
 };
 template <class T>
 inline int tpacked_x(const tpacked<T> &v) { return (int)v.x + (int)sizeof(tpacked<T>); }
-// one holding an aligned template: below C++17 left out with it (T-0638)
+// one holding an aligned template: below C++17 left out with it
 template <class T>
 struct tholder {
     twide<T> w;
 };
 // a class template held by handle (a private field) and an alias of its instance on an aligned
-// class: below C++17 new can't make that instance (T-0645)
+// class: below C++17 new can't make that instance
 struct alignas(32) v32 {
     float f[8];
 };

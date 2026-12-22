@@ -95,8 +95,27 @@ attach fn narrow_recheck(this: checker&, l: local&) -> bool {
     return this.niche(inner);
 }
 
+// Is this an optional with a flag beside its value (an i32?), narrowed by if/while, that the branch
+// can set to null again (`x = next()`, or through a reference)?
+attach fn narrow_flagged(this: checker&, l: local&) -> bool {
+    return l.orig_c != null && l.mutable && !this.narrow_recheck(l);
+}
+
+// the value held by the optional (of type opt) at place c, as a place of type t: stops the program
+// when it's null
+attach fn opt_place(this: checker&, opt: u32, c: u32, t: u32, span: span) -> u32 {
+    val pt = this.t.ref_to(opt);
+    val o = this.tmp_local("o", pt);
+    val p = this.opt_parts(opt, this.ir.deref(o.c, opt));
+    val missing = this.ir.unary(unop_ir::NOT, p.has, BOOL);
+    val check = this.ir.if_(missing, this.on_bad("unwrapped a null value", this.loc(span)), null);
+    val it = this.t.ref_to(t);
+    return this.ir.deref(this.ir.seq(nodes2(this.ir.decl(o.id, this.ir.addr(c, pt)), check), this.ir.addr(p.value, it), it), t);
+}
+
 // a local as a value. A narrowed pointer re-checks for null on each read in debug builds (a null
-// one traps like `->` would); release builds don't check, like every raw pointer deref
+// one traps like `->` would); release builds don't check, like every raw pointer deref. Any other
+// narrowed optional that can be changed is checked as its .value is, in every build
 attach fn local_val(this: checker&, l: local&, span: span) -> tval {
     var v = vpure(l.ty, l.c);
     v.lv = true;
@@ -105,6 +124,10 @@ attach fn local_val(this: checker&, l: local&, span: span) -> tval {
     v.via = l.via;
     v.root = l.root;
     v.own = l.own;
+    if (this.narrow_flagged(l)) {
+        v.c = this.opt_place(l.orig_ty, l.orig_c ?? 0, l.ty, span);
+        return v;
+    }
     if (this.opts.release || !this.narrow_recheck(l)) {
         return v;
     }
@@ -168,12 +191,79 @@ attach fn u128_val(this: checker&, bits: i128) -> tval {
     return vpure(t, this.ir.int(bits, t));
 }
 
+// v, a compile-time value that is of int type t (a u128's bits)
+attach fn typed_int(this: checker&, v: i128, t: u32) -> tval {
+    if (t == int_id(int_ty::U128)) {
+        var r = this.u128_val(v);
+        r.fixed = r.lit != null;
+        return r;
+    }
+    var r = this.int_lit(v, t);
+    r.fixed = true;
+    return r;
+}
+
 // is e an integer literal past i128's maximum (which only a u128 holds)?
 fn past_i128_lit(e: expr&) -> bool {
     match (e.kind) {
         .INT(v) => { return v > 170141183460469231731687303715884105727; },
         default => { return false; },
     }
+}
+
+// is e the literal 170141183460469231731687303715884105728? Negated it's i128's minimum, which has
+// no other spelling, though without the - it's one past the maximum
+fn is_i128_min(e: expr&) -> bool {
+    match (e.kind) {
+        .INT(v) => { return v == @cast<u128>(1) << 127; },
+        default => { return false; },
+    }
+}
+
+// is e made of number literals only (1.5, -2, 0.1 * 3)?
+fn only_literals(e: expr&) -> bool {
+    match (e.kind) {
+        .INT(v) => { return true; },
+        .FLOAT(v, q) => { return true; },
+        .UNARY(op, x) => { return only_literals(x); },
+        .BINARY(op, a, b) => { return only_literals(a) && only_literals(b); },
+        default => { return false; },
+    }
+}
+
+// warns of a float literal past the maximum of the wanted type (null: f64), which reads as infinity
+attach fn float_range(this: checker&, v: f64, q: u128, want: u32?, span: span) -> void {
+    var t = F64;
+    if (want != null && this.t.is_float(want ?? 0)) {
+        t = want ?? F64;
+    }
+    var most = 1.7976931348623157e308;
+    var text = "1.7976931348623157e308";
+    if (t == F32) {
+        most = 3.4028235677973362e38; // (halfway to the next: what's below it rounds to the maximum)
+        text = "3.4028235e38";
+    } else if (t == F16) {
+        most = 65519.99999999999;
+        text = "65504";
+    } else if (t == F128) {
+        text = "1.189731495357231765085759326628007e4932";
+    }
+    if ((t == F128 && (q >> 112) != 32767) || (t != F128 && v <= most)) {
+        return;
+    }
+    // (an infinity worked out at compile time has a name's place, or a call's, not a number's)
+    val src = this.files.at(@cast<usize>(span.file)).text;
+    if (span.lo >= src.len || !is_digit(src[span.lo])) {
+        return;
+    }
+    for (w&) in this.warnings.items() {
+        if (w.span.file == span.file && w.span.lo == span.lo) {
+            return;
+        }
+    }
+    var d: diag = { span: span, msg: fmt2("this number is past {}'s maximum, {}, so it's infinity", this.ty_name(t), S(text)), warning: true };
+    put(&d.notes, S("help: if infinity is meant, std::math::INF says it"));
+    put(&this.warnings, move d);
 }
 
 // the error for a literal past i128's maximum where no u128 is wanted
@@ -185,7 +275,7 @@ fn past_i128(v: u128) -> std::string {
 }
 
 // a float literal of the wanted float type, else f64, given its nearest f64 v and binary128 q: an
-// f128 is a QUAD of q's bits, so it keeps all of its precision (T-0477)
+// f128 is a QUAD of q's bits, so it keeps all of its precision
 attach fn float_lit(this: checker&, v: f64, q: u128, want: u32?) -> tval {
     var t = F64;
     if (want != null && this.t.is_float(want ?? 0)) {
@@ -627,22 +717,58 @@ attach fn coerce(this: checker&, v: tval, to: u32, span: span) -> compile_error!
         return this.error_coerce(v, to, span);
     }
     try this.no_values(to, span);
-    return type_diff(fail(span, fmt2("expected {}, found {}", this.ty_name(to), this.ty_name(v.ty))));
+    val e = type_diff(fail(span, fmt2("expected {}, found {}", this.ty_name(to), this.ty_name(v.ty))));
+    if ((this.t.opt_inner(v.ty) ?? NO_TY) == to) {
+        return with_help(move e, S("it may be null: give a value to use then (x ?? other), or test it first (if (val v = x))"));
+    }
+    if (v.ty == STR && this.ty_name(to).as_str() == "std::string") {
+        return with_help(move e, S("copy the text into one: std::string::from(...)"));
+    }
+    return e;
 }
 
-// Make impure values temps (left to right) when more than one might have side effects, since C
-// leaves argument/operand order unspecified. Returns statements to run first.
+// Make values temps (left to right) where their order shows, since C leaves argument/operand order
+// unspecified: the ones with side effects when there are more than one, and when there are any, what
+// one before them reads that they might change. Returns statements to run first.
 attach fn seq_vals(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
+    var pre: std::vec<u32> = {};
     var impure: usize = 0;
-    for (v&) in vals.items() {
+    var last: usize = 0; // the last with effects
+    for (v&, i) in vals.items() {
         if (!v.pure && v.ty != VOID && v.ty != NEVER) {
             impure += 1;
+            last = i;
         }
     }
-    var pre: std::vec<u32> = {};
-    // (--backtrace: a call notes its site after its arguments, so one making a call goes first too)
-    if (impure < 2 && !(this.cx.traced && impure == 1)) {
+    if (impure == 0) {
         return pre;
+    }
+    var reads: std::vec<bool> = {};
+    // (--backtrace: a call notes its site after its arguments, so one making a call goes first too)
+    var all = impure > 1 || this.cx.traced;
+    for (v&, i) in vals.items() {
+        // (an owned value moves out of its place, which nothing else can change by then)
+        val r = v.pure && v.ty != VOID && v.ty != NEVER && this.reads_shared(v.c) && !(this.needs_drop(v.ty) catch true);
+        put(&reads, r);
+        all = all || (r && i > last);
+    }
+    for (v&, i) in vals.items() {
+        if (*reads.at(i) && i < last || all && !v.pure && v.ty != VOID && v.ty != NEVER) {
+            val t = this.tmp_local("s", v.ty);
+            put(&pre, this.ir.decl(t.id, v.c));
+            v.c = t.c; // (and as pure as it was: with what runs first, what's made of it has its effects)
+        }
+    }
+    return pre;
+}
+
+// the same for an operator's two sides, which it may take by reference: only when both have effects
+attach fn seq_sides(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
+    var pre: std::vec<u32> = {};
+    if (vals.at(0).pure || vals.at(1).pure) {
+        if (!this.cx.traced) {
+            return pre;
+        }
     }
     for (v&) in vals.items() {
         if (!v.pure && v.ty != VOID && v.ty != NEVER) {
@@ -653,6 +779,53 @@ attach fn seq_vals(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
         }
     }
     return pre;
+}
+
+// does value c read what a call could change: a global, what a pointer or reference points at, or a
+// local whose address is taken?
+attach fn reads_shared(this: checker&, c: u32) -> bool {
+    match (this.ir.at(c).kind) {
+        .LOCAL(l) => { return this.ir.at(c).taken; },
+        .GLOBAL(g) => { return this.ir.globals.at(g).mutable; },
+        .DEREF(p) => { return true; },
+        .VLOAD(p) => { return true; },
+        .INDEX(b, i) => {
+            match (*this.t.get(this.ir.at(b).ty)) {
+                .PTR(x) => { return true; },
+                default => {},
+            }
+        },
+        .ADDR(p) => { return this.place_reads(p); },
+        default => {},
+    }
+    var ks: std::vec<u32> = {};
+    this.ir.kids(c, &ks);
+    for (k&) in ks.items() {
+        if (this.reads_shared(*k)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the same for finding place p, without reading it
+attach fn place_reads(this: checker&, p: u32) -> bool {
+    match (this.ir.at(p).kind) {
+        .LOCAL(l) => { return false; },
+        .GLOBAL(g) => { return false; },
+        .FIELD(b, i) => { return this.place_reads(b); },
+        .DEREF(q) => { return this.reads_shared(q); },
+        .INDEX(b, i) => {
+            if (this.reads_shared(i)) {
+                return true;
+            }
+            match (*this.t.get(this.ir.at(b).ty)) {
+                .PTR(x) => { return this.reads_shared(b); },
+                default => { return this.place_reads(b); },
+            }
+        },
+        default => { return this.reads_shared(p); },
+    }
 }
 
 // ---------- expressions ----------
@@ -693,7 +866,10 @@ attach fn expr(this: checker&, e: expr&, want: u32?) -> compile_error!tval {
             }
             return this.int_lit(@cast<i128>(v), w);
         },
-        .FLOAT(v, q) => { return this.float_lit(v, q, want); },
+        .FLOAT(v, q) => {
+            this.float_range(v, q, want, span);
+            return this.float_lit(v, q, want);
+        },
         .STR(s) => {
             val v = this.str_val(s.as_str());
             if (want != null && (want ?? 0) == CSTR) {
@@ -867,7 +1043,7 @@ attach fn path_expr(this: checker&, p: path&, want: u32?, span: span) -> compile
             if (this.opts.lsp) {
                 this.lsp_local_use(l.orig_c ?? l.c, name, l.ty, span);
             }
-            if (this.narrow_recheck(&l)) {
+            if (this.narrow_recheck(&l) || this.narrow_flagged(&l)) {
                 return this.local_val(&l, span);
             }
             if (this.cx.moved.has(l.c)) {
@@ -974,7 +1150,7 @@ attach fn path_expr(this: checker&, p: path&, want: u32?, span: span) -> compile
                     if (many) {
                         return fail(span, fmt("'{}' is overloaded, so it can't be used as a value here", S(fd.name)));
                     }
-                    // (a static fn is named through its type, as it's called: T-0631)
+                    // (a static fn is named through its type, as it's called)
                     match (this.recv_of(d)) {
                         .STATIC(x) => {
                             return fail(span, fmt3("{} is a static fn: name it through its type, {}::{}", S(fd.name), this.static_owner(d), S(fd.name)));

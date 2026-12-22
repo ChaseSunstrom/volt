@@ -125,7 +125,6 @@ attach fn call(this: checker&, callee: expr&, args: std::vec<expr>&, want: u32?,
 
 // call through a value: a C fn pointer, a fn(...) value (its fn and env) or a closure
 attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span) -> compile_error!tval {
-    // an @owns struct holding a fn value (std::func), or a reference to one: called as that fn
     var f = f0;
     var held = f.ty;
     var place = f.c;
@@ -133,9 +132,17 @@ attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span
         .REF(x) => {
             held = x;
             place = this.ir.deref(f.c, x);
+            if (this.callable(x) && this.fn_holder(x) == null) {
+                // a reference to a closure or fn value: that one, where it is
+                f.ty = x;
+                f.c = place;
+                f.lv = true;
+                f.owner = null;
+            }
         },
         default => {},
     }
+    // an @owns struct holding a fn value (std::func), or a reference to one: called as that fn
     val hf = this.fn_holder(held);
     if (hf) {
         if (held == f.ty && !f.lv) {
@@ -198,7 +205,14 @@ attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span
     }
     val site = this.open_site(callee, ret);
     var vals: std::vec<tval> = {};
-    put(&vals, f);
+    if (kind == 2 && f.lv) {
+        // its body gets the closure by reference, as what it captured lives there
+        var at = vnew(this.t.ref_to(fty), this.ir.addr(f.c, this.t.ref_to(fty)));
+        at.pure = f.pure;
+        put(&vals, at);
+    } else {
+        put(&vals, f);
+    }
     for (i) in 0..args.len {
         val a = args.at(i);
         if (i < ps.len) {
@@ -246,8 +260,8 @@ attach fn call_value(this: checker&, f0: tval, args: std::vec<expr>&, span: span
         val fir = this.ci(closure).fn_ir;
         val pt = this.t.ref_to(fty);
         var all: std::vec<u32> = {};
-        if (vals.at(0).lv) {
-            put(&all, this.ir.addr(vals.at(0).c, pt));
+        if (f.lv) {
+            put(&all, vals.at(0).c);
             for (x&) in cs.items() {
                 put(&all, *x);
             }
@@ -510,9 +524,9 @@ attach fn builtin(this: checker&, name: str, gargs: std::vec<garg>&, args_opt: s
             },
             default => {},
         }
-        // a literal past i128's maximum is a u128 cast to one; one cast to f128 is read as one, as
-        // `as f128` and the compile-time @cast read it (T-0477)
-        if ((past_i128_lit(e) && to == int_id(int_ty::U128)) || to == F128) {
+        // a literal past i128's maximum is a u128 cast to one; literals cast to f128 are read as
+        // f128s, as `as f128` and the compile-time @cast read them
+        if ((past_i128_lit(e) && to == int_id(int_ty::U128)) || (to == F128 && only_literals(e))) {
             want = to;
         }
         val v = try this.expr(e, want);

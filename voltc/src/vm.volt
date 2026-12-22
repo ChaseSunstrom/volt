@@ -85,6 +85,9 @@ export fn volt_vm_new(std_dir: str) -> volt_vm {
         return v;
     }
     v.jit = j;
+    if (@cfg("os", "windows") && @cfg("arch", "aarch64")) {
+        llvm::LLVMOrcObjectTransformLayerSetTransform(llvm::LLVMOrcLLJITGetObjTransformLayer(j), vm_byte_offsets, null);
+    }
     v.jd = llvm::LLVMOrcExecutionSessionCreateBareJITDylib(llvm::LLVMOrcLLJITGetExecutionSession(j), "volt scripts");
     return v;
 }
@@ -364,6 +367,7 @@ fn load_here(v: volt_vm&, name: str, source: str) -> vm_error!void {
     // the module and its context go to the JIT (so ask it what it has first); the rest of the
     // backend's state goes now
     val has_init = llvm::LLVMGetNamedFunction(g.m, init.c_str()) != null;
+    g.import_outside();
     drop_backend(&g, false);
     val tsc = llvm::LLVMOrcCreateNewThreadSafeContextFromLLVMContext(g.ctx);
     val tsm = llvm::LLVMOrcCreateNewThreadSafeModule(g.m, tsc);
@@ -550,7 +554,7 @@ fn vm_native(chk: checker&, hdr: std::vec<str>&, n: u64, triple: str?, keep: str
 
 // C text without its #include lines of headers named by an absolute path that's gone: one an earlier
 // script imported, removed since (its load built what that script's code calls, and the pp_memo
-// keeps its last read for the checks: T-0599)
+// keeps its last read for the checks)
 fn present_includes(text: str) -> std::string {
     var out = S("");
     for (l) in text.lines().items() {
@@ -1125,6 +1129,67 @@ fn vm_found(err: llvm::LLVMOpaqueError*, result: llvm::LLVMOrcCSymbolMapPair*, n
     if (n > 0) {
         r->addr = result->Sym.Address;
     }
+}
+
+// a Windows arm64 object on its way to LLVM's linker, which (before LLVM 24) takes the offset in a load
+// or store for bytes, where the object counts it in the access's own size: a field past the start of a
+// global came from the wrong place. Each is written here in bytes (12 bits hold it: the page is adrp's)
+fn vm_byte_offsets(ctx: void*, obj: llvm::LLVMOpaqueMemoryBuffer**) -> llvm::LLVMOpaqueError* {
+    var major: u32 = 0;
+    var minor: u32 = 0;
+    var patch: u32 = 0;
+    llvm::LLVMGetVersion(&major, &minor, &patch);
+    val n = llvm::LLVMGetBufferSize(*obj);
+    if (major >= 24 || n < 20) {
+        return null;
+    }
+    val copied = llvm::LLVMCreateMemoryBufferWithMemoryRangeCopy(llvm::LLVMGetBufferStart(*obj), n, "volt");
+    llvm::LLVMDisposeMemoryBuffer(*obj);
+    *obj = copied;
+    byte_offsets(@slice(@cast<u8*>(llvm::LLVMGetBufferStart(copied)), n));
+    return null;
+}
+
+// vm_byte_offsets' work on the COFF object in b: a 20-byte header, 40 bytes a section, 10 a relocation
+fn byte_offsets(b: u8[..]) -> void {
+    if (coff_num(b, 0, 2) != 0xAA64) {
+        return; // (the machine: arm64)
+    }
+    for (i) in 0..coff_num(b, 2, 2) {
+        val sec = 20 + coff_num(b, 16, 2) + i * 40;
+        val data = coff_num(b, sec + 20, 4);
+        val rel = coff_num(b, sec + 24, 4);
+        var count = coff_num(b, sec + 32, 2);
+        if (count == 0xFFFF && (coff_num(b, sec + 36, 4) & 0x01000000) != 0) {
+            count = coff_num(b, rel, 4); // more than fit: the first relocation counts them, itself too
+        }
+        for (r) in 0..count {
+            if (coff_num(b, rel + r * 10 + 8, 2) == 7) {
+                // IMAGE_REL_ARM64_PAGEOFFSET_12L: the offset is bits 10 to 21, the size the top two
+                // (and two more for a 16-byte vector)
+                val at = data + coff_num(b, rel + r * 10, 4);
+                val ins = coff_num(b, at, 4);
+                var size = ins >> 30;
+                if ((ins & 0x04800000) == 0x04800000) {
+                    size += 4;
+                }
+                val bytes = (((ins >> 10) & 0xFFF) << size) & 0xFFF;
+                val out = (ins & ~@cast<usize>(0xFFF << 10)) | (bytes << 10);
+                for (k) in 0..@cast<usize>(4) {
+                    b[at + k] = @cast<u8>((out >> (k * 8)) & 0xFF);
+                }
+            }
+        }
+    }
+}
+
+// the n-byte little-endian number at b[at]
+fn coff_num(b: u8[..], at: usize, n: usize) -> usize {
+    var v: usize = 0;
+    for (k) in 0..n {
+        v |= @cast<usize>(b[at + k]) << (k * 8);
+    }
+    return v;
 }
 
 // LLVM's message for an error, which it frees

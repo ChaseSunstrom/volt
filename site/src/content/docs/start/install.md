@@ -106,8 +106,8 @@ END
 source ~/.bashrc
 ```
 
-All of these stay needed after the build: on Windows voltc compiles through C, so each `voltc run`
-calls `$CC`, and `voltc.exe` loads `LLVM-C.dll` and `libclang.dll` from `C:/llvm/bin`. llvm-mingw
+All of these stay needed after the build: `voltc run` and `voltc build` call `$CC` to link each
+program and to compile C imports, and `voltc.exe` loads `LLVM-C.dll` and `libclang.dll` from `C:/llvm/bin`. llvm-mingw
 comes first on `PATH` because Git Bash has DLLs of the same names, from another version. To use
 voltc from PowerShell or an editor, set the same variables under *Edit environment variables for your
 account*, with the paths written `C:\llvm\bin`.

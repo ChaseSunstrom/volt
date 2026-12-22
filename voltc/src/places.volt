@@ -128,6 +128,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
     // what the struct's references point at: through b, one depth further than b's own
     var fro = b.ro;
     var fvia = b.via;
+    var inside = b.inside;
     val inner = this.t.ref_inner(b.ty);
     if (inner) {
         own = null;
@@ -139,6 +140,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
         pvia = b.via;
         fro = b.ro >> 1;
         fvia = deeper(b.via, 1);
+        inside = b.loan;
     }
     match (*this.t.get(t)) {
         .STRUCT(sid) => {
@@ -162,6 +164,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
                     r.via = fvia;
                     r.root = b.root;
                     r.own = own;
+                    r.inside = inside;
                     return r;
                 }
             }
@@ -189,6 +192,7 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
                 r.via = fvia;
                 r.root = b.root;
                 r.own = own;
+                r.inside = inside;
                 return r;
             }
         },
@@ -284,6 +288,10 @@ attach fn field(this: checker&, b0: tval, name: str, span: span) -> compile_erro
                 if (this.field_seen(sid, f, span)) {
                     put(&names, f.name);
                 }
+            }
+            val why = this.c_member_why(sid, name);
+            if (why) {
+                return with_help(fail(span, fmt2("{} has no field '{}'", this.ty_name(t), S(name))), copy why);
             }
         },
         .TUPLE(ts, tnames) => {
@@ -381,6 +389,10 @@ attach fn index(this: checker&, be: expr&, ie: expr&, span: span) -> compile_err
         r.mutable = true;
         r.pure = v.pure;
         through(&r, v);
+        r.inside = this.place_at_of(be);
+        if (r.inside == null) {
+            r.inside = b.inside;
+        }
         return r;
     }
     val i = this.c_enum_view(try this.expr(ie, USIZE)); // a C enum indexes by its number
@@ -475,6 +487,7 @@ attach fn index(this: checker&, be: expr&, ie: expr&, span: span) -> compile_err
         through(&r, b);
     } else {
         r.mutable = lv && b.mutable;
+        r.inside = b.inside;
         r.rop = b.rop;
         r.pvia = b.pvia;
         r.ro = b.ro;
@@ -489,6 +502,7 @@ attach fn index(this: checker&, be: expr&, ie: expr&, span: span) -> compile_err
 // check lo <= hi <= len.
 attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool, span: span) -> compile_error!tval {
     var b = try this.expr(be, null);
+    var looks = b.loan; // the container a sliced view is one of
     val inner = this.t.ref_inner(b.ty);
     if (inner) {
         val r0 = b;
@@ -497,6 +511,7 @@ attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool
         b.lv = true;
         b.mutable = true;
         through(&b, r0);
+        looks = null; // (the reference's: where the view is kept, not what it looks into)
     }
     // the slice reaches the array (as &array would) or what the sliced slice does
     var sv = vnew(0, 0);
@@ -506,7 +521,9 @@ attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool
         .SLICE(x) => {
             sv.ro = b.ro;
             sv.via = b.via;
+            sv.loan = looks;
         },
+        .STR => { sv.loan = looks; },
         default => {},
     }
     var lo_c = this.ir.int(0, USIZE);
@@ -574,6 +591,7 @@ attach fn slice_expr(this: checker&, be: expr&, lo: expr*, hi: expr*, incl: bool
     r.ro = sv.ro;
     r.via = sv.via;
     r.root = sv.root;
+    r.loan = sv.loan;
     return r;
 }
 
@@ -657,7 +675,7 @@ attach fn tuple_of(this: checker&, elems: std::vec<expr*>&, want0: u32?, span: s
     }
     val pre = this.seq_vals(&vals);
     var inits: std::vec<field_init> = {};
-    var pure = true;
+    var pure = pre.len == 0; // (what goes first has side effects)
     for (i) in 0..vals.len {
         put(&inits, { field: @cast<u32>(i), value: vals.at(i).c });
         pure = pure && vals.at(i).pure;
@@ -859,7 +877,7 @@ attach fn literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, spa
             }
             val pre = this.seq_vals(&vals);
             var inits: std::vec<field_init> = {};
-            var pure = true;
+            var pure = pre.len == 0;
             val fs3 = try this.struct_fields(sid, span);
             for (k) in 0..vals.len {
                 val fi = *kept.at(k);
@@ -890,7 +908,7 @@ attach fn literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, spa
             }
             val pre = this.seq_vals(&vals);
             var cs: std::vec<u32> = {};
-            var pure = true;
+            var pure = pre.len == 0;
             for (v&) in vals.items() {
                 put(&cs, v.c);
                 pure = pure && v.pure;
@@ -944,8 +962,21 @@ attach fn field_default(this: checker&, sid: u32, f: field_info&, span: span) ->
     // a type made by its static new(): the field is its own business, so say how to make one
     val t = this.t.intern(tyk::STRUCT(sid));
     for (d&) in this.named(&this.attached, "new").items() {
-        if (this.cpp_dyn_fits(*d, null, t)) {
-            return with_help(move e, fmt("make one with {}::new()", this.ty_name(t)));
+        val gps = this.fn_generics(*d);
+        var its_own = false; // (not std's T::new(value), which boxes a value of any type)
+        match (this.recv_of(*d)) {
+            .STATIC(pat) => { its_own = pat != null && !bare_generic(pat ?? continue, gps); },
+            default => {},
+        }
+        if (its_own && this.cpp_dyn_fits(*d, null, t)) {
+            var args = "";
+            val fd = this.fn_decl_of(*d) ?? continue;
+            for (p&) in fd.params.items() {
+                if (p.name != "this" && p.fallback == null) {
+                    args = "...";
+                }
+            }
+            return with_help(move e, fmt2("make one with {}::new({})", this.ty_name(t), S(args)));
         }
     }
     return e;

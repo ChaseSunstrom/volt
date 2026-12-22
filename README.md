@@ -88,8 +88,8 @@ fn main() -> !void {
   `@typeinfo`.
 - **Async** as stackless frames of known size, driven by hand or together by `std::exec::run_all`;
   awaiting a Rust future sleeps until its waker fires.
-- **Two backends**: readable C, or native code through LLVM (the default on x86-64 and aarch64,
-  except on Windows), with DWARF debug info for gdb in debug builds.
+- **Two backends**: readable C, or native code through LLVM (the default on x86-64 and aarch64),
+  with DWARF debug info for gdb in debug builds.
 - **Embeddable, like Lua**: `libvoltvm` compiles Volt source in memory and runs it through LLVM's
   JIT, with host functions, sandboxes, and C, C++, Rust and Python bindings.
 - **Bare metal with no C at all**: `--target riscv32-none`, `riscv64-none`, `thumbv6m-none`,
@@ -154,8 +154,8 @@ then through LLVM, and runs the golden suite on both backends. See
 
 Volt is young: the language, std and tools still change, and there's no package registry (bolt uses
 paths and git). It runs on Linux, macOS and Windows, on x86-64 and arm64, and CI runs the whole test
-suite on all six. The LLVM backend is the default, except on Windows, which builds through C unless you
-ask for `--backend llvm`. std has code for FreeBSD too, which the tests compile but don't run.
+suite on all six. The LLVM backend is the default on all of them; `--backend c` builds through C. std
+has code for FreeBSD too, which the tests compile but don't run.
 
 ## License
 

@@ -44,14 +44,15 @@ attach fn c_per_use(this: checker&, imp: c_imported&, n: u32, keep: bool, kept: 
     for (name) in imp.per_use.items() {
         // the same header used twice in one namespace (voltc's clang.volt and cppimport.volt):
         // one stub (two would be two C definitions of it in a package)
-        if (this.named(&this.ns(n).names, name).len > 0) {
+        val vn = this.c_vname(name);
+        if (this.named(&this.ns(n).names, vn).len > 0) {
             continue;
         }
         var args: std::vec<garg> = {};
         put(&args, garg::EXPR({ kind: expr_kind::STR(fmt("c:{}", S(name))), span: span }));
         var attrs: std::vec<expr> = {};
         put(&attrs, { kind: expr_kind::BUILTIN("cpp_call", {}, move args), span: span });
-        val f: fn_decl = { name: name, spec: null, params: {}, c_varargs: true, ret: { kind: type_kind::RESOLVED(VOID), span: span }, body: { stmts: {}, span: span }, is_async: false, is_comptime: false, extern_abi: null, is_export: false, is_attach: false };
+        val f: fn_decl = { name: vn, spec: null, params: {}, c_varargs: true, ret: { kind: type_kind::RESOLVED(VOID), span: span }, body: { stmts: {}, span: span }, is_async: false, is_comptime: false, extern_abi: null, is_export: false, is_attach: false };
         put(&this.owned_items, bx<item>({ kind: item_kind::FN(f), span: span, attrs: move attrs, vis: vis::PUBLIC, generics: {} }));
         try this.collect_item(*this.owned_items.at(this.owned_items.len - 1), n, null);
     }
@@ -255,87 +256,13 @@ attach fn c_spell(this: checker&, k: usize, t: u32, alt: bool) -> std::string? {
     }
 }
 
-// a probed C type as the import's parser reads one (canonical: a typedef as what it names); none
-// for one it doesn't name (an anonymous struct)
-attach fn cx_ctype(this: checker&, t: clang::CXType, depth: u32) -> ctype? {
-    val ct = clang::clang_getCanonicalType(t);
-    val k = ct.kind;
-    if (depth > 8) {
-        return null;
+// the type of a C call's result: an array (#x's string literal) is the pointer C makes of it
+attach fn c_result_type(this: checker&, t: clang::CXType, d: cdecls&) -> ctype? {
+    val r = this.cx_ctype(t, d, 0) ?? return null;
+    match (r) {
+        .ARRAY(e, n) => { return ctype::PTR(copy e); },
+        default => { return r; },
     }
-    if (k == clang::CXType_Void) {
-        return ctype::VOID;
-    }
-    if (k == clang::CXType_Bool) {
-        return ctype::BOOL;
-    }
-    if (k == clang::CXType_Char_S || k == clang::CXType_Char_U) {
-        return ctype::CHAR;
-    }
-    if (k == clang::CXType_LongDouble) {
-        return ctype::LDOUBLE;
-    }
-    if (k == clang::CXType_Float) {
-        return ctype::PRIM("f32");
-    }
-    if (k == clang::CXType_Double) {
-        return ctype::PRIM("f64");
-    }
-    if (k == clang::CXType_Complex) {
-        val ek = clang::clang_getCanonicalType(clang::clang_getElementType(ct)).kind;
-        if (ek == clang::CXType_Float) {
-            return ctype::COMPLEX("float");
-        }
-        if (ek == clang::CXType_Double) {
-            return ctype::COMPLEX("double");
-        }
-        if (ek == clang::CXType_LongDouble) {
-            return ctype::COMPLEX("long double");
-        }
-        return null;
-    }
-    if (k == clang::CXType_Pointer) {
-        val inner = this.cx_ctype(clang::clang_getPointeeType(ct), depth + 1) ?? return null;
-        return ctype::PTR(bx(move inner));
-    }
-    // a string literal (#x): its chars, as C's call passes it on
-    if (k == clang::CXType_ConstantArray) {
-        val ek = clang::clang_getCanonicalType(clang::clang_getArrayElementType(ct)).kind;
-        if (ek == clang::CXType_Char_S || ek == clang::CXType_Char_U) {
-            return ctype::PTR(bx(ctype::CHAR));
-        }
-        return null;
-    }
-    if (k == clang::CXType_Record || k == clang::CXType_Enum) {
-        val decl = clang::clang_getTypeDeclaration(ct);
-        val tag = cursor_name(decl);
-        if (tag.len() == 0 || clang::clang_Cursor_isAnonymous(decl) != 0) {
-            return null;
-        }
-        if (k == clang::CXType_Enum) {
-            return ctype::ENUM(this.intern(move tag));
-        }
-        return ctype::STRUCT(this.intern(move tag));
-    }
-    // an integer: by its size and sign
-    val size = clang::clang_Type_getSizeOf(ct);
-    val signed_ = k == clang::CXType_SChar || k == clang::CXType_Short || k == clang::CXType_Int || k == clang::CXType_Long || k == clang::CXType_LongLong || k == clang::CXType_Int128;
-    val unsigned_ = k == clang::CXType_UChar || k == clang::CXType_UShort || k == clang::CXType_UInt || k == clang::CXType_ULong || k == clang::CXType_ULongLong || k == clang::CXType_UInt128;
-    if (!signed_ && !unsigned_) {
-        return null;
-    }
-    val ss: str[5] = { "i8", "i16", "i32", "i64", "i128" };
-    val us: str[5] = { "u8", "u16", "u32", "u64", "u128" };
-    var at: usize = 0;
-    var n: i64 = 1;
-    while (n < size && at < 4) {
-        n *= 2;
-        at += 1;
-    }
-    if (signed_) {
-        return ctype::PRIM(ss[at]);
-    }
-    return ctype::PRIM(us[at]);
 }
 
 // import k's C (Volt's own, or its standard's unit)
@@ -437,7 +364,7 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         anon = copy made.0;
         vret = m.path_ty(made.1);
     } else {
-        rc = this.cx_ctype(r, 0) ?? return fail(span, fmt2("{} gives a {}, which Volt has no type for", copy shown, type_spelling(clang::clang_getCanonicalType(r))));
+        rc = this.c_result_type(r, &x.d) ?? return fail(span, fmt2("{} gives a {}, which Volt has no type for", copy shown, type_spelling(clang::clang_getCanonicalType(r))));
         vret = m.wrap_ty(&rc) ?? return fail(span, fmt2("{} gives a {}, which Volt has no type for", copy shown, type_spelling(clang::clang_getCanonicalType(r))));
     }
     // the C function's parameters, and the call in it (a place through its address)
@@ -555,7 +482,7 @@ attach fn c_anon_result(this: checker&, k: usize, m: cmapper&, t: clang::CXType,
         if (name.len() == 0 || clang::clang_Cursor_isBitField(*f) != 0) {
             return fail(span, fmt2("{} gives a struct with a field Volt has no type for ({})", S(shown), type_spelling(ft)));
         }
-        val fc = this.cx_ctype(ft, 0) ?? return fail(span, fmt2("{} gives a struct with a field Volt has no type for ({})", S(shown), type_spelling(ft)));
+        val fc = this.cx_ctype(ft, &this.c_ctxs.at(k).d, 0) ?? return fail(span, fmt2("{} gives a struct with a field Volt has no type for ({})", S(shown), type_spelling(ft)));
         val vt = m.ty_of(&fc) ?? return fail(span, fmt2("{} gives a struct with a field Volt has no type for ({})", S(shown), type_spelling(ft)));
         text.append(fmt2("__typeof__({}) {}; ", type_spelling(ft), copy name).as_str());
         put(&fields, { name: this.intern(move name), ty: vt, fallback: null, vis: vis::PUBLIC, span: span });
@@ -598,17 +525,68 @@ attach fn c_declare(this: checker&, k: usize, it: item, span: span) -> compile_e
     try r;
 }
 
-// a C macro read as a global (UCRT's #define stdout (__acrt_iob_func(1))): a call of the C function
-// cimport made for it, getter, which reads the macro; a value, with no place to assign or point at
+// a C macro read as a global: a call of a C function reading it, getter (made by cimport for UCRT's
+// #define stdout (__acrt_iob_func(1))), or one made at the macro's first use (#r, #a, #d: a value;
+// #l: a place, errno, by its address)
 attach fn c_macro_read(this: checker&, d: u32, getter: str, span: span) -> compile_error!tval {
-    val f = this.lookup(this.dl(d).ns, getter) ?? return fails(span, "this C macro's import is gone");
-    match (f) {
-        .DECLS(l) => {
-            val i = try this.fn_inst(*this.list(l).at(0), {}, span);
-            this.use_fn(i);
-            val ret = this.fi(i).ret;
-            return vnew(ret, this.call_fn(this.fi(i).ir, {}, ret));
-        },
-        default => { return fails(span, "this C macro's import is gone"); },
+    if (getter[0] != '#') {
+        val f = this.lookup(this.dl(d).ns, getter) ?? return fails(span, "this C macro's import is gone");
+        match (f) {
+            .DECLS(l) => {
+                val i = try this.fn_inst(*this.list(l).at(0), {}, span);
+                this.use_fn(i);
+                val ret = this.fi(i).ret;
+                return vnew(ret, this.call_fn(this.fi(i).ir, {}, ret));
+            },
+            default => { return fails(span, "this C macro's import is gone"); },
+        }
     }
+    val how = getter[1];
+    val name = getter[3..getter.len]; // (#how:NAME)
+    var ty: ty? = null;
+    match (this.item_of(d).kind) {
+        .GLOBAL(l) => { ty = copy l.ty; },
+        default => {},
+    }
+    val k = this.c_ctx_of(this.dl(d).ns) ?? return fails(span, "this C macro's import is gone");
+    val key = this.intern(fmt("#{}", S(name)));
+    val have = this.c_ctxs.at(k).made.get(key);
+    var made: u32 = 0;
+    val written = ty ?? return fails(span, "this C macro has no type");
+    val t = try this.resolve_type(&written, this.new_env({ ns: this.dl(d).ns }));
+    if (have) {
+        made = *have;
+    } else {
+        val cn = this.intern(fmt2("volt_cm{}_{}", unum(@cast<u64>(k)), S(name)));
+        var ret = fmt("__typeof__({})", S(name));
+        var read = S(name);
+        if (how == 'd') {
+            ret = S("double");
+        } else if (how == 'a') {
+            ret = fmt("__typeof__(&*({}))", S(name)); // (the pointer C makes of an array or function)
+        } else if (how == 'l') {
+            ret.append(" *");
+            read = fmt("&({})", S(name));
+        }
+        this.c_put_text(k, fmt3("static __inline__ {} {}(void) {{ return {}; }}", move ret, S(cn), move read));
+        var rt = t;
+        if (how == 'l') {
+            rt = this.t.intern(tyk::PTR(t));
+        }
+        val first = this.decls.len;
+        try this.c_declare(k, { kind: item_kind::FN({ name: cn, spec: null, params: {}, c_varargs: false, ret: { kind: type_kind::RESOLVED(rt), span: span }, body: null, is_async: false, is_comptime: false, extern_abi: C_HEADER, is_export: false, is_attach: false, c_name: cn }), span: span, attrs: {}, vis: vis::PUBLIC, generics: {} }, span);
+        made = @cast<u32>(first);
+        this.c_ctxs.at(k).made.put(key, made);
+    }
+    val i = try this.fn_inst(made, {}, span);
+    this.use_fn(i);
+    val ret = this.fi(i).ret;
+    val call = this.call_fn(this.fi(i).ir, {}, ret);
+    if (how != 'l') {
+        return vnew(ret, call);
+    }
+    var v = vnew(t, this.ir.deref(call, t));
+    v.lv = true;
+    v.mutable = true;
+    return v;
 }

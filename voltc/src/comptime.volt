@@ -40,6 +40,13 @@ struct ct_frame {
     scopes: std::vec<std::map<str, const_entry>>;
     env: u32;
     ret: u32 = VOID; // a comptime fn's return type: what a return's value is wanted as
+    narrowed: std::vec<ct_narrow> = {}; // the optionals the ifs and whiles around the running code tested
+}
+
+// a variable inside `if (x)` or `while (x)` at compile time: its name, and the scope it's in
+struct ct_narrow {
+    name: str;
+    scope: usize;
 }
 
 // a type's size and alignment in bytes
@@ -131,6 +138,9 @@ attach fn is_ct_expr(this: checker&, e: expr&) -> bool {
                     if (p.is_single() && this.lookup_local(p.segs.at(0).name) != null) {
                         return false;
                     }
+                    if (f == null && args.len == 0 && !p.is_single()) {
+                        return this.is_ct_static(p);
+                    }
                     match (f ?? found::NS(0)) {
                         .DECLS(l) => {
                             val ds = this.list(l);
@@ -172,6 +182,37 @@ attach fn is_ct_expr(this: checker&, e: expr&) -> bool {
         },
         default => { return false; },
     }
+}
+
+// does p name a comptime fn attached to a type, i32::max_value? One called with no arguments is worked
+// out now; one given some may have been given the running fn's values, and is called like any other
+attach fn is_ct_static(this: checker&, p: path&) -> bool {
+    var any = false;
+    for (d&) in this.named(&this.attached, p.last()).items() {
+        val fd = this.fn_decl_of(*d) ?? continue;
+        any = any || fd.is_comptime;
+    }
+    if (!any) {
+        return false;
+    }
+    val m = (this.member_path(p) catch null) ?? return false;
+    match (m) {
+        .OF(t, name) => {
+            val fd = this.fn_decl_of(this.static_of(t, name, 0) ?? return false) ?? return false;
+            return fd.is_comptime;
+        },
+        default => { return false; },
+    }
+}
+
+// the fn called name with n arguments that belongs to type t itself (static this: T), t::name
+attach fn static_of(this: checker&, t: u32, name: str, n: usize) -> u32? {
+    for (d&) in this.named(&this.attached, name).items() {
+        if (this.arity_fits(*d, n) && this.cpp_dyn_fits(*d, null, t)) {
+            return *d;
+        }
+    }
+    return null;
 }
 
 // a comptime local visible from the running function
@@ -238,7 +279,7 @@ attach fn ct_let(this: checker&, l: let_stmt&) -> compile_error!void {
     }
     var t: u32? = null;
     if (l.ty) {
-        t = try this.resolve_type(&l.ty, this.cx.env);
+        t = try this.decl_type(&l.ty, ptr_of(&l.init));
     }
     var v = cval::VOID;
     if (l.init) {
@@ -279,10 +320,7 @@ attach fn ct_to_val(this: checker&, v: cval, want: u32?, span: span) -> compile_
             if (t == VOID) {
                 return this.int_lit(x, want);
             }
-            if (t == int_id(int_ty::U128)) {
-                return this.u128_val(x);
-            }
-            return this.int_lit(x, t);
+            return this.typed_int(x, t);
         },
         .FLOAT(x, t, q) => {
             var ft = t;
@@ -594,6 +632,74 @@ attach fn ct_lookup(this: checker&, name: str) -> cval? {
     return null;
 }
 
+// the scope of the running call that name's variable is in (its count when it isn't one of its own)
+attach fn ct_scope_of(this: checker&, name: str) -> usize {
+    val f = this.ct_top();
+    var i = f.scopes.len;
+    while (i > 0) {
+        i -= 1;
+        if (f.scopes.at(i).get(name) != null) {
+            return i;
+        }
+    }
+    return f.scopes.len;
+}
+
+// has an if or while around the running code tested optional variable name?
+attach fn ct_narrowed(this: checker&, name: str) -> bool {
+    if (this.ct_top().narrowed.len == 0) {
+        return false;
+    }
+    val at = this.ct_scope_of(name);
+    for (n&) in this.ct_top().narrowed.items() {
+        if (n.name == name && n.scope == at) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// e's value for a test (a condition, ?? or == null): a narrowed variable is the whole optional again,
+// unless its value is a bool, a condition itself (whole_place, at compile time)
+attach fn ct_whole(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
+    match (e.kind) {
+        .PATH(p&) => {
+            if (p.is_single() && this.ct_narrowed(p.segs.at(0).name)) {
+                val v = this.ct_lookup(p.segs.at(0).name) ?? cval::NULL;
+                match (v) {
+                    .OPT(t, x) => {
+                        if ((this.t.opt_inner(t) ?? VOID) != BOOL) {
+                            return copy v;
+                        }
+                    },
+                    .NULL => { return copy v; },
+                    default => {},
+                }
+            }
+        },
+        default => {},
+    }
+    return this.ct_expr(e, want);
+}
+
+// a block that runs because c held: inside, an optional variable that c names is its value
+attach fn ct_narrow_block(this: checker&, c: expr&, b: block&) -> compile_error!void {
+    val before = this.ct_top().narrowed.len;
+    match (c.kind) {
+        .PATH(p&) => {
+            if (p.is_single() && this.ct_lookup(p.segs.at(0).name) != null) {
+                put(&this.ct_top().narrowed, { name: p.segs.at(0).name, scope: this.ct_scope_of(p.segs.at(0).name) });
+            }
+        },
+        default => {},
+    }
+    val r = this.ct_block(b);
+    while (this.ct_top().narrowed.len > before) {
+        this.ct_top().narrowed.pop();
+    }
+    return r;
+}
+
 // assigns an existing variable; a val can't change
 attach fn ct_set(this: checker&, name: str, v: cval, span: span) -> compile_error!void {
     val f = this.ct_top();
@@ -649,6 +755,15 @@ attach fn ct_path(this: checker&, p: path&, want: u32?, span: span) -> compile_e
         if (v) {
             match (v) {
                 .VOID => { return fail(span, fmt("'{}' has no value yet", S(name))); },
+                .OPT(t, x) => {
+                    if (!this.ct_narrowed(name)) {
+                        return copy v;
+                    }
+                    if (x) {
+                        return copy *x.ptr;
+                    }
+                    return fail(span, fmt("'{}' is null here", S(name)));
+                },
                 default => { return copy v; },
             }
         }
@@ -660,6 +775,9 @@ attach fn ct_path(this: checker&, p: path&, want: u32?, span: span) -> compile_e
             if (gs.at(i).name == name) {
                 return this.gval_cval(&gs.at(i).g);
             }
+        }
+        if (this.env_unbound(e, name)) {
+            return fails(span, "nothing is bound to this parameter yet");
         }
         if (this.ct.len == 1 && this.lookup_local(name) != null) {
             return fail(span, fmt("'{}' is a runtime variable, so its value isn't known at compile time", S(name)));
@@ -686,6 +804,10 @@ attach fn ct_path(this: checker&, p: path&, want: u32?, span: span) -> compile_e
                     .GLOBAL(g&) => {
                         if (g.mutable && !g.is_comptime) {
                             return fail(span, fmt("'{}' is a runtime var; its value isn't known at compile time", S(p.last())));
+                        }
+                        val get = g.c_get;
+                        if (get) {
+                            return fail(span, fmt("the C macro {} is read when the program runs; its value isn't known at compile time", S(p.last())));
                         }
                         if (g.init == null) {
                             return fails(span, "this global has no value");
@@ -762,6 +884,7 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
             if (want != null && this.t.is_float(want ?? 0)) {
                 t = want ?? VOID;
             }
+            this.float_range(v, q, want, span);
             return ct_float(v, t, q);
         },
         .STR(s) => { return cval::STR(copy s); },
@@ -769,11 +892,19 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
         .BOOL(b) => { return cval::BOOL(b); },
         .NULL => { return cval::NULL; },
         .PATH(p&) => { return this.ct_path(p, want, span); },
+        .THIS => { return this.ct_lookup("this") ?? return fails(span, "'this' is a runtime value here, so it isn't known at compile time"); },
         .DOT_VARIANT(n) => {
             val t = this.dot_target(want) ?? return fail(span, fmt("can't tell which enum .{} belongs to", S(n)));
             return cval::VARIANT(t, n, null);
         },
         .UNARY(op, x) => {
+            if (op == unop::NEG && is_i128_min(x)) {
+                var t = VOID;
+                if (want != null && this.t.int_of(want ?? 0) != null) {
+                    t = want ?? VOID;
+                }
+                return cval::INT(@cast<i128>(@cast<u128>(1) << 127), t);
+            }
             var v = try this.ct_expr(x, want);
             this.c_enum_ct(&v); // a C enum's value is its number to operators
             match (v) {
@@ -864,6 +995,11 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
             if (past_i128_lit(a)) {
                 aw = int_id(int_ty::U128);
             }
+            if ((op == binop::EQ || op == binop::NE) && (is_null_lit(a) || is_null_lit(b))) {
+                val x = try this.ct_whole(a, null);
+                val y = try this.ct_whole(b, null);
+                return this.ct_binop(op, copy x, copy y, span);
+            }
             var av = try this.ct_expr(a, aw);
             this.c_enum_ct(&av);
             if (shifts) {
@@ -927,7 +1063,7 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
             return cval::VOID;
         },
         .CAST(x, t&) => {
-            val to = try this.resolve_type(t, this.ct_top().env);
+            val to = try this.ct_type(t);
             val v = try this.ct_expr(x, to);
             return this.ct_convert(move v, to, false, span);
         },
@@ -1068,7 +1204,7 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
         },
         .IF(n&) => {
             if (try this.ct_bool(n.cond)) {
-                try this.ct_block(&n.then);
+                try this.ct_narrow_block(n.cond, &n.then);
             } else if (n.els) {
                 try this.ct_expr(n.els, null);
             }
@@ -1102,7 +1238,7 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
         },
         .WHILE(label, c, b&) => {
             while (try this.ct_bool(c)) {
-                val fl = try this.flow_of(this.ct_block(b));
+                val fl = try this.flow_of(this.ct_narrow_block(c, b));
                 if (fl == null) {
                     continue;
                 }
@@ -1138,7 +1274,7 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
             return fails(span, "no match arm matched at compile time");
         },
         .OR_ELSE(a, b) => {
-            val v = try this.ct_expr(a, null);
+            val v = try this.ct_whole(a, null);
             match (v) {
                 .OPT(t, x) => {
                     if (x) {
@@ -1172,7 +1308,7 @@ attach fn ct_arm(this: checker&, a: arm&, v: cval&, want: u32?) -> compile_error
 
 // a condition: a bool, or an optional (present?)
 attach fn ct_bool(this: checker&, e: expr&) -> compile_error!bool {
-    val v = try this.ct_expr(e, BOOL);
+    val v = try this.ct_whole(e, BOOL);
     match (v) {
         .BOOL(b) => { return b; },
         .OPT(t, x) => { return x != null; },
@@ -1492,7 +1628,7 @@ fn ct_int_float(x: i128, from: u32, t: u32) -> cval {
 
 // a float value of type t from its f64 reading f and binary128 reading q: an untyped one (VOID) keeps
 // both, an f128 is q (f becomes q narrowed, as a conversion to f64 would give), and a narrower float
-// is f (q becomes f widened), so a conversion between types reads the right one (T-0477)
+// is f (q becomes f widened), so a conversion between types reads the right one
 fn ct_float(f: f64, t: u32, q: u128) -> cval {
     if (t == F128) {
         return cval::FLOAT(@bitcast<f64>(std::softfloat::f128_to_f64(q)), t, q);
@@ -1723,14 +1859,13 @@ attach fn ct_convert(this: checker&, v: cval, to: u32, unchecked: bool, span: sp
             match (tt) {
                 .FLOAT(b) => { return ct_float(x, to, q); },
                 .INT(k) => {
-                    if (unchecked && from == F128) {
-                        if (!k.signed()) {
-                            return cval::INT(@cast<i128>(std::softfloat::f128_to_unsigned(q, 128)), to);
-                        }
-                        return cval::INT(std::softfloat::f128_to_signed(q, 128), to);
-                    }
                     if (unchecked) {
-                        return cval::INT(@cast<i128>(x), to);
+                        // (an f128's own bits: an f64 reading of it is rounded)
+                        var b = q;
+                        if (from != F128) {
+                            b = std::softfloat::f64_to_f128(@bitcast<u64>(x));
+                        }
+                        return cval::INT(sat_int(b, k), to);
                     }
                 },
                 default => {},
@@ -1774,6 +1909,7 @@ fn ct_root(e: expr&) -> str? {
             }
             return null;
         },
+        .THIS => { return "this"; },
         .FIELD(b, n, g) => { return ct_root(b); },
         .INDEX(b, i) => { return ct_root(b); },
         default => { return null; },
@@ -1793,31 +1929,54 @@ attach fn ct_store(this: checker&, place: expr&, op: binop?, v: cval, span: span
     return this.ct_set(name, move whole, span);
 }
 
+// v as a variable that held was takes it: in was's type, when it has one
+attach fn ct_as_was(this: checker&, was: cval, v: cval, span: span) -> compile_error!cval {
+    val t = this.ct_type_of(&was);
+    match (was) {
+        .VOID => { return v; },
+        default => {},
+    }
+    if (t == VOID) {
+        return v;
+    }
+    return this.ct_coerce(move v, t, span);
+}
+
+// struct t's field called name's type (none for a comptime-only record)
+attach fn ct_field_type(this: checker&, t: u32, name: str) -> u32? {
+    match (*this.t.get(t)) {
+        .STRUCT(sid) => {
+            val fs = this.struct_fields(sid, {}) catch |e| { return null; };
+            for (f&) in fs.items() {
+                if (f.name == name) {
+                    return f.ty;
+                }
+            }
+        },
+        default => {},
+    }
+    return null;
+}
+
 // stores v at place inside whole (the root variable's value), rebuilding each parent on the way up
 attach fn ct_write(this: checker&, whole: cval&, place: expr&, v: cval, span: span) -> compile_error!void {
     match (place.kind) {
-        .PATH(p) => {
-            val t = this.ct_type_of(whole);
-            var is_void = false;
-            match (*whole) {
-                .VOID => { is_void = true; },
-                default => {},
-            }
-            if (is_void || t == VOID) {
-                *whole = copy v;
-            } else {
-                *whole = try this.ct_coerce(copy v, t, span);
-            }
-        },
+        .PATH(p) => { *whole = try this.ct_as_was(copy *whole, copy v, span); },
+        .THIS => { *whole = try this.ct_as_was(copy *whole, copy v, span); },
         .FIELD(b, name, g) => {
             var parent = try this.ct_expr(b, null);
             var set = false;
             match (parent) {
                 .STRUCT(t, fields) => {
                     try this.ct_field_visible(t, name, span);
+                    val ft = this.ct_field_type(t, name);
                     for (f&) in fields.items() {
                         if (f.name == name) {
-                            f.v = copy v;
+                            if (ft) {
+                                f.v = try this.ct_coerce(copy v, ft, span);
+                            } else {
+                                f.v = copy v;
+                            }
                             set = true;
                         }
                     }
@@ -1850,7 +2009,11 @@ attach fn ct_write(this: checker&, whole: cval&, place: expr&, v: cval, span: sp
                     if (i < 0 || i >= @cast<i128>(es.len)) {
                         return fail(span, fmt("index {} out of bounds", num(i)));
                     }
-                    *es.at(@cast<usize>(i)) = copy v;
+                    if (t == VOID) {
+                        *es.at(@cast<usize>(i)) = copy v;
+                    } else {
+                        *es.at(@cast<usize>(i)) = try this.ct_coerce(copy v, t, span);
+                    }
                 },
                 .VECTOR(es, vt) => {
                     if (i < 0 || i >= @cast<i128>(es.len)) {
@@ -1956,8 +2119,7 @@ attach fn ct_zero(this: checker&, t: u32, span: span) -> compile_error!cval {
                     val f = *(try this.struct_fields(sid, span)).at(k);
                     var v = cval::VOID;
                     if (f.fallback) {
-                        val d = try this.ct_eval_in(this.si(sid).env, f.fallback, f.ty);
-                        v = try this.ct_coerce(move d, f.ty, span);
+                        v = try this.ct_default(sid, &f, span);
                     } else {
                         v = try this.ct_zero(f.ty, span);
                     }
@@ -1969,6 +2131,23 @@ attach fn ct_zero(this: checker&, t: u32, span: span) -> compile_error!cval {
         default => {},
     }
     return fail(span, fmt("a {} has no zero value at compile time", this.ty_name(t)));
+}
+
+// field f of struct sid, left out of a literal at span: its default. One with no compile-time value (a
+// std::vec's pointer) is the literal's error, since what's wrong is making one here
+attach fn ct_default(this: checker&, sid: u32, f: field_info&, span: span) -> compile_error!cval {
+    val x = f.fallback ?? return fails(span, "");
+    val r = this.ct_eval_in(this.si(sid).env, x, f.ty);
+    val v = r catch |e| {
+        val d = err_diag(&e);
+        if (d.span.file == span.file) {
+            return copy e;
+        }
+        val t = this.t.intern(tyk::STRUCT(sid));
+        val here = fail(span, fmt("a {} can't be made at compile time", this.ty_name(t)));
+        return with_label(here, d.span, fmt2("field '{}' has no value there: {}", S(f.name), S(d.msg.as_str())));
+    };
+    return this.ct_coerce(move v, f.ty, span);
 }
 
 attach fn ct_literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, span: span) -> compile_error!cval {
@@ -2030,7 +2209,7 @@ attach fn ct_literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, 
                     try this.field_visible(sid, &f, span);
                     v = try this.ct_expr(given, f.ty);
                 } else if (f.fallback) {
-                    v = try this.ct_eval_in(this.si(sid).env, f.fallback, f.ty);
+                    v = try this.ct_default(sid, &f, span);
                 } else if (this.t.opt_inner(f.ty) != null) {
                     v = cval::OPT(f.ty, null);
                 } else {
@@ -2214,19 +2393,32 @@ attach fn ct_stmt(this: checker&, s: stmt&) -> compile_error!void {
 // `val`/`var` in the interpreter: binds a name or a tuple of names in the current scope
 attach fn ct_let_stmt(this: checker&, l: let_stmt&) -> compile_error!void {
     var t: u32? = null;
+    var elem: u32? = null; // T[]'s T, the length coming from the value
     if (l.ty) {
-        var open_array = false;
         match (l.ty.kind) {
-            .ARRAY(x, n) => { open_array = n == null; },
+            .ARRAY(x&, n) => {
+                if (n == null) {
+                    elem = try this.ct_type(&**x);
+                }
+            },
             default => {},
         }
-        if (!open_array) {
-            t = try this.resolve_type(&l.ty, this.ct_top().env);
+        if (elem == null) {
+            t = try this.ct_type(&l.ty);
         }
     }
     var v = cval::VOID;
     if (l.init) {
+        if (elem) {
+            match (l.init.kind) {
+                .LITERAL(es&) => { t = this.t.intern(tyk::ARRAY(elem, @cast<u64>(es.len))); },
+                default => {},
+            }
+        }
         v = try this.ct_expr(&l.init, t);
+        if (t == null && elem != null) {
+            t = this.t.intern(tyk::SLICE(elem ?? VOID)); // (at compile time, an array of any length)
+        }
         if (t) {
             v = try this.ct_coerce(move v, t, l.init.span);
         }
@@ -2566,6 +2758,13 @@ attach fn ct_call_expr(this: checker&, callee: expr&, args: std::vec<expr>&, wan
             val payload = try this.ct_payload(args);
             return cval::VARIANT(t, n, move payload);
         },
+        .FIELD(b, name, gargs) => {
+            if (gargs) {
+                return this.ct_method(b, name, &gargs, args, span);
+            }
+            val none: std::vec<garg> = {};
+            return this.ct_method(b, name, &none, args, span);
+        },
         default => { return fails(span, "only calls to named functions run at compile time"); },
     }
     val p = pp ?? return fails(span, "");
@@ -2591,10 +2790,18 @@ attach fn ct_call_expr(this: checker&, callee: expr&, args: std::vec<expr>&, wan
         default => {},
     }
     if (decls.len == 0) {
-        val m = try this.member_path(p);
+        val was = this.cx.env;
+        this.cx.env = env; // (named from where the code is)
+        val mr = this.member_path(p);
+        this.cx.env = was;
+        val m = try mr;
         if (m) {
             match (m) {
                 .OF(t, name) => {
+                    val sd = this.static_of(t, name, args.len);
+                    if (sd) {
+                        return this.ct_static(sd, t, p, args, span);
+                    }
                     if (this.enum_of(t) != null) {
                         val payload = try this.ct_payload(args);
                         return cval::VARIANT(t, name, move payload);
@@ -2650,6 +2857,8 @@ attach fn ct_call_expr(this: checker&, callee: expr&, args: std::vec<expr>&, wan
                 .STRUCT(sid) => { want_i = *wants.at(i); },
                 .ARRAY(et, n) => { want_i = *wants.at(i); },
                 .INT(ik) => { want_i = *wants.at(i); },
+                .ENUM(eid) => { want_i = *wants.at(i); }, // (.VARIANT)
+                .OPT(inner) => { want_i = *wants.at(i); },
                 default => {},
             }
         }
@@ -2682,6 +2891,93 @@ attach fn ct_call_expr(this: checker&, callee: expr&, args: std::vec<expr>&, wan
     return this.ct_call(d, &none, move vals, span);
 }
 
+// b.name(args) at compile time: the fn attached to b's type, run on b's value; what one taking a
+// reference changes in it goes back to b
+attach fn ct_method(this: checker&, b: expr&, name: str, gargs: std::vec<garg>&, args: std::vec<expr>&, span: span) -> compile_error!cval {
+    val recv = try this.ct_expr(b, null);
+    val t = this.ct_type_of(&recv);
+    if (t == VOID || t == TYPE || t == NULL_TY) {
+        return fails(span, "only calls to named functions run at compile time");
+    }
+    var pick: u32? = null;
+    var by_ref = false;
+    var got = none_binds(0);
+    for (dp&) in this.named(&this.attached, name).items() {
+        val d = *dp;
+        val fd = this.fn_decl_of(d) ?? continue;
+        val gps = this.fn_generics(d);
+        var binds = none_binds(gps.len);
+        val ns = this.dl(d).ns;
+        var fit: adj? = null;
+        match (this.recv_of(d)) {
+            .VAL(pat) => { fit = this.match_recv(pat ?? continue, t, gps, &binds, ns); },
+            default => {},
+        }
+        if (fit == null || !this.arity_fits(d, args.len)) {
+            continue;
+        }
+        pick = d;
+        match (fit ?? adj::NONE) {
+            .REF => { by_ref = true; },
+            default => {},
+        }
+        got = move binds;
+        break;
+    }
+    val d = pick ?? return fail(span, fmt2("{} has no method '{}' to run at compile time", this.ty_name(t), S(name)));
+    try this.visible(d, span);
+    val vals = try this.ct_args(d, &got, args);
+    var self: cval? = copy recv;
+    val out = try this.ct_run(d, gargs, move vals, &self, span);
+    if (by_ref && self != null && !cval_eq(&recv, &self.value)) {
+        try this.ct_store(b, null, copy self.value, span);
+    }
+    return out;
+}
+
+// T::name(args) at compile time: d, a static fn of type t's
+attach fn ct_static(this: checker&, d: u32, t: u32, p: path&, args: std::vec<expr>&, span: span) -> compile_error!cval {
+    try this.visible(d, span);
+    val gps = this.fn_generics(d);
+    var binds = none_binds(gps.len);
+    match (this.recv_of(d)) {
+        .STATIC(pat) => { this.infer(pat ?? return fails(span, ""), t, gps, &binds, this.dl(d).ns); },
+        default => {},
+    }
+    val vals = try this.ct_args(d, &binds, args);
+    var self: cval? = cval::TYPE(t);
+    val none: std::vec<garg> = {};
+    val last = p.segs.at(p.segs.len - 1);
+    if (last.args) {
+        return this.ct_run(d, &last.args, move vals, &self, span);
+    }
+    return this.ct_run(d, &none, move vals, &self, span);
+}
+
+// the arguments of a call of d, attached to a type that gave binds, each typed from its parameter
+attach fn ct_args(this: checker&, d: u32, binds: std::vec<gval?>&, args: std::vec<expr>&) -> compile_error!std::vec<cval> {
+    val gps = this.fn_generics(d);
+    val ns = this.dl(d).ns;
+    var wants: std::vec<u32?> = {};
+    val fd = this.fn_decl_of(d);
+    if (fd) {
+        for (q&) in fd.params.items() {
+            if (q.name != "this" && q.ty != null) {
+                put(&wants, this.resolve_partial(&q.ty.value, gps, binds, ns));
+            }
+        }
+    }
+    var vals: std::vec<cval> = {};
+    for (i) in 0..args.len {
+        var w: u32? = null;
+        if (i < wants.len) {
+            w = *wants.at(i);
+        }
+        put(&vals, try this.ct_expr(args.at(i), w));
+    }
+    return vals;
+}
+
 // a variant's payload args: none, one value, or a tuple of several
 attach fn ct_payload(this: checker&, args: std::vec<expr>&) -> compile_error!(std::box<cval>?) {
     if (args.len == 0) {
@@ -2701,6 +2997,13 @@ attach fn ct_payload(this: checker&, args: std::vec<expr>&) -> compile_error!(st
 // interprets fn decl on args: binds its generics (explicit, then inferred from the args' types, then
 // defaults), runs the body in a new frame and coerces the result to the return type
 attach fn ct_call(this: checker&, decl: u32, explicit: std::vec<garg>&, args: std::vec<cval>, span: span) -> compile_error!cval {
+    var self: cval? = null;
+    return this.ct_run(decl, explicit, move args, &self, span);
+}
+
+// ct_call for a method too: self is what it's called on (a static one's type, none for a plain fn), and
+// what its body left in `this` after
+attach fn ct_run(this: checker&, decl: u32, explicit: std::vec<garg>&, args: std::vec<cval>, self: cval?&, span: span) -> compile_error!cval {
     if (this.ct.len > MAX_DEPTH) {
         return fails(span, "compile-time calls nest too deep (over 256); is there endless recursion?");
     }
@@ -2712,11 +3015,29 @@ attach fn ct_call(this: checker&, decl: u32, explicit: std::vec<garg>&, args: st
     val gps = this.fn_generics(decl);
     var binds = none_binds(gps.len);
     val caller = this.ct_top().env;
-    for (i) in 0..explicit.len {
-        if (i < gps.len) {
+    // (a method's receiver gives its type's parameters; the ones written are the method's own)
+    if ((*self) != null) {
+        match (this.recv_of(decl)) {
+            .VAL(pat) => {
+                val p = pat ?? return fails(span, "");
+                this.match_recv(p, this.ct_type_of(&(*self).value), gps, &binds, ns);
+            },
+            .STATIC(pat) => {
+                match ((*self).value) {
+                    .TYPE(t) => { this.infer(pat ?? return fails(span, ""), t, gps, &binds, ns); },
+                    default => {},
+                }
+            },
+            default => {},
+        }
+    }
+    var ei: usize = 0;
+    for (i) in 0..gps.len {
+        if (ei < explicit.len && *binds.at(i) == null) {
             val pe = this.partial_env(ns, gps, &binds);
             val kind = try this.param_kind(gps.at(i), pe);
-            *binds.at(i) = try this.garg_gval(explicit.at(i), kind, caller);
+            *binds.at(i) = try this.garg_gval(explicit.at(ei), kind, caller);
+            ei += 1;
         }
     }
     // infer the rest from the argument values' types, then fall back to defaults
@@ -2776,13 +3097,26 @@ attach fn ct_call(this: checker&, decl: u32, explicit: std::vec<garg>&, args: st
     if (f.ret) {
         ret = try this.resolve_type(&f.ret, env);
     }
+    if ((*self) != null) {
+        sc.put("this", { value: copy (*self).value, mutable: true });
+    }
     var fr: ct_frame = { scopes: {}, env: env, ret: ret };
     put(&fr.scopes, move sc);
     put(&this.ct, move fr);
     val r = this.ct_block(&f.body.value);
+    if ((*self) != null) {
+        *self = this.ct_lookup("this");
+    }
     this.ct.pop();
     var out = cval::VOID;
-    val fl = try this.flow_of(r);
+    val fl = this.flow_of(r) catch |e| {
+        // an error in another file's fn says which call here ran it
+        val d = err_diag(&e);
+        if (d.span.file == span.file || d.labels.len > 0) {
+            return copy e;
+        }
+        return with_label(copy e, span, fmt("{} is called at compile time here", S(f.name)));
+    };
     if (fl) {
         match (fl) {
             .RET(v) => { out = copy v; },
@@ -3288,6 +3622,12 @@ attach fn ct_subst(this: checker&, t: ty&) -> compile_error!ty {
             }
         },
         .PATH(p&) => {
+            if (p.is_single() && p.segs.at(0).args == null) {
+                match (this.ct_lookup(p.segs.at(0).name) ?? cval::VOID) {
+                    .TYPE(r) => { return { kind: type_kind::RESOLVED(r), span: t.span }; },
+                    default => {},
+                }
+            }
             var q = copy *p;
             for (seg&) in q.segs.items() {
                 if (seg.args) {
@@ -3390,23 +3730,7 @@ attach fn ct_ty_arg(this: checker&, g: garg&, env: u32) -> compile_error!u32 {
                 },
             }
         },
-        .TYPE(t) => {
-            match (t.kind) {
-                .PATH(p) => {
-                    if (p.is_single()) {
-                        val v = this.ct_lookup(p.segs.at(0).name);
-                        if (v) {
-                            match (v) {
-                                .TYPE(x) => { return x; },
-                                default => {},
-                            }
-                        }
-                    }
-                },
-                default => {},
-            }
-            return this.garg_type_env(g, env);
-        },
+        .TYPE(t&) => { return this.ct_type(t); },
     }
 }
 
@@ -3493,17 +3817,7 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
         if (args.len != 1) {
             return fails(span, "@typeof(x) takes one value");
         }
-        var e: expr* = null;
-        match (*args.at(0)) {
-            .EXPR(x&) => { e = x; },
-            .TYPE(t) => {
-                match (t.kind) {
-                    .PATH(p) => { e = this.keep_expr({ kind: expr_kind::PATH(copy p), span: t.span }); },
-                    default => { return fails(t.span, "expected a value"); },
-                }
-            },
-        }
-        val x = e ?? return fails(span, "");
+        val x = try this.garg_value(args.at(0));
         // compile-time values have types; runtime expressions are type checked (not run)
         if (this.ct.len == 1 && !this.is_ct_expr(x)) {
             match (x.kind) {
@@ -3516,6 +3830,22 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
                     }
                 },
                 default => {},
+            }
+            // a runtime expression is checked for its type only, as the running fn's code: nothing
+            // runs, and what it would move isn't moved
+            if (env == this.cx.env) {
+                val before = copy this.cx.moved;
+                var frames: std::vec<ct_frame> = {};
+                swap(&this.ct, &frames);
+                val r = this.expr(x, null);
+                swap(&this.ct, &frames);
+                this.cx.moved = copy before;
+                val rt = r catch |e| {
+                    // (or one of compile-time values only)
+                    val c = this.ct_expr(x, null) catch return copy e;
+                    return cval::TYPE(this.ct_type_of(&c));
+                };
+                return cval::TYPE(rt.ty);
             }
         }
         val v = try this.ct_expr(x, null);
@@ -4428,6 +4758,7 @@ attach fn ct_for_unroll(this: checker&, f: for_loop&, span: span) -> compile_err
     val r = this.ct_unroll_body(f, li);
     val lc = this.cx.loops.pop() ?? return fails(span, "");
     var stmts = try r;
+    this.cx.moved.add_all(&lc.moved_at_break);
     put(&stmts, this.ir.label_at(lc.brk));
     return vnew(VOID, this.ir.block(move stmts));
 }
@@ -4522,9 +4853,16 @@ attach fn ct_unroll_body(this: checker&, f: for_loop&, li: usize) -> compile_err
             s.consts.put(f.bindings.at(1).name, { value: cval::INT(@cast<i128>(i), USIZE), mutable: false });
         }
         put(&this.cx.scopes, move s);
+        this.cx.loops.at(li).moved_at_test = {};
         val r = this.block_code(&f.body);
         this.cx.scopes.pop();
-        put(&body, (try r).c);
+        val bc = try r;
+        // the next copy runs after this one's end, or after a continue in it
+        if (bc.div) {
+            this.cx.moved = {};
+        }
+        this.cx.moved.add_all(&this.cx.loops.at(li).moved_at_test);
+        put(&body, bc.c);
         put(&body, this.ir.label_at(cont));
         put(&code, this.ir.block(move body));
     }

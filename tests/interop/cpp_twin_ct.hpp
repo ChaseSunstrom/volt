@@ -1,5 +1,5 @@
 // a class template Volt declares (its fields public) with method templates: instance and static,
-// deduced and with the template argument given, worked out per use (T-0640)
+// deduced and with the template argument given, worked out per use
 #pragma once
 
 namespace twc {

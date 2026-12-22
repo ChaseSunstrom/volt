@@ -121,12 +121,11 @@ fn release_voltc_works() {
         }
     }
     let clang = Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success());
-    let mut bad = Vec::new();
-    for (file, backend, release) in &runs {
+    let bad: Vec<String> = common::each(&runs, |(file, backend, release)| {
         let text = std::fs::read_to_string(file).unwrap();
         let want: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| l.trim_end()).collect();
         if want.is_empty() || !common::os_ok(&text) {
-            continue;
+            return None;
         }
         let flags: Vec<&str> = text.lines().find_map(|l| l.strip_prefix("// flags:")).map(|f| f.split_whitespace().collect()).unwrap_or_default();
         // a miscompile can loop forever (std_math did): run_for ends the run and the program it started
@@ -142,11 +141,14 @@ fn release_voltc_works() {
         }
         let o = common::run_for(cmd.current_dir(root), 300);
         let out = String::from_utf8_lossy(&o.stdout);
-        if out.lines().map(|l| l.trim_end()).collect::<Vec<_>>() != want {
+        (out.lines().map(|l| l.trim_end()).collect::<Vec<_>>() != want).then(|| {
             let how = if *release { " --release" } else { "" };
-            bad.push(format!("{} ({backend}{how}):\n{out}{}", file.display(), String::from_utf8_lossy(&o.stderr)));
-        }
-    }
+            format!("{} ({backend}{how}):\n{out}{}", file.display(), String::from_utf8_lossy(&o.stderr))
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(bad.is_empty(), "the release voltc built by itself differs on:\n{}", bad.join("\n"));
     hot_profiles(&second, &tmp);
     bare_metal(&second, &std_dir);
@@ -161,7 +163,7 @@ fn bare_metal_boards() {
 }
 
 /// @align(16) on ARM, whose data layout aligns a 16-byte vector to 8: an fp128 aligner carries it
-/// (T-0619; it was refused by name before), and 32 a vector does: the global is that aligned
+/// (it was refused by name before), and 32 a vector does: the global is that aligned
 #[test]
 fn bare_metal_align() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -432,7 +434,7 @@ fn std_compiles_for_other_systems() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("std-targets");
     std::fs::create_dir_all(&dir).unwrap();
-    let programs = ["std_net", "std_os", "std_random", "std_threads", "process_capture", "exe_path"];
+    let programs = ["std_net", "std_net_edges", "std_os", "std_fs_edges", "std_random", "std_threads", "process_capture", "exe_path"];
     let targets = [
         ("windows", "x86_64", "x86_64-pc-windows-msvc"),
         ("windows", "aarch64", "aarch64-pc-windows-msvc"),
@@ -443,10 +445,14 @@ fn std_compiles_for_other_systems() {
     ];
     // only Linux's C library has these (glibc's errno, getline's GNU spelling aside)
     let linux_only = ["__errno_location"];
+    // Linux and FreeBSD do; macOS doesn't (pipe2 only in its newest SDK)
+    let not_macos = ["pipe2", "accept4", "sigtimedwait"];
     // and Windows has none of POSIX's processes, directories, clocks or environment
-    let posix_only = ["fork", "execvp", "waitpid", "pipe", "poll", "getline", "opendir", "readdir", "closedir", "clock_gettime", "nanosleep", "setenv", "unsetenv", "readlink", "getrandom", "__error", "mkdir", "access"];
+    let posix_only = ["fork", "execvp", "waitpid", "pipe", "poll", "getline", "opendir", "readdir", "closedir", "clock_gettime", "nanosleep", "setenv", "unsetenv", "readlink", "getrandom", "__error", "mkdir", "access", "stat", "lstat", "fchmod", "fcntl", "sigprocmask", "pthread_sigmask", "pipe2", "accept4", "sigtimedwait"];
     // and the other systems have none of Windows'
-    let windows_only = ["_errno", "_mkdir", "_access", "_fseeki64", "_putenv_s", "_getcwd", "rand_s", "FindFirstFileA", "GetFileAttributesA", "MoveFileExA", "QueryPerformanceCounter", "CreateProcessA", "CreatePipe", "GetModuleFileNameA", "WSAStartup"];
+    let windows_only = ["_errno", "_wfopen", "_fseeki64", "_wputenv_s", "rand_s", "CreateDirectoryW", "FindFirstFileW", "GetFileAttributesW", "MoveFileExW", "QueryPerformanceCounter", "CreateProcessW", "CreatePipe", "GetModuleFileNameW", "GetEnvironmentVariableW", "MultiByteToWideChar", "WSAStartup"];
+    // whose calls that take text in the system's code page, not UTF-8, std must not use
+    let code_page = ["fopen", "system", "_mkdir", "_access", "_putenv_s", "_getcwd", "getenv", "remove", "rename", "FindFirstFileA", "GetFileAttributesA", "MoveFileExA", "CopyFileA", "CreateProcessA", "GetModuleFileNameA"];
     for (os, arch, target) in targets {
         for prog in programs {
             let name = format!("{prog}-{os}-{arch}");
@@ -466,7 +472,15 @@ fn std_compiles_for_other_systems() {
             let undefined: Vec<String> = String::from_utf8_lossy(&nm.stdout).lines().map(|l| if os == "macos" { l.strip_prefix('_').unwrap_or(l) } else { l }.to_string()).collect();
             let wrong: Vec<&String> = undefined
                 .iter()
-                .filter(|u| os != "linux" && linux_only.contains(&u.as_str()) || os == "windows" && posix_only.contains(&u.as_str()) || os != "windows" && windows_only.contains(&u.as_str()))
+                .filter(|u| {
+                    let u = u.as_str();
+                    match os {
+                        "windows" => linux_only.contains(&u) || posix_only.contains(&u) || code_page.contains(&u),
+                        "macos" => linux_only.contains(&u) || not_macos.contains(&u) || windows_only.contains(&u),
+                        "linux" => windows_only.contains(&u),
+                        _ => linux_only.contains(&u) || windows_only.contains(&u),
+                    }
+                })
                 .collect();
             assert!(wrong.is_empty(), "{prog} for {os} calls C functions that system doesn't have: {wrong:?}");
         }
@@ -564,6 +578,25 @@ fn wasm() {
                 let names = String::from_utf8_lossy(&o.stdout);
                 assert!(o.status.success() && names.lines().all(|l| l.starts_with(imports)), "{target} imports more than its host's functions:\n{names}");
             }
+        }
+    }
+    // the host calls the program's export fns, after _start, and sees nothing of std's
+    let call = r#"
+        const { WASI } = require("node:wasi");
+        const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+        const wasi = new WASI({ version: "preview1", returnOnExit: true });
+        const env = { volt_console_write() {}, volt_exit(code) { throw code; } };
+        const { exports } = new WebAssembly.Instance(m, { env, wasi_snapshot_preview1: wasi.wasiImport });
+        if (process.argv[2] === "wasm32-wasi") wasi.start({ exports }); else try { exports._start(); } catch (e) { if (e !== 0) throw e; }
+        console.log(Object.keys(exports).sort().join(" "), exports.add(2));"#;
+    for target in ["wasm32-wasi", "wasm32-none"] {
+        for release in [false, true] {
+            let out = tmp.join(format!("export-{target}-{release}.wasm"));
+            let b = Command::new(common::voltc()).args(["build", "tests/llvm/wasm_export.volt", "--std", "std", "--target", target, "-o"]).arg(&out).args(release.then_some("--release")).current_dir(root).output().unwrap();
+            assert!(b.status.success(), "voltc build --target {target}: {}", String::from_utf8_lossy(&b.stderr));
+            let o = Command::new("node").args(["-e", call]).arg(&out).arg(target).output().unwrap();
+            let got = String::from_utf8_lossy(&o.stdout);
+            assert!(got.lines().last() == Some("_start add memory 42"), "{target} (release {release}):\n{got}{}", String::from_utf8_lossy(&o.stderr));
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);

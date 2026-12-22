@@ -1,14 +1,15 @@
 // The borrow warnings, which never stop a build. A view is a local holding a slice, str, reference,
 // pointer or iterator that a method gave out of a container it took by reference, a local or a
-// chain of its fields (`val s = xs.items()`, `this.items.items()`): the view has a loan on that
-// place. A change at a place reaches the views into it and its fields: a call to a method std marks
-// @invalidates (push, insert, reserve, clear...), which may move or free the storage, or a new value
-// (`xs = ys`) when the old value had something to delete. The views it reaches go stale; using a
-// stale view warns. A fn not attached to a container lends its result the same way out of its
-// first reference parameter (`str_views(&names)`), and a result holding views counts too when it's
-// an owned container of them (std::vec<str>). The end of a block is a change at each local it
-// deletes. A view is stale on the paths where such a change came after it: its id with
-// STALE set rides in cx.moved, so every merge the move checker does (ifs, matches, loops, breaks)
+// chain of its fields (`val s = xs.items()`, `this.items.items()`), or a reference to an element of
+// one (`&xs[0]`, `&xs[0].name`): the view has a loan on that place. A change at a place reaches the
+// views into it and its fields: a call to a method std marks @invalidates (push, insert, reserve,
+// clear...), which may move or free the storage, or a new value (`xs = ys`) when the old value had
+// something to delete. The views it reaches go stale; using a stale view warns. A fn not attached to
+// a container lends its result the same way out of its first reference parameter
+// (`str_views(&names)`), and a result holding views counts too when it's an owned container of them
+// (std::vec<str>). The end of a block is a change at each local it deletes. A view is stale on the
+// paths where such a change came after it: its id with STALE set rides in cx.moved, so every merge
+// the move checker does (ifs, matches, loops, breaks)
 // applies to stale views too. A closure held in a
 // local is followed where it's called by that name: one that captured a view has the view's loan,
 // and one whose body changes a captured container makes that change at each call.
@@ -179,6 +180,41 @@ attach fn invalidate(this: checker&, inst: u32, owner: place_at&, span: span) ->
     }
     this.changed(owner, what, null, span);
     this.changed_in_loop(owner, what, span);
+}
+
+// e, checked as v, is a value std::fmt::write writes into the writer at place w, whose write_str may
+// move or free its storage. The values are read before the first text goes out, so one that is that
+// writer, is part of it or holds it, or is a view of it, is printed from where it was
+attach fn warn_written(this: checker&, e: expr&, v: tval&, w: place_at&) -> void {
+    if (this.cx.dead > 0) {
+        return;
+    }
+    var of: place_at? = null; // the place it reads from
+    val lent = v.loan;
+    if (lent) {
+        if (this.is_view(v.ty) && covers(w, &lent)) {
+            of = lent;
+        }
+    }
+    if (v.lv && (this.needs_drop(v.ty) catch false)) {
+        val p = this.place_at_of(e);
+        if (p) {
+            if (covers(w, &p) || covers(&p, w)) {
+                of = p;
+            }
+        }
+    }
+    val p = of ?? return;
+    // (copy of a reference is another reference)
+    var again = S("copy ");
+    val l = this.lookup_local(p.name);
+    if (l) {
+        if (this.t.ref_inner(l.ty) != null) {
+            again.push('*');
+        }
+    }
+    again.append(p.name);
+    put(&this.warnings, { span: e.span, msg: fmt2("this value looks into '{}', whose storage may move or be freed as the text before it is written: write a copy instead ({})", S(w.name), move again), warning: true });
 }
 
 // a change at place p at span (a call of the method what, or a new value when what is ""): a for

@@ -1,5 +1,5 @@
 // a val pointer global is a constant pointer, not a pointer to constants: what it points to can be
-// written, release builds included (T-0172: the bootstrap's C made the target const)
+// written, release builds included (the bootstrap's C makes the target const)
 // flags: --release
 use std::io;
 

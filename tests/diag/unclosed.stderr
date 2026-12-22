@@ -1,0 +1,46 @@
+error: this '{' is never closed
+  ┌─ tests/diag/unclosed.volt:2:13
+  │
+2 │ struct file {
+  │             ^
+  ·
+5 │ fn after_struct() -> void {
+  │ -- the next item starts here
+
+error: this '{' is never closed
+   ┌─ tests/diag/unclosed.volt:8:12
+   │
+ 8 │ enum color {
+   │            ^
+   ·
+12 │ struct after_enum {
+   │ ------ the next item starts here
+
+error: this '{' is never closed
+   ┌─ tests/diag/unclosed.volt:16:13
+   │
+16 │ struct pair { a: i32; b: i32;
+   │             ^
+   ·
+18 │ public fn after_line() -> void {
+   │ ------ the next item starts here
+
+error: this '{' is never closed
+   ┌─ tests/diag/unclosed.volt:21:20
+   │
+21 │ fn block() -> void {
+   │                    ^
+   ·
+26 │ <T: type> fn after_block(x: T) -> void {
+   │ - the next item starts here
+
+error: this '{' is never closed
+   ┌─ tests/diag/unclosed.volt:29:26
+   │
+29 │ fn other_block() -> void {
+   │                          ^
+   ·
+34 │ async fn after_other() -> void {
+   │ ----- the next item starts here
+
+error: aborting due to 5 errors

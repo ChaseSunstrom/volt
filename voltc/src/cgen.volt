@@ -700,7 +700,7 @@ fn q_op(op: binop_ir) -> str? {
 
 // an f128 constant of these bits for the prelude, exact on every path: volt_q_hex and the hex float
 // text (-0x1.8p+1) a native quad type reads when it's finite, else volt_q_lit and the double text
-// that is the same inf or NaN; the soft path's vector holds the bits (T-0477)
+// that is the same inf or NaN; the soft path's vector holds the bits
 fn quad_lit(out: std::string&, bits: u128) -> void {
     val e = @cast<i64>((bits >> 112) & 32767);
     var frac = bits & ((@cast<u128>(1) << 112) - 1);
@@ -766,7 +766,7 @@ attach fn q_conv(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
         out.append(", ");
         quad_lit(out, 0);
         out.append("))");
-    } else {
+    } else if (this.c.t.is_float(t)) {
         out.append("((");
         out.append(this.ty(t));
         out.append(")volt_q_to(");
@@ -774,7 +774,52 @@ attach fn q_conv(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
         out.append(", ");
         this.expr(out, x);
         out.append("))");
+    } else {
+        this.float_to_int(out, x, t);
     }
+}
+
+// float x as int t: toward zero, a value past t's range giving its nearest end and a NaN 0 (the
+// prelude's volt_f64_to_*, as LLVM's saturating conversions; C leaves both undefined)
+attach fn float_to_int(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
+    var k = this.c.t.int_of(t) ?? int_ty::U32;
+    match (*this.c.t.get(t)) {
+        .ENUM(e) => { k = this.c.ei(e).tag; },
+        default => {},
+    }
+    if (this.in_init) {
+        // C takes no call in an initializer: the constant's value
+        val b = this.q_fold(x);
+        if (b) {
+            this.int_lit(out, sat_int(b, k), t);
+            return;
+        }
+    }
+    val kind = this.q_kind(t);
+    val clamp = k.bits() != 32 && k.bits() != 64 && k.bits() != 128;
+    out.append("((");
+    out.append(this.ty(t));
+    out.push(')');
+    if (clamp) {
+        out.append("volt_sat_");
+        out.append(kind);
+        out.push('(');
+    }
+    if (this.is_f128(this.c.ir.ty_of(x))) {
+        out.append("volt_f128_to_");
+    } else {
+        out.append("volt_f64_to_");
+    }
+    out.append(kind);
+    out.push('(');
+    this.full(out, x);
+    out.push(')');
+    if (clamp) {
+        out.append(", ");
+        out.append_uint(@cast<u64>(k.bits()));
+        out.push(')');
+    }
+    out.push(')');
 }
 
 attach fn float_bits(this: cgen&, t: u32) -> u32 {
@@ -898,6 +943,14 @@ attach fn int_lit(this: cgen&, out: std::string&, v: i128, t: u32) -> void {
     }
     if (!is_int) {
         // a float (or bool) holding an integer value
+        if (this.is_f128(t)) {
+            quad_lit(out, std::softfloat::i128_to_f128(v));
+            return;
+        }
+        if (v <= -18446744073709551616 || v >= 18446744073709551616) {
+            this.float_lit(out, @cast<f64>(v), t); // (past what append_uint writes)
+            return;
+        }
         var num: std::string = {};
         if (v < 0) {
             num.append("(-");
@@ -906,10 +959,6 @@ attach fn int_lit(this: cgen&, out: std::string&, v: i128, t: u32) -> void {
         } else {
             num.append_uint(@cast<u64>(v));
             num.append(".0");
-        }
-        if (this.is_f128(t)) {
-            quad_lit(out, std::softfloat::i128_to_f128(v));
-            return;
         }
         out.append("((");
         out.append(this.ty(t));
@@ -1471,6 +1520,8 @@ attach fn expr_node(this: cgen&, out: std::string&, n: u32) -> void {
                 out.append("((");
                 this.expr(out, x);
                 out.append(") != 0)");
+            } else if (this.c.t.is_float(xt) && !this.c.t.is_float(t)) {
+                this.float_to_int(out, x, t);
             } else {
                 out.append("((");
                 out.append(this.ty(t));
@@ -1696,6 +1747,18 @@ attach fn signed_lanes(this: cgen&, t: u32) -> bool {
     }
 }
 
+// can divisor b, of int type k, be -1 where a release build divides by it? (A debug build has
+// checked for the overflow that makes; an initializer's constants are plain C.)
+attach fn may_be_minus_one(this: cgen&, b: u32, k: int_ty) -> bool {
+    if (!k.signed() || !this.c.opts.release || this.in_init) {
+        return false;
+    }
+    match (this.c.ir.at(b).kind) {
+        .INT(v) => { return v == -1; },
+        default => { return true; },
+    }
+}
+
 // a BINARY node with Volt's semantics in C: pointer arithmetic, wrapping int arithmetic, fmod for float REM
 attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t: u32) -> void {
     val at = this.c.ir.ty_of(a);
@@ -1812,6 +1875,22 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         out.append("))");
         return;
     }
+    if (k != null && (op == binop_ir::DIV || op == binop_ir::REM) && this.may_be_minus_one(b, k ?? int_ty::U8)) {
+        // the smallest value / -1 wraps, as the other operators do (an odd width's storage holds the
+        // quotient, which expr wraps to the width)
+        if (op == binop_ir::DIV) {
+            out.append("volt_div_");
+        } else {
+            out.append("volt_rem_");
+        }
+        out.append((k ?? int_ty::I32).storage().name());
+        out.push('(');
+        this.full_as(out, a, t);
+        out.append(", ");
+        this.full_as(out, b, t);
+        out.push(')');
+        return;
+    }
     if (k != null && (op == binop_ir::BITAND || op == binop_ir::BITOR || op == binop_ir::BITXOR || op == binop_ir::DIV || op == binop_ir::REM || op == binop_ir::SHR)) {
         // these can't overflow (signed division is checked earlier in debug builds); C promotes small ints,
         // so cast the result back
@@ -1826,12 +1905,25 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         out.append("))");
         return;
     }
-    if (this.c.t.is_float(t) && op == binop_ir::REM) {
+    // a float narrower than what C computes it in goes back to its type after each operation: the
+    // fmod is a double's, and C keeps _Float16 arithmetic in float (excess precision) up to a cast
+    val fb = this.float_bits(t);
+    val rem = fb > 0 && op == binop_ir::REM;
+    val narrow = fb == 16 || (rem && fb < 64);
+    if (narrow) {
+        out.append("((");
+        out.append(this.ty(t));
+        out.push(')');
+    }
+    if (rem) {
         out.append("__builtin_fmod(");
         this.expr(out, a);
         out.append(", ");
         this.expr(out, b);
         out.push(')');
+        if (narrow) {
+            out.push(')');
+        }
         return;
     }
     // comparisons, bool logic, float arithmetic; a pointer compared with null reads as pointer
@@ -1848,6 +1940,9 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         this.operand(out, b);
     }
     out.push(')');
+    if (narrow) {
+        out.push(')');
+    }
 }
 
 // a call; a direct callee (FN or RT) gets its args cast to the declared param types, a fn pointer is
@@ -2798,6 +2893,7 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
     g.type_defs();
     var files: std::vec<c_file> = {};
     var h = S("// volt.h: what every part of the program needs: the runtime prelude, C headers, the types,\n// and the declarations of every function and global\n");
+    h.append(this.c_first);
     if (!this.opts.release) {
         h.append("#define VOLT_DEBUG_ALLOC 1\n");
     }
@@ -2871,7 +2967,7 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
         put(&files, { name: move name, text: move head });
     }
     // the unit that includes them all
-    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it\n#include \"volt.h\"\n");
+    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it. voltc passes\n// -fwrapv -fno-strict-aliasing -ffp-contract=off, which this C counts on when it's optimized\n#include \"volt.h\"\n");
     for (k) in 1..files.len {
         prog.append("#include \"");
         prog.append(files.at(k).name.as_str());

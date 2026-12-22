@@ -13,6 +13,7 @@ struct decl {
     ns: u32;
     file: u32;
     parent: u32?; // enclosing trait or attach block
+    imported: bool = false; // declared by an import of another language's file or header
 }
 
 // a namespace: its declared names (fn overloads and specializations share one), child namespaces
@@ -46,6 +47,7 @@ struct env {
     ns: u32;
     generics: std::vec<gbind> = {};
     probe: bool = false; // only asking whether a type resolves (resolve_partial): its errors are dropped
+    unbound: std::vec<str> = {}; // params with nothing bound yet: names of no type or value, not a program's own T
 }
 
 // a resolved struct field; fallback is its initializer from the declaration, for literals that
@@ -70,6 +72,7 @@ struct struct_info {
     fields: std::vec<field_info> = {};
     has_fields: bool = false;
     resolving: bool = false;
+    failed: bool = false; // its fields were asked for, and an error said what's wrong with them
     owns_field: str? = null; // @owns("field"): an owning pointer to owns_ty through that field
     owns_ty: u32 = 0;
     niche: u32? = null; // @owns and every other field takes no space: this field's null is an optional's none
@@ -207,6 +210,7 @@ struct loop_cx {
     depth: usize;         // scope depth outside the loop
     moved_at_break: idset = {}; // moved when some break left the loop
     moved_at_entry: idset = {}; // moved before the loop began
+    moved_at_test: idset = {};  // moved on some way to its test: before it began, at a round's end, at a continue
     view_reads: std::vec<view_read> = {}; // views read in it that were made before it (borrows.volt)
     fresh_views: idset = {};    // views given a new value in it so far
     can_value: bool = false;    // a break may give a value (loop, labeled block)
@@ -351,8 +355,14 @@ struct tval {
     loan: place_at? = null;
     loan_uses: str? = null;
     loan_uses_at: u32? = null;
+    // a place in a container's storage (xs[0], *r and r.id of a view r): the container, so &xs[0] is
+    // a view of it
+    inside: place_at? = null;
     at: place_at? = null; // a method call's receiver: the local or field chain it names (borrows.volt)
     wraps: bool = false; // a literal a wrapping operator (+% -% *%) gave: it wraps in the type it gets
+    // a literal that has its type already (what a comptime fn gave): it still becomes another type that
+    // holds it, but arithmetic on it is its type's
+    fixed: bool = false;
 }
 
 // a literal's value, kept on a tval so the literal can still adapt to the type it ends up as (a
@@ -475,6 +485,7 @@ struct checker {
     line_starts: std::vec<std::vec<u32>> = {}; // each file's line start offsets, found on first use (line_col)
     reflect_spans: std::vec<span> = {};         // the @field(v, name) calls: reflection sees every field (field_visible)
     canon_names: bool = false;                  // ty_name spells instances' canonical names (type_id)
+    defaults: std::vec<(u32, usize)> = {};     // the left-out arguments being filled in: which fn's, which parameter
     default_at: span? = null;                   // the call whose left-out arguments take their defaults: @location() there is its place
     llvm_cant_lower: bool = false;              // the LLVM backend met something only C can do (lgen's err)
     opts: opts;
@@ -535,6 +546,7 @@ struct checker {
     ct_declared: std::map<str, u32> = {}; // fns comptime fns declared, by where and what they saw
     frames: std::vec<fn_frame> = {}; // async fn instance -> frame fields
     c_includes: std::vec<str> = {};
+    c_first: str = ""; // what Volt's C says before its first #include, for the C imports' headers
     c_imports: std::map<str, u32> = {}; // an imported C symbol shared by every import of it
     aliases: std::map<u32, u32> = {}; // an alias decl's type, once resolved
     alias_resolving: idset = {};       // aliases being resolved (one that reaches itself is an error)
@@ -816,6 +828,44 @@ attach fn use_standard(this: checker&, it: item&, cpp: bool) -> compile_error!st
     return "";
 }
 
+// use of another language's files or headers: what it declares is marked as the import's
+attach fn collect_import(this: checker&, it: item&, ns: u32) -> compile_error!void {
+    val first = this.decls.len;
+    try this.import_files(it, ns);
+    for (i) in first..this.decls.len {
+        this.decls.at(i).imported = true;
+    }
+}
+
+attach fn import_files(this: checker&, it: item&, ns: u32) -> compile_error!void {
+    match (it.kind) {
+        .USE_C(headers&, alias) => {
+            // the language comes from the files: use { "geom.rs" } is Rust, { "shapes.hpp" } C++
+            val lang = try this.import_language(headers, it.span);
+            if (lang) {
+                if (lang == "cpp") {
+                    return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
+                }
+                if (has_standard(it)) {
+                    return fails(it.span, "@standard is for C and C++ imports");
+                }
+                return this.import_lang(lang, headers, alias, ns, it.span);
+            }
+            return this.import_c(headers, alias, ns, try this.use_standard(it, false), it.span);
+        },
+        .USE_CPP(headers&, alias) => {
+            return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
+        },
+        .USE_LANG(lang, args&, alias) => {
+            if (has_standard(it)) {
+                return fails(it.span, "@standard is for C and C++ imports");
+            }
+            return this.import_lang(lang, args, alias, ns, it.span);
+        },
+        default => { return; },
+    }
+}
+
 // declare one item (and a trait's or attach block's fns, with it as their parent); attached fns
 // also go into `attached`, found by method name
 attach fn collect_item(this: checker&, it: item&, ns: u32, parent: u32?) -> compile_error!void {
@@ -877,29 +927,9 @@ attach fn collect_item(this: checker&, it: item&, ns: u32, parent: u32?) -> comp
             put(&this.ns(ns).uses, p);
             return;
         },
-        .USE_C(headers&, alias) => {
-            // the language comes from the files: use { "geom.rs" } is Rust, { "shapes.hpp" } C++
-            val lang = try this.import_language(headers, it.span);
-            if (lang) {
-                if (lang == "cpp") {
-                    return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
-                }
-                if (has_standard(it)) {
-                    return fails(it.span, "@standard is for C and C++ imports");
-                }
-                return this.import_lang(lang, headers, alias, ns, it.span);
-            }
-            return this.import_c(headers, alias, ns, try this.use_standard(it, false), it.span);
-        },
-        .USE_CPP(headers&, alias) => {
-            return this.import_cpp(headers, alias, ns, try this.use_standard(it, true), it.span);
-        },
-        .USE_LANG(lang, args&, alias) => {
-            if (has_standard(it)) {
-                return fails(it.span, "@standard is for C and C++ imports");
-            }
-            return this.import_lang(lang, args, alias, ns, it.span);
-        },
+        .USE_C(headers, alias) => { return this.collect_import(it, ns); },
+        .USE_CPP(headers, alias) => { return this.collect_import(it, ns); },
+        .USE_LANG(lang, args, alias) => { return this.collect_import(it, ns); },
         .FN(f) => {
             if (f.named) {
                 return fails(f.named.span, "a worked-out name is for a fn a comptime fn declares when it runs");
@@ -926,7 +956,7 @@ attach fn collect_item(this: checker&, it: item&, ns: u32, parent: u32?) -> comp
         },
     }
     val id = @cast<u32>(this.decls.len);
-    put(&this.decls, { item: it, ns: ns, file: file, parent: parent });
+    put(&this.decls, { item: it, ns: ns, file: file, parent: parent, imported: this.importing_c });
     for (a&) in it.attrs.items() {
         if (attr_named(a, "runtime")) {
             val rt = attr_str(a);
@@ -1246,6 +1276,19 @@ attach fn ns_member(this: checker&, n: u32, name: str, prefix: bool) -> found? {
     return null;
 }
 
+// what the first n names of a `use` path stand for: it starts at the outermost namespace, whatever
+// others are in use (so no cycles)
+attach fn use_target(this: checker&, u: path&, n: usize) -> found? {
+    var target: found = found::NS(0);
+    for (k) in 0..n {
+        match (target) {
+            .NS(m) => { target = this.ns_member(m, u.segs.at(k).name, true) ?? return null; },
+            default => { return null; },
+        }
+    }
+    return target;
+}
+
 // `a::name` through `use a::...::x;` in scope: a member of x (x a namespace), or x itself.
 // Functions from several imports merge into one overload set.
 attach fn via_uses(this: checker&, ns: u32, first: str, name: str) -> found? {
@@ -1259,20 +1302,7 @@ attach fn via_uses(this: checker&, ns: u32, first: str, name: str) -> found? {
             if (u.segs.at(0).name != first) {
                 continue;
             }
-            // use paths are absolute and resolved without this fallback (no cycles)
-            var target: found? = found::NS(0);
-            for (seg&) in u.segs.items() {
-                var next: found? = null;
-                match (target ?? found::DECLS(0)) {
-                    .NS(m) => {
-                        if (target) {
-                            next = this.ns_member(m, seg.name, true);
-                        }
-                    },
-                    default => {},
-                }
-                target = next;
-            }
+            val target = this.use_target(u, u.segs.len);
             if (target) {
                 match (target) {
                     .NS(m) => {

@@ -1,7 +1,28 @@
 // std::softfloat::parse128: decimal text to the nearest binary128 (ties to even, subnormals, inf),
-// checked against Python Fractions (scratch t0477/oracle.py); f128 literals read through it (T-0477)
+// checked against Python's Fractions; f128 literals read through it
 use std::io;
 use std::time;
+
+// how long 1.000... with this many zeros takes to read (the best of a few tries: the machine may be busy)
+fn quickest(zeros: i32) -> i64 {
+    var long = std::string::from("1.");
+    for (i) in 0..zeros {
+        long.push('0');
+    }
+    var best: i64 = 1 << 62;
+    for (i) in 0..5 {
+        val start = std::time::now();
+        if (std::softfloat::parse128(long.as_str()) != 85065399433376081038215121361612832768) {
+            @panic("1.000... read wrong");
+        }
+        val ns = start.elapsed().ns;
+        if (ns < best) {
+            best = ns;
+        }
+    }
+    return best;
+}
+
 fn main() -> void {
     std::println("{}", std::softfloat::parse128("0.1"));
     std::println("{}", std::softfloat::parse128("0.2"));
@@ -27,13 +48,8 @@ fn main() -> void {
     }
     far.push('1');
     std::println("{}", std::softfloat::parse128(far.as_str()));
-    var long = std::string::from("1.");
-    for (i) in 0..200000 {
-        long.push('0');
-    }
-    val t0 = std::time::now();
-    val one = std::softfloat::parse128(long.as_str());
-    std::println("{} fast {}", one, t0.elapsed().ns < 500000000);
+    // in time for its length, not its length squared: ten times the digits, about ten times the time
+    std::println("{}", quickest(60000) < 40 * quickest(6000));
 }
 // expect: 85047745624057062624278117674093484442
 // expect: 85052937920915597451906648170422704538
@@ -52,4 +68,4 @@ fn main() -> void {
 // expect: 85065399433376081038215121361612832768
 // expect: 85065399433376081038215121361612832770
 // expect: 85065399433376081038215121361612832769
-// expect: 85065399433376081038215121361612832768 fast true
+// expect: true

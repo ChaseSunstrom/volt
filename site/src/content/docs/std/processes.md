@@ -90,7 +90,7 @@ fn main() -> !void {
 // expect: SPAWN_FAILED
 ```
 
-These run programs on Linux, macOS and FreeBSD (fork and exec) and on Windows (`CreateProcessA`,
+These run programs on Linux, macOS and FreeBSD (fork and exec) and on Windows (`CreateProcessW`,
 which looks for the program as Windows does: next to this one, in the working directory, in the
 system's directories, then on `PATH`, adding `.exe`). A Windows program gets one command line, not a
 list of arguments, so `run` and `capture` quote each argument the way the C runtime's parser reads

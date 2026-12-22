@@ -1,6 +1,6 @@
 // f128 constants are binary128-exact: a literal is read to binary128, and compile-time folds of f128
-// constants are done in binary128 (T-0477). The expected bits come from Python's Fractions (exact
-// rationals, rounded to nearest, ties to even), independent of the compiler: scratch t0477/oracle.py
+// constants are done in binary128. The expected bits come from Python's Fractions (exact
+// rationals, rounded to nearest, ties to even), independent of the compiler
 use std::io;
 
 val G: f128 = 0.1;

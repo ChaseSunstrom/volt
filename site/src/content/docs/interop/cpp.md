@@ -54,8 +54,8 @@ fn main() -> void {
 | --- | --- |
 | numbers, pointers, `const char*` | as from [C](/volt/interop/c/): `i32`, `T*`, `cstr?`; an `int&` is an `i32&` |
 | namespace | namespace |
-| enum, enum class | enums with the same values and tag type (an unscoped enum's names are also constants beside it: `ns::ONE`) |
-| a trivially copyable class or struct | a struct with C++'s size and layout: public fields by name, the rest as padding |
+| enum, enum class | enums with the same values and tag type (an unscoped enum's names are also constants beside it: `ns::ONE`); a name repeating an earlier one's value is a constant, not a variant (`ns::LAST`, or `ns::color_last` for an `enum class color`) |
+| a trivially copyable class or struct | a struct with C++'s size and layout: public fields by name (arrays too), the rest as padding |
 | any other class, and one with virtual methods | a [handle](#classes-held-by-handle) to an object C++ allocates |
 | a class or enum inside a class (`Outer::Inner`) | `Outer_Inner`, beside `Outer` (an unscoped enum's names stay in it: `Outer_Mode::Low`) |
 | constructors | `T::new(...)`, one per overload (a default argument adds an overload without it); `T::new()` for a class that declares none, when it can be made from nothing |
@@ -68,7 +68,8 @@ fn main() -> void {
 | variadic templates, number parameters, `auto` results that hang on the arguments, function-like macros | called as in C++, each call [worked out per use](#calls-worked-out-per-use) |
 | `std::string`, `std::vector`, `std::optional`, `std::function`... | Volt's own strings, slices, optionals and closures ([more](#strings-containers-and-callbacks)) |
 | a function that can throw | also a `try_` form returning the exception as an error ([more](#exceptions)) |
-| operators | methods and functions named after them: `op_add` (`+`), `op_sub`, `op_mul`, `op_div`, `op_rem`, `op_eq`, `op_ne`, `op_lt`, `op_le`, `op_gt`, `op_ge`, `op_index` (`[]`), `op_call` (`()`), `op_neg` (unary `-`), `op_not`, `op_add_assign` (`+=`)...; `operator=` is `assign(v)` |
+| operators | methods and functions named after them: `op_add` (`+`), `op_sub`, `op_mul`, `op_div`, `op_rem`, `op_eq`, `op_ne`, `op_lt`, `op_le`, `op_gt`, `op_ge`, `op_index` (`[]`), `op_call` (`()`), `op_neg` (unary `-`), `op_not`, `op_add_assign` (`+=`)...; `operator=` is `assign(v)`, and `operator<=>` gives `op_lt`, `op_le`, `op_gt` and `op_ge` (and `op_eq` when it's defaulted) |
+| a friend function declared in its class | a function beside the class: `ns::op_eq(&a, &b)` |
 | `operator T()` (explicit or not) | `to_T()`: `to_bool()`, `to_i32()`, `to_string()`; in a class template the name follows the template's spelling, so `template <class T> struct Box { operator T() const; }` gives `to_T()` on every instance |
 | a `T&&` parameter | `T`: Volt hands the value over and C++ moves from it |
 | a `T&&` result | `T`: a copy of what it refers to (for a class held by handle, a new object moved from it, or a borrowed handle when it can't be moved) |
@@ -144,8 +145,8 @@ fn main() -> void {
 - **Making one**: `T::new(...)`, or `{}` for the default constructor. For a class that can't be made
   from nothing `{}` is a compile error that says to use `T::new(...)`.
 - **Fields**: a public field `f` is the method `f()` (a copy) and `set_f(v)` (when it can be
-  assigned, and the class has no `set_f` of its own). An array field has neither: read it with
-  [`@cpp`](#writing-c-in-volt).
+  assigned, and the class has no `set_f` of its own). An array field has neither, and a comment in
+  the generated Volt says so: read it with [`@cpp`](#writing-c-in-volt).
 - **Copying**: `copy h` copies the object with its copy constructor. A class whose copy doesn't
   compile (one holding a `std::vector<std::unique_ptr<T>>`, whose copy constructor is only declared)
   has no `copy`: the import tries each class's.
@@ -509,7 +510,7 @@ their names:
 | has `std::tuple_size` and `get<I>` (`std::pair`, `std::tuple`) | a tuple `(A, B, ...)` |
 | ...and its elements contiguous, `data()` (`std::array<T, N>`) | `T[N]` |
 | has `data()` and `size()` and doesn't own them (`std::span<T>`) | `T[..]` (`str` of `char`s), alive as long as C++ keeps them |
-| has `data()` and `size()` and owns them | `std::vec<T>` (`std::string` of `char`s), a copy |
+| has `data()`, `size()` and `empty()` and owns them | `std::vec<T>` (`std::string` of `char`s), a copy |
 | has `std::variant_size`, `index()` and `get<I>` (`std::variant`) | an enum with a variant each alternative, named after its type (`I32`, `F64`, a class's name) |
 | has `begin(r)` and `end(r)` (a container, a view), held by handle | what `for (x) in r` loops over: each `*it`, as it reads in Volt |
 
@@ -723,8 +724,10 @@ fn main() -> void {
 - With no result type (`@cpp("{0} * {1}", 4, 1.5)`), clang says what the expression gives.
 
 voltc writes an `extern "C"` wrapper for each call into a C++ file, compiles it with `$CXX` (`c++`
-by default) and links the C++ library. Only the wrappers the program reaches are compiled, so a
-function that needs a library the program doesn't link costs nothing until it's called.
+by default) and links the C++ library (libc++ when `$CXX` says `-stdlib=libc++`). Only the wrappers
+the program reaches are compiled, so a function that needs a library the program doesn't link costs
+nothing until it's called. An import whose calls clang has to work out precompiles its headers once
+and keeps them in Volt's cache, so the next build doesn't parse them again until one changes.
 
 ## Subclassing a C++ class in Volt
 

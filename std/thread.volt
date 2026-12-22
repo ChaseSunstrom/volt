@@ -2,7 +2,8 @@
 // guard), cond (a condition variable), atomics, shared<T> (one value with an atomic count of its
 // copies) and channel<T> (owned values passed between threads).
 // No OS code here: the runtime starts and joins the system's threads and sleeps and wakes on a word
-// (a futex on Linux, ulock on macOS, WaitOnAddress on Windows); locks are built on that word.
+// (a futex on Linux, ulock on macOS, _umtx_op on FreeBSD, WaitOnAddress on Windows); locks are built on
+// that word.
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
 namespace thread {
@@ -63,9 +64,16 @@ namespace thread {
         allocator: A;
     }
 
-    // on the new thread: move the closure and the allocator out, free the job, run the closure
+    // on the new thread: the closure, then what the thread leaves behind
     <F: type, A: std::mem::allocator>
     fn run_job(p: void*) -> void {
+        run_closure<F, A>(p);
+        std::mem::thread_done(); // (last: deleting the closure frees memory)
+    }
+
+    // move the closure and the allocator out, free the job, run the closure
+    <F: type, A: std::mem::allocator>
+    fn run_closure(p: void*) -> void {
         val jp = @cast<job<F, A>*>(p);
         val f: F = @read(&jp->f);
         var allocator: A = @read(&jp->allocator);

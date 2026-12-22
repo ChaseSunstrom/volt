@@ -52,6 +52,24 @@ int main(int argc, char **argv) {
         return 1;
     }
     ((void (*)(void))volt_vm_find(vm, S("shout")))();
+    // a global's later field, and a host function by its address rather than a call: the JIT's code
+    // and a DLL can be further apart than one instruction reaches (Windows arm64)
+    const char *fields =
+        "extern \"C\" fn host_twice(x: i64) -> i64;\n"
+        "struct point { x: i64; y: i64; z: i64; }\n"
+        "var p: point = { x: 1, y: 2, z: 3 };\n"
+        "var twice: extern \"C\" fn(i64) -> i64 = host_twice;\n"
+        "export fn last() -> i64 { return p.z; }\n"
+        "export fn through() -> i64 {\n"
+        "    twice = host_twice;\n"
+        "    return twice(p.y);\n"
+        "}\n";
+    if (volt_vm_load(vm, S("fields.volt"), S(fields)).error) {
+        say_error(vm, "fields");
+        return 1;
+    }
+    printf("last %lld\n", ((long long (*)(void))volt_vm_find(vm, S("last")))());
+    printf("through %lld\n", ((long long (*)(void))volt_vm_find(vm, S("through")))());
     printf("missing %zu\n", volt_vm_find(vm, S("nothing_here")));
     if (volt_vm_load(vm, S("bad.volt"), S("export fn oops() -> i32 { return \"no\"; }\n")).error) {
         volt_str e = volt_vm_error(vm);

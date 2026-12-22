@@ -1,0 +1,49 @@
+warning: this value looks into 'out', whose storage may move or be freed as the text before it is written: write a copy instead (copy *out)
+   ┌─ tests/diag/write_into_itself.volt:23:34
+   │
+23 │     std::fmt::write(out, "<{}>", out.as_str());
+   │                                  ^^^^^^^^^^^^
+
+warning: this value looks into 'p.body', whose storage may move or be freed as the text before it is written: write a copy instead (copy p.body)
+   ┌─ tests/diag/write_into_itself.volt:24:49
+   │
+24 │     std::fmt::write(&p.body, "{}: {}", p.title, p.body);
+   │                                                 ^^^^^^
+
+warning: this value looks into 's', whose storage may move or be freed as the text before it is written: write a copy instead (copy s)
+   ┌─ tests/diag/write_into_itself.volt:30:33
+   │
+30 │     std::fmt::write(&s, "[{}]", s.as_str());
+   │                                 ^^^^^^^^^^
+
+warning: this value looks into 's', whose storage may move or be freed as the text before it is written: write a copy instead (copy s)
+   ┌─ tests/diag/write_into_itself.volt:31:33
+   │
+31 │     std::fmt::write(&s, "[{}]", s);
+   │                                 ^
+
+warning: this value looks into 's', whose storage may move or be freed as the text before it is written: write a copy instead (copy s)
+   ┌─ tests/diag/write_into_itself.volt:32:28
+   │
+32 │     std::fmt::write(&s, "[{s}]");
+   │                            ^
+
+warning: this value looks into 's', whose storage may move or be freed as the text before it is written: write a copy instead (copy s)
+   ┌─ tests/diag/write_into_itself.volt:34:36
+   │
+34 │     std::fmt::write(&s, "{}{}", 1, old[0..2]);
+   │                                    ^^^^^^^^^
+
+warning: 'old' looks into 's', whose items may have moved or been freed since: get 'old' again after the change
+   ┌─ tests/diag/write_into_itself.volt:35:24
+   │
+34 │     std::fmt::write(&s, "{}{}", 1, old[0..2]);
+   │     ----------------------------------------- s.write_str may move or free them here
+35 │     std::println("{}", old);
+   │                        ^^^
+
+warning: this value looks into 'b', whose storage may move or be freed as the text before it is written: write a copy instead (copy b.all)
+   ┌─ tests/diag/write_into_itself.volt:42:46
+   │
+42 │     std::fmt::write(&b, "({}{})", b.all.len, b.all.items());
+   │                                              ^^^^^^^^^^^^^

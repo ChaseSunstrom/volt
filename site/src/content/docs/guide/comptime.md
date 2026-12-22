@@ -295,9 +295,8 @@ same way: `<F: extern "C" fn(i32) -> i32> fn once(x: i32) -> i32`, called as `on
 
 ## Reflection: @typeinfo and @typeof
 
-`@typeof(x)` is the type of a variable, a parameter or a compile-time value, and works wherever a type
-goes (`std::vec<@typeof(fr)>`, for a type with no name). For another expression's type, put the
-expression in a `val` first.
+`@typeof(x)` is the type of any expression, and works wherever a type goes (`std::vec<@typeof(fr)>`,
+for a type with no name). The expression is checked and never run: `@typeof(next())` calls nothing.
 
 `@typeinfo(T)` describes a type at compile time. Its parts:
 

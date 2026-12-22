@@ -24,7 +24,7 @@ qemu.
 | `tests/diag.rs` | diagnostic snapshots: each `.volt` file in `tests/diag` must print exactly the `.stderr` file of the same name |
 | `tests/selfhost.rs` | stage1 checks its own sources; the reviewed C output in `tests/cgen`; a release voltc built by itself runs `tests/run` on both backends, bare metal under qemu and WebAssembly under node; the runtime and std compile for other systems; and [the bootstrap](/volt/internals/bootstrap/) |
 | `tests/abi.rs` | the LLVM backend's calling conventions give each export fn in `tests/abi/sigs.volt` the signature clang gives the same C, for each host; on aarch64, C and Volt call each other under qemu |
-| `tests/fuzz.rs` | broken variants of the test programs get diagnostics, never a crash or a hang; generated programs print the same through both backends, debug and release |
+| `tests/fuzz.rs` | broken variants of the test programs, and sources no one writes by hand (nested 100,000 deep, a 1 MB line), get diagnostics, never a crash or a hang; generated programs print the same through both backends, debug and release |
 | `tests/embed.rs` | Volt embedded in C, Python and Rust programs through `voltc/embed`'s `libvoltvm.so` |
 | `tests/bolt.rs` | bolt end to end: packages, workspaces, git dependencies, features, build files |
 | `tests/interop.rs` | Volt with C, C++ (and its standard library), Rust, Zig, Python, Node, C#, Java, Go, Lua, Dart, Swift, Kotlin and Ruby, both ways, by hand and through bolt; and every example in `examples/interop` (its `run.sh` against its `expected.txt`) |
@@ -33,6 +33,7 @@ qemu.
 | `tests/site.rs` | the site's generator (`site/gen`, in Volt) builds every page with the theme's structure, and a link that goes nowhere fails the build |
 | `tests/headers.rs` | every source file opens with a comment saying what it is |
 | `tests/cc_env.rs` | `$CC` with a wrapper command or flags |
+| `tests/cli.rs` | voltc's command line: what each misuse says and exits with, `--help` against the docs, files a build must not write over, odd paths |
 | `tests/bench.rs` | ignored by default: Volt against C, C++, Rust and Zig on the programs in `bench/` (see [Benchmarks](/volt/internals/benchmarks/)) |
 
 ## Golden files

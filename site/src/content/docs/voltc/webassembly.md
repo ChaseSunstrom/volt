@@ -22,12 +22,12 @@ voltc build hello.volt --target wasm32-none -o hello.wasm   # for a web page
 | `wasm32-wasi` | a WASI host: node, wasmtime, wasmer | `wasi_snapshot_preview1`'s `fd_write` and `proc_exit` |
 | `wasm32-none` | a web page, or any host that gives the module a console | `env.volt_console_write(ptr, len)` and `env.volt_exit(code)` |
 
-Both export `_start`, which runs the program's `main` and then exits with its result, and the
-module's `memory`. `usize` is 32 bits, as a pointer is. std's runtime is the bare-metal one: printing
-goes to the console, a panic prints its message there and exits with 101, and the heap starts where
-`wasm-ld` puts `__heap_base` and grows the memory a 64 KiB page at a time when it needs more. The
-stack is 1 MB. A program that defines `volt_console_write` or `volt_exit` itself (as an `export fn`) is given that
-instead of the host's.
+Both export `_start`, which runs the program's `main` and then exits with its result, the module's
+`memory`, and each `export fn` under its name, for the host to call. `usize` is 32 bits, as a
+pointer is. std's runtime is the bare-metal one: printing goes to the console, a panic prints its
+message there and exits with 101, and the heap starts where `wasm-ld` puts `__heap_base` and grows
+the memory a 64 KiB page at a time when it needs more. The stack is 1 MB. A program that defines
+`volt_console_write` or `volt_exit` itself (as an `export fn`) is given that instead of the host's.
 
 In both, `@cfg("os")` is `none` (std has no OS layer there yet), `@cfg("arch")` is `wasm32` and
 `@cfg("target")` is the `--target` name, so a library can tell them apart.

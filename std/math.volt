@@ -393,7 +393,7 @@ namespace math {
 
 // the largest value of integer type T: i32::max_value()
 <T: type>
-public attach fn max_value(static this: T) -> T {
+public attach comptime fn max_value(static this: T) -> T {
     val zero: T = 0;
     comptime match (@typeinfo(T).kind) {
         .INT(k) => {
@@ -415,7 +415,7 @@ public attach fn max_value(static this: T) -> T {
 
 // the smallest value of integer type T: i32::min_value()
 <T: type>
-public attach fn min_value(static this: T) -> T {
+public attach comptime fn min_value(static this: T) -> T {
     val zero: T = 0;
     if (std::math::signed<T>()) {
         return ~T::max_value(); // one below -max
