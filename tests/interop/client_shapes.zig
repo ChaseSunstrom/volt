@@ -124,7 +124,7 @@ fn lists() void {
     const pier = s.stop{ .name = .from("pier"), .at = 4 };
     const next = s.stop_after(pier, 3).?;
     var stops = [_]s.VoltOpt(s.stop){ .from(pier), .from(null), .from(pier) };
-    print("stop {s} {d} {d} total {d}\n", .{ next.name.text(), next.at, @intFromBool(s.stop_after(null, 3) == null), s.stops_total(&stops) });
+    print("stop {s} {d} {d} total {d}\n", .{ next.name.slice(), next.at, @intFromBool(s.stop_after(null, 3) == null), s.stops_total(&stops) });
     var r1 = [_]i64{ 1, 2 };
     var r2 = [_]i64{3};
     var rr = [_]s.VoltSlice(i64){ s.VoltSlice(i64).from(&r1), s.VoltSlice(i64).from(&r2) };

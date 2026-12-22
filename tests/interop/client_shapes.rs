@@ -79,7 +79,7 @@ fn lists() {
     let pier = stop { name: VoltStr::from("pier"), at: 4 };
     let next = stop_after(Some(pier), 3).unwrap();
     let total = stops_total(&mut [VoltOpt::from(Some(pier)), VoltOpt::from(None), VoltOpt::from(Some(pier))]);
-    println!("stop {} {} {} total {}", next.name.to_string(), next.at, stop_after(None, 3).is_none() as i32, total);
+    println!("stop {} {} {} total {}", unsafe { next.name.to_string() }, next.at, stop_after(None, 3).is_none() as i32, total);
     let (mut r1, mut r2) = ([1i64, 2], [3i64]);
     println!("rows {}", total_rows(&mut [VoltSlice::from(&mut r1[..]), VoltSlice::from(&mut r2[..])]));
     let (rot, sw, bu) = (rotated([11, 12, 13]), swapped([1.5, 2.5]), bumped([1, 2, 3]));
