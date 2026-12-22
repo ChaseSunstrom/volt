@@ -915,7 +915,7 @@ attach fn generic_params(this: parser&) -> compile_error!std::vec<generic_param>
         }
         var fallback: garg? = null;
         if (this.eat("=")) {
-            fallback = try this.generic_arg(">");
+            fallback = try this.generic_arg(">", false);
         }
         put(&out, { name: name, bounds: move bounds, pack: pack, fallback: move fallback, span: start.to(this.prev_span()) });
         try this.next_elem(open, ">");
@@ -997,22 +997,27 @@ attach fn generic_args(this: parser&) -> compile_error!std::vec<garg> {
     val open = try this.expect("<");
     var out: std::vec<garg> = {};
     while (!this.is(">")) {
-        put(&out, try this.generic_arg(">"));
+        put(&out, try this.generic_arg(">", false));
         try this.next_elem(open, ">");
     }
     try this.expect(">");
     return out;
 }
 
-// a type, if one parses cleanly up to `,`/closer
-attach fn type_garg(this: parser&, closer: str) -> garg? {
-    // !x and (!x) in a builtin's arguments are values: !T, whose errors a fn's body tells, is only
-    // ever a fn's result
+// does builtin @name take types, as @sizeof(T) does (builtin_defs)?
+fn takes_types(name: str) -> bool {
+    val names: str[] = { "sizeof", "alignof", "offsetof", "typeinfo", "typeid", "vector", "has_field", "field_default", "has_method", "attaches", "instance" };
+    return has_word(names, name);
+}
+
+// a type, if one parses cleanly up to `,`/closer (values: where !x and (!x) are values, not a type
+// that may be an error)
+attach fn type_garg(this: parser&, closer: str, values: bool) -> garg? {
     var n: usize = 0;
     while (this.is_at(n, "(")) {
         n += 1;
     }
-    if (closer == ")" && this.is_at(n, "!")) {
+    if (values && this.is_at(n, "!")) {
         return null;
     }
     val t = this.parse_type() catch |e| {
@@ -1048,14 +1053,14 @@ attach fn value_garg(this: parser&, pos: usize, closer: str) -> compile_error!ga
 }
 
 // a type if one parses cleanly up to `,`/closer, else an expression
-attach fn generic_arg(this: parser&, closer: str) -> compile_error!garg {
+attach fn generic_arg(this: parser&, closer: str, values: bool) -> compile_error!garg {
     val save = this.pos;
     // (a type here ends at a ')' or at a '>', so which is part of the question)
     val key = save * 2 + (if (closer == ">") 1 else 0);
     if (this.not_types.get(key) != null) {
         return this.value_garg(save, closer);
     }
-    val g = this.type_garg(closer);
+    val g = this.type_garg(closer, values);
     if (g == null) {
         this.not_types.put(key, true);
         return this.value_garg(save, closer);

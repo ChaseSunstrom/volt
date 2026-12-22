@@ -527,7 +527,7 @@ fn bindings_names() {
         found
     };
     // (C and C++ after the standard headers, and what macOS's define besides: names of theirs are macros)
-    let macros = "#include <assert.h>\n#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <signal.h>\n#include <stdio.h>\n#ifndef HUGE\n#define HUGE 1e500\n#endif\n#ifndef OVERFLOW\n#define OVERFLOW 3\n#endif\n#ifndef DOMAIN\n#define DOMAIN 1\n#endif\n#ifndef major\n#define major(x) ((int)((x) >> 24))\n#define minor(x) ((int)((x) & 0xffffff))\n#endif\n";
+    let macros = "#include <assert.h>\n#include <errno.h>\n#include <limits.h>\n#include <math.h>\n#include <signal.h>\n#include <stdio.h>\n#include <sys/types.h>\n#ifndef HUGE\n#define HUGE 1e500\n#endif\n#ifndef OVERFLOW\n#define OVERFLOW 3\n#endif\n#ifndef DOMAIN\n#define DOMAIN 1\n#endif\n#ifndef major\n#define major(x) ((int)((x) >> 24))\n#define minor(x) ((int)((x) & 0xffffff))\n#endif\n";
     bindings("c", "names.h");
     write("c.c", &format!("{macros}#include \"names.h\"\n"));
     at("", Path::new("cc"), &["-Wall", "-Wextra", "-Werror", "-c", "c.c", "-o", "c.o"]);

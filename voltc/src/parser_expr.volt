@@ -539,7 +539,7 @@ attach fn builtin(this: parser&) -> compile_error!expr {
         val open = this.prev_span();
         var list: std::vec<garg> = {};
         while (!this.eat(")")) {
-            put(&list, try this.generic_arg(")"));
+            put(&list, try this.generic_arg(")", !takes_types(name)));
             try this.next_elem(open, ")");
         }
         args = move list;
