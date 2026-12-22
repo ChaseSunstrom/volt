@@ -182,6 +182,41 @@ attach fn invalidate(this: checker&, inst: u32, owner: place_at&, span: span) ->
     this.changed_in_loop(owner, what, span);
 }
 
+// e, checked as v, is a value std::fmt::write writes into the writer at place w, whose write_str may
+// move or free its storage. The values are read before the first text goes out, so one that is that
+// writer, is part of it or holds it, or is a view of it, is printed from where it was
+attach fn warn_written(this: checker&, e: expr&, v: tval&, w: place_at&) -> void {
+    if (this.cx.dead > 0) {
+        return;
+    }
+    var of: place_at? = null; // the place it reads from
+    val lent = v.loan;
+    if (lent) {
+        if (this.is_view(v.ty) && covers(w, &lent)) {
+            of = lent;
+        }
+    }
+    if (v.lv && (this.needs_drop(v.ty) catch false)) {
+        val p = this.place_at_of(e);
+        if (p) {
+            if (covers(w, &p) || covers(&p, w)) {
+                of = p;
+            }
+        }
+    }
+    val p = of ?? return;
+    // (copy of a reference is another reference)
+    var again = S("copy ");
+    val l = this.lookup_local(p.name);
+    if (l) {
+        if (this.t.ref_inner(l.ty) != null) {
+            again.push('*');
+        }
+    }
+    again.append(p.name);
+    put(&this.warnings, { span: e.span, msg: fmt2("this value looks into '{}', whose storage may move or be freed as the text before it is written: write a copy instead ({})", S(w.name), move again), warning: true });
+}
+
 // a change at place p at span (a call of the method what, or a new value when what is ""): a for
 // loop going over the items at p or a field of it is warned about
 attach fn changed_in_loop(this: checker&, p: place_at&, what: str, span: span) -> void {

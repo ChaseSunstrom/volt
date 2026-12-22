@@ -133,6 +133,8 @@ change. Volt has no lifetimes to write and no borrow errors; it looks at each fu
   (`|xs&| () { xs.push(1) ... }`) makes that change at each call. What isn't followed: the same
   container reached through another name (`val r = &this.items; r.push(1)`), and a closure
   stored in a field, returned, passed to a function or captured by another closure that calls it.
+  `std::fmt::write(&s, "[{}]", s.as_str())` warns at the value, as does `s` itself there: the values
+  are read before the text goes out, and writing to `s` may move what they look at. `copy s` is fine.
   A function that isn't a method lends its result out of its first reference, pointer or slice
   parameter the same way, and a result that's an owned container of views counts as one, a
   result that may fail (`E!std::vec<str>`, unwrapped by `try` or `catch`) too

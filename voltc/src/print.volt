@@ -23,6 +23,8 @@ attach fn intrinsic(this: checker&, name: str, all_args: std::vec<expr>&, ret: u
     val sk = this.tmp_local("sk", VOIDPTR);
     var first: usize = 0; // where the format string is
     var result: local_ref? = null;
+    var writer: u32? = null;      // write: the writer's write_str
+    var into: place_at? = null;   // and the writer, when that may move or free its storage
     if (name == "write") {
         if (all_args.len == 0) {
             return fails(span, "std::write takes a writer, a format and its values: std::write(&out, \"{}\", x)");
@@ -38,6 +40,10 @@ attach fn intrinsic(this: checker&, name: str, all_args: std::vec<expr>&, ret: u
         val h = (try this.hook(t, "write_str")) ?? return fail(target.span, fmt2("std::write needs a writer: {} doesn't attach write_str(this: {}&, s: str) -> void", this.ty_name(t), this.ty_name(t)));
         this.note_arg(body_key(BODY_FN, h), 0, &w, target.span, null);
         put(&code, this.ir.decl(sk.id, this.sink_of(t, h, this.ir.conv(w.c, VOIDPTR), &code)));
+        writer = h;
+        if (this.invalidates(h)) {
+            into = this.arg_place(target);
+        }
         first = 1;
     } else if (name == "format") {
         val h = (try this.hook(ret, "write_str")) ?? return fail(span, fmt2("std::format needs a writer type: {} doesn't attach write_str(this: {}&, s: str) -> void", this.ty_name(ret), this.ty_name(ret)));
@@ -202,6 +208,9 @@ attach fn intrinsic(this: checker&, name: str, all_args: std::vec<expr>&, ret: u
         if (v.ty == VOID || v.ty == NEVER) {
             return fails(a.span, "this has no value to print");
         }
+        if (into) {
+            this.warn_written(a, &v, &into);
+        }
         put(&spans, a.span);
         if (v.ty == NULL_TY) {
             put(&temps, { id: 0, c: v.c });
@@ -246,6 +255,9 @@ attach fn intrinsic(this: checker&, name: str, all_args: std::vec<expr>&, ret: u
     }
     for (d&) in drops.items() {
         put(&code, *d);
+    }
+    if (into) {
+        this.invalidate(writer ?? 0, &into, span);
     }
     if (result) {
         val r = result;
