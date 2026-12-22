@@ -578,7 +578,7 @@ VOLT_RT_LINKAGE void volt_fmt_c(const volt_sink *s, uint32_t cp, uint32_t fill, 
     volt_pad(s, fill, align, flags, width, false, "", 0, b, n);
 }
 VOLT_RT_LINKAGE void volt_fmt_u(const volt_sink *s, volt_u128 v, int neg, uint32_t fill, int align, int flags, int width, int type) {
-    if (type == 'c') { volt_fmt_c(s, (uint32_t)v, fill, align, flags, width); return; }
+    if (type == 'c') { volt_fmt_c(s, v > 0x10FFFF ? 0xFFFD : (uint32_t)v, fill, align, flags, width); return; }
     unsigned base = type == 'x' || type == 'X' ? 16 : type == 'b' ? 2 : type == 'o' ? 8 : 10;
     const char *digits = type == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
     char buf[130];
