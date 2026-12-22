@@ -287,3 +287,5 @@ jobs:
           cache-dependency-path: editors/vscode/package-lock.json
       - run: npm ci
       - run: npm test
+      # (it checks what the tests don't: that the manifest and the dependencies' versions agree)
+      - run: npx vsce package -o "$RUNNER_TEMP/volt.vsix"
