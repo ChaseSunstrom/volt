@@ -262,7 +262,7 @@ fn f128_soft_c() {
     assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
     let text = String::from_utf8_lossy(&c.stdout);
     let prelude = include_str!("../runtime/prelude.h");
-    for op in ["volt_q_mul(", "volt_q_div(", "volt_q_gt(", "volt_q_hex(", "volt_q_from(f16, ", "volt_q_to(f64, ", "volt_q_to(i64, "] {
+    for op in ["volt_q_mul(", "volt_q_div(", "volt_q_gt(", "volt_q_hex(", "volt_q_from(f16, ", "volt_q_to(f64, ", "volt_f128_to_i64("] {
         assert!(text.matches(op).count() > prelude.matches(op).count(), "floats_wide's C has no {op}");
     }
     // f128_ops through both C compilers, natively and soft (golden runs them all through LLVM), and
@@ -332,6 +332,33 @@ fn debug_info_names_enums() {
     ];
     let missing: Vec<_> = wants.iter().filter(|w| !ir.contains(*w)).collect();
     assert!(missing.is_empty(), "debug_info.volt's IR lacks {missing:?}");
+}
+
+/// what C leaves undefined and Volt doesn't, through the C backend optimized by each C compiler (which
+/// take different liberties with it): the smallest int / -1, a float past an int's range, pointers of
+/// different types to the same memory, floats kept wider than their type. Golden runs these through
+/// LLVM
+#[test]
+fn undefined_in_c() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for cc in ["cc", "clang"] {
+        // (Windows: PATH's clang is LLVM's own, for MSVC's libraries: $CC is the one voltc builds with)
+        if cc != "cc" && (cfg!(windows) || Command::new(cc).arg("--version").output().is_err()) {
+            continue;
+        }
+        for prog in ["release_div_min", "cast_float_to_int", "pointer_cast_alias_c", "float_steps", "int_literal_float"] {
+            let file = format!("tests/run/{prog}.volt");
+            let want = directives(&std::fs::read_to_string(root.join(&file)).unwrap(), "expect").join("\n");
+            let mut voltc = Command::new(common::voltc());
+            voltc.args(["run", &file, "--backend", "c", "--release"]).current_dir(root);
+            if !cfg!(windows) {
+                voltc.env("CC", cc);
+            }
+            let o = voltc.output().unwrap();
+            let got = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && got.trim_end() == want, "{prog} in C ({cc} -O2) printed:\n{got}{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
 }
 
 /// tests/run/strings_multiline.volt saved with Windows line endings prints the same: a \r\n in a

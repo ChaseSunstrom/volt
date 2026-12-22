@@ -1967,10 +1967,7 @@ attach fn convert(this: lg&, v: llvm::LLVMOpaqueValue*, from: u32, to: u32) -> l
         return llvm::LLVMBuildUIToFP(this.b, v, tl, "");
     }
     if (this.is_fp(fk) && tk == llvm::LLVMIntegerTypeKind) {
-        if (this.int_signed(to)) {
-            return llvm::LLVMBuildFPToSI(this.b, v, tl, "");
-        }
-        return llvm::LLVMBuildFPToUI(this.b, v, tl, "");
+        return this.float_to_int(v, to);
     }
     if (this.is_fp(fk) && this.is_fp(tk)) {
         if (this.size_of(tl) > this.size_of(fl)) {
@@ -1985,6 +1982,46 @@ attach fn convert(this: lg&, v: llvm::LLVMOpaqueValue*, from: u32, to: u32) -> l
         return llvm::LLVMBuildIntToPtr(this.b, v, tl, "");
     }
     return this.reinterpret(v, from, to);
+}
+
+// float v as int `to`: toward zero, a value past its range giving its nearest end and a NaN 0 (a plain
+// fptosi's result there is poison); an odd width saturates at the width, then takes its storage's
+attach fn float_to_int(this: lg&, x: llvm::LLVMOpaqueValue*, to: u32) -> llvm::LLVMOpaqueValue* {
+    var v = x;
+    if (llvm::LLVMGetTypeKind(llvm::LLVMTypeOf(v)) == llvm::LLVMHalfTypeKind) {
+        // by way of an f32, which holds every f16: LLVM 23 turns a negative f16 into a huge u128 on
+        // 32-bit RISC-V, where it takes a shortcut that forgets the end of the range
+        v = llvm::LLVMBuildFPExt(this.b, v, llvm::LLVMFloatTypeInContext(this.ctx), "");
+    }
+    var name = "llvm.fptoui.sat";
+    if (this.int_signed(to)) {
+        name = "llvm.fptosi.sat";
+    }
+    var at_ty = this.lt(to);
+    var k = this.c.t.int_of(to);
+    match (*this.c.t.get(to)) {
+        .ENUM(e) => { k = this.c.ei(e).tag; },
+        default => {},
+    }
+    if (k) {
+        at_ty = llvm::LLVMIntTypeInContext(this.ctx, k.bits());
+    }
+    val id = llvm::LLVMLookupIntrinsicID(this.z(name), name.len);
+    var tys: std::vec<llvm::LLVMOpaqueType*> = {};
+    put(&tys, at_ty);
+    put(&tys, llvm::LLVMTypeOf(v));
+    val fv = llvm::LLVMGetIntrinsicDeclaration(this.m, id, tys.ptr, 2);
+    val fty = llvm::LLVMIntrinsicGetType(this.ctx, id, tys.ptr, 2);
+    var args: std::vec<llvm::LLVMOpaqueValue*> = {};
+    put(&args, v);
+    val r = llvm::LLVMBuildCall2(this.b, fty, fv, args.ptr, 1, "");
+    if (at_ty == this.lt(to)) {
+        return r;
+    }
+    if (this.int_signed(to)) {
+        return llvm::LLVMBuildSExt(this.b, r, this.lt(to), "");
+    }
+    return llvm::LLVMBuildZExt(this.b, r, this.lt(to), "");
 }
 
 // the same bytes read as another type
@@ -2479,14 +2516,18 @@ attach fn binary(this: lg&, op: binop_ir, a: u32, b: u32, t: u32) -> llvm::LLVMO
         .MUL => { r = llvm::LLVMBuildMul(this.b, av, bv, ""); },
         .DIV => {
             if (sg) {
-                r = llvm::LLVMBuildSDiv(this.b, av, bv, "");
+                val m1 = this.minus_one(bv);
+                r = llvm::LLVMBuildSDiv(this.b, av, this.one_for(m1, bv), "");
+                if (m1 != null) {
+                    r = llvm::LLVMBuildSelect(this.b, m1, llvm::LLVMBuildNeg(this.b, av, ""), r, "");
+                }
             } else {
                 r = llvm::LLVMBuildUDiv(this.b, av, bv, "");
             }
         },
         .REM => {
             if (sg) {
-                r = llvm::LLVMBuildSRem(this.b, av, bv, "");
+                r = llvm::LLVMBuildSRem(this.b, av, this.one_for(this.minus_one(bv), bv), "");
             } else {
                 r = llvm::LLVMBuildURem(this.b, av, bv, "");
             }
@@ -2505,6 +2546,25 @@ attach fn binary(this: lg&, op: binop_ir, a: u32, b: u32, t: u32) -> llvm::LLVMO
         default => { return null; },
     }
     return this.coerce(r, at, t);
+}
+
+// is signed divisor v -1 (null when it can't be)? The smallest value divided by it overflows, which
+// LLVM leaves undefined and Volt wraps: a release build divides by 1 there instead, and negates the
+// quotient (a debug build has checked for it)
+attach fn minus_one(this: lg&, v: llvm::LLVMOpaqueValue*) -> llvm::LLVMOpaqueValue* {
+    val m1 = llvm::LLVMConstAllOnes(llvm::LLVMTypeOf(v));
+    if (!this.c.opts.release || (llvm::LLVMIsAConstantInt(v) != null && v != m1)) {
+        return null;
+    }
+    return llvm::LLVMBuildICmp(this.b, llvm::LLVMIntEQ, v, m1, "");
+}
+
+// divisor v, or 1 where m1 says it's -1
+attach fn one_for(this: lg&, m1: llvm::LLVMOpaqueValue*, v: llvm::LLVMOpaqueValue*) -> llvm::LLVMOpaqueValue* {
+    if (m1 != null) {
+        return llvm::LLVMBuildSelect(this.b, m1, llvm::LLVMConstInt(llvm::LLVMTypeOf(v), 1, 0), v, "");
+    }
+    return v;
 }
 
 // the LLVM predicate for a comparison op

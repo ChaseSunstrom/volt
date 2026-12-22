@@ -51,7 +51,7 @@ fn main() -> i32 {
     // f16 and 128-bit integers, whose conversions and divisions std does too
     val h = @cast<f16>(*count) / 7.0;
     val big = @cast<i128>(*count) << 90;
-    std::println("f16: {} i128: {} {} {}", h, big / 7, @cast<f64>(big), @cast<u128>(@cast<f32>(big)) == @cast<u128>(big));
+    std::println("f16: {} {} i128: {} {} {}", h, @cast<u128>(h * -7.0), big / 7, @cast<f64>(big), @cast<u128>(@cast<f32>(big)) == @cast<u128>(big));
     // 0 when the vec and the box agree
     return @cast<i32>(blinks.len) - @cast<i32>(*count);
 }

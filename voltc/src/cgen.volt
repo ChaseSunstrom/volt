@@ -766,7 +766,7 @@ attach fn q_conv(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
         out.append(", ");
         quad_lit(out, 0);
         out.append("))");
-    } else {
+    } else if (this.c.t.is_float(t)) {
         out.append("((");
         out.append(this.ty(t));
         out.append(")volt_q_to(");
@@ -774,7 +774,52 @@ attach fn q_conv(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
         out.append(", ");
         this.expr(out, x);
         out.append("))");
+    } else {
+        this.float_to_int(out, x, t);
     }
+}
+
+// float x as int t: toward zero, a value past t's range giving its nearest end and a NaN 0 (the
+// prelude's volt_f64_to_*, as LLVM's saturating conversions; C leaves both undefined)
+attach fn float_to_int(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
+    var k = this.c.t.int_of(t) ?? int_ty::U32;
+    match (*this.c.t.get(t)) {
+        .ENUM(e) => { k = this.c.ei(e).tag; },
+        default => {},
+    }
+    if (this.in_init) {
+        // C takes no call in an initializer: the constant's value
+        val b = this.q_fold(x);
+        if (b) {
+            this.int_lit(out, sat_int(b, k), t);
+            return;
+        }
+    }
+    val kind = this.q_kind(t);
+    val clamp = k.bits() != 32 && k.bits() != 64 && k.bits() != 128;
+    out.append("((");
+    out.append(this.ty(t));
+    out.push(')');
+    if (clamp) {
+        out.append("volt_sat_");
+        out.append(kind);
+        out.push('(');
+    }
+    if (this.is_f128(this.c.ir.ty_of(x))) {
+        out.append("volt_f128_to_");
+    } else {
+        out.append("volt_f64_to_");
+    }
+    out.append(kind);
+    out.push('(');
+    this.full(out, x);
+    out.push(')');
+    if (clamp) {
+        out.append(", ");
+        out.append_uint(@cast<u64>(k.bits()));
+        out.push(')');
+    }
+    out.push(')');
 }
 
 attach fn float_bits(this: cgen&, t: u32) -> u32 {
@@ -1475,6 +1520,8 @@ attach fn expr_node(this: cgen&, out: std::string&, n: u32) -> void {
                 out.append("((");
                 this.expr(out, x);
                 out.append(") != 0)");
+            } else if (this.c.t.is_float(xt) && !this.c.t.is_float(t)) {
+                this.float_to_int(out, x, t);
             } else {
                 out.append("((");
                 out.append(this.ty(t));
@@ -1700,6 +1747,18 @@ attach fn signed_lanes(this: cgen&, t: u32) -> bool {
     }
 }
 
+// can divisor b, of int type k, be -1 where a release build divides by it? (A debug build has
+// checked for the overflow that makes; an initializer's constants are plain C.)
+attach fn may_be_minus_one(this: cgen&, b: u32, k: int_ty) -> bool {
+    if (!k.signed() || !this.c.opts.release || this.in_init) {
+        return false;
+    }
+    match (this.c.ir.at(b).kind) {
+        .INT(v) => { return v == -1; },
+        default => { return true; },
+    }
+}
+
 // a BINARY node with Volt's semantics in C: pointer arithmetic, wrapping int arithmetic, fmod for float REM
 attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t: u32) -> void {
     val at = this.c.ir.ty_of(a);
@@ -1814,6 +1873,22 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
             this.operand(out, b);
         }
         out.append("))");
+        return;
+    }
+    if (k != null && (op == binop_ir::DIV || op == binop_ir::REM) && this.may_be_minus_one(b, k ?? int_ty::U8)) {
+        // the smallest value / -1 wraps, as the other operators do (an odd width's storage holds the
+        // quotient, which expr wraps to the width)
+        if (op == binop_ir::DIV) {
+            out.append("volt_div_");
+        } else {
+            out.append("volt_rem_");
+        }
+        out.append((k ?? int_ty::I32).storage().name());
+        out.push('(');
+        this.full_as(out, a, t);
+        out.append(", ");
+        this.full_as(out, b, t);
+        out.push(')');
         return;
     }
     if (k != null && (op == binop_ir::BITAND || op == binop_ir::BITOR || op == binop_ir::BITXOR || op == binop_ir::DIV || op == binop_ir::REM || op == binop_ir::SHR)) {
