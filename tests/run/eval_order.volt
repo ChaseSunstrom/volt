@@ -25,6 +25,11 @@ fn change(p: pair&) -> i32 {
     return 1;
 }
 
+fn from(ys: i32[3]&, x: i32&) -> i32* {
+    *x = 1;
+    return &ys[0];
+}
+
 fn main() -> void {
     var x = 1;
     std::println("{} {}", join(x, bump(&x)), x);
@@ -44,6 +49,29 @@ fn main() -> void {
     };
     std::println("{}", join(x, add(3)));
     std::println("{}", join(add(1), add(1)));
+    // and one read after the call gives its value of after it
+    std::println("{} {}", join(bump(&x), x), bump(&x) + x);
+    std::println("{} {}", x + bump(&x) + x, bump(&x) == x);
+    // op= reads its place before it runs the value
+    x = 1;
+    x += bump(&x);
+    var f = 1.5;
+    val twice = |f&| () -> f64 {
+        f *= 2.0;
+        return f;
+    };
+    f += twice();
+    var at: usize = 0;
+    var ys: i32[3] = { 10, 20, 30 };
+    val next = |at&, ys&| () -> i32 {
+        at += 1;
+        ys[0] = 100;
+        return ys[at];
+    };
+    ys[at] -= next();
+    std::println("{} {} {}", x, f, ys);
+    x = 0;
+    std::println("{}", *(bump(&x) + from(&ys, &x)));
 }
 // expect: 102 2
 // expect: false true
@@ -54,3 +82,7 @@ fn main() -> void {
 // expect: 31
 // expect: 811
 // expect: 1213
+// expect: 1414 30
+// expect: 47 true
+// expect: 3 4.5 { -10, 20, 30 }
+// expect: 20

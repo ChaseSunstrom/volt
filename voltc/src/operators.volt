@@ -685,7 +685,13 @@ attach fn pointer_arith(this: checker&, op: binop, a: tval, b: tval, span: span)
         return vnew(isz, this.wrap_pre(move pre, c, isz));
     }
     if (!ap && bp && op == binop::ADD) {
-        return this.pointer_arith(op, b, a, span); // n + p is p + n, like C
+        // n + p is p + n, like C, with n still evaluated first
+        var pair: std::vec<tval> = {};
+        put(&pair, a);
+        put(&pair, b);
+        val pre = this.seq_vals(&pair);
+        val r = (try this.pointer_arith(op, *pair.at(1), *pair.at(0), span)) ?? return null;
+        return vnew(r.ty, this.wrap_pre(move pre, r.c, r.ty));
     }
     if (ap && !bp && (op == binop::ADD || op == binop::SUB)) {
         var bb = b;
@@ -1064,7 +1070,7 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     // a C enum's place computes on its number, and takes the result back
     val place_ty = l.ty;
     val lty = this.c_enum_tag(place_ty) ?? place_ty;
-    val r = this.c_enum_view(try this.expr(re, lty));
+    var r = this.c_enum_view(try this.expr(re, lty));
     // evaluate the target once
     var pre: std::vec<u32> = {};
     var target = l.c;
@@ -1087,6 +1093,17 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     var cur = l;
     cur.c = target;
     cur = this.c_enum_view(cur);
+    if (!r.pure) {
+        // the place is read before a value that may change it (`x += next(&x)` adds to the old x)
+        var pair: std::vec<tval> = {};
+        put(&pair, cur);
+        put(&pair, r);
+        for (s&) in this.seq_vals(&pair).items() {
+            put(&pre, *s);
+        }
+        cur = *pair.at(0);
+        r = *pair.at(1);
+    }
     var v = vnew(0, 0);
     val is_ptr = this.t.get(lty);
     var ptr_target = false;
@@ -1356,7 +1373,7 @@ attach fn op_pair(this: checker&, op: binop, a: tval, b: tval, ae: expr&, be: ex
     var pair: std::vec<tval> = {};
     put(&pair, a);
     put(&pair, b);
-    var pre = this.seq_impure(&pair); // (an operand passed by reference must stay the variable itself)
+    var pre = this.seq_impure(&pair, false); // (an operand passed by reference must stay the variable itself)
     var recv = *pair.at(0);
     var arg = *pair.at(1);
     var args: std::vec<expr> = {};

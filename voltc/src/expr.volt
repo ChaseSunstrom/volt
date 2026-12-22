@@ -655,22 +655,28 @@ attach fn coerce(this: checker&, v: tval, to: u32, span: span) -> compile_error!
 
 // Make the values run left to right: C leaves argument/operand order unspecified, so when more than
 // one might have side effects each goes in a temp, and so does a variable's value read before one
-// that does (`f(x, next(&x))` passes the x of before the call). Returns statements to run first.
+// that does (`f(x, next(&x))` passes the x of before the call); one read after it (`f(next(&x), x)`)
+// puts the one before it in a temp. Returns statements to run first.
 attach fn seq_vals(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
-    var last: usize = 0;
+    var ran: usize = 0; // one past the last value with side effects
     for (i) in 0..vals.len {
         val v = vals.at(i);
         if (!v.pure && v.ty != VOID && v.ty != NEVER) {
-            last = i;
+            ran = i + 1;
         }
     }
-    for (i) in 0..last {
+    var read_after = false;
+    for (i) in 0..vals.len {
         val v = vals.at(i);
-        if (v.pure && !this.steady(v)) {
-            v.pure = false;
+        if (v.pure && ran > 0 && !this.steady(v)) {
+            if (i < ran) {
+                v.pure = false;
+            } else {
+                read_after = true;
+            }
         }
     }
-    return this.seq_impure(vals);
+    return this.seq_impure(vals, read_after);
 }
 
 // is v the same whenever it's read: a constant, a val, or the address of a variable?
@@ -707,8 +713,8 @@ attach fn fixed_place(this: checker&, p: u32) -> bool {
     }
 }
 
-// the values with side effects in temps, in order, when there's more than one
-attach fn seq_impure(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
+// the values with side effects in temps, in order, when there's more than one, or one has to run first
+attach fn seq_impure(this: checker&, vals: std::vec<tval>&, first: bool) -> std::vec<u32> {
     var impure: usize = 0;
     for (v&) in vals.items() {
         if (!v.pure && v.ty != VOID && v.ty != NEVER) {
@@ -717,7 +723,7 @@ attach fn seq_impure(this: checker&, vals: std::vec<tval>&) -> std::vec<u32> {
     }
     var pre: std::vec<u32> = {};
     // (--backtrace: a call notes its site after its arguments, so one making a call goes first too)
-    if (impure < 2 && !(this.cx.traced && impure == 1)) {
+    if (impure < 2 && !((this.cx.traced || first) && impure == 1)) {
         return pre;
     }
     for (v&) in vals.items() {
