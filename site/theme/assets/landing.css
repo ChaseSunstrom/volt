@@ -487,13 +487,10 @@
   display: flex;
   gap: 0.35rem;
   width: fit-content;
-  max-width: 100%;
   margin-bottom: 1.5rem;
   padding: 0.3rem;
   border: 1px solid var(--line);
   border-radius: 1.5rem;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 .tab-labels label {
   padding: 0.45rem 1rem;
@@ -508,10 +505,17 @@
 .tab-labels label:hover {
   color: var(--strong);
 }
-@media (max-width: 34rem) {
+/* too narrow for one row: each label has a border of its own, over two */
+@media (max-width: 40rem) {
+  .tab-labels {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0;
+    border: 0;
+  }
   .tab-labels label {
-    padding-inline: 0.7rem;
-    font-size: 0.875rem;
+    padding: 0.4rem 0.85rem;
+    border: 1px solid var(--line);
   }
 }
 .panel {
