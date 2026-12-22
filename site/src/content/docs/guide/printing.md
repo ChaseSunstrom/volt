@@ -117,11 +117,12 @@ Everything prints:
 - **Structs** print their fields, a `std::vec` too: print `v.items()` for its elements. One that
   attaches `as_str(this: T&) -> str` prints as that text, as `std::string` does, and one that attaches
   `to_string(this: T&)` giving a string prints that string (a Rust type's `Display` comes through it).
-- An `f32` or `f64` prints as the shortest text that reads back as the same value (`0.1`, not
-  `0.10000000000000001`, and `2` for `2.0`), with an exponent when it's very large or small (`1e+21`,
-  `1e-05`). An `f16` or `f128` prints as the `f64` it converts to: `0.1` as an `f16` is
-  `0.0999755859375`, and an `f128` shows an `f64`'s digits, not all of its own. Infinities print as
-  `inf` and `-inf`, and NaN as `nan`.
+- A **float** prints as the shortest text that reads back as the same value in its own type (`0.1`,
+  not `0.10000000000000001`, and `2` for `2.0`), with an exponent when it's very large or small
+  (`1e+21`, `1e-05`). So `1.0 / 3.0` is `0.3333` as an `f16`, `0.33333334` as an `f32` and
+  `0.3333333333333333333333333333333333` as an `f128`. A whole number is those digits, then zeros: an
+  `f16`'s maximum, 65504, prints as `65500`, and `{:.0}` writes it exactly. Infinities print as `inf`
+  and `-inf`, and NaN as `nan`.
 - A **box** prints the value it holds. A **reference** or **pointer** prints its address (`null` for a
   null pointer): print `*r` for the value. A `fn` value prints `<fn>`.
 
