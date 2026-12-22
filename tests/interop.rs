@@ -72,6 +72,15 @@ fn node_include() -> Option<String> {
     None
 }
 
+/// a command, with .NET's tool told to print no notices and to leave no build or compiler server
+/// running (they'd outlive the test, and "MSBuild server unavailable" goes to stderr)
+fn dotnet_cmd(program: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
+    c.env("DOTNET_CLI_USE_MSBUILD_SERVER", "0").env("MSBUILDDISABLENODEREUSE", "1").env("UseSharedCompilation", "false");
+    c
+}
+
 /// a tool on the PATH, or in ~/.local/bin (where a downloaded toolchain goes); `arg` makes it
 /// succeed when it works
 fn local_tool(name: &str, arg: &str) -> Option<PathBuf> {
@@ -270,7 +279,7 @@ fn bindings_round_trip() {
                 std::fs::copy(e.dir.join("mathlib.cs"), proj.join("mathlib.cs")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/Client.cs"), proj.join("Client.cs")).unwrap();
                 std::fs::write(proj.join("Client.csproj"), format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net{major}.0</TargetFramework>\n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n    <Nullable>enable</Nullable>\n    <InvariantGlobalization>true</InvariantGlobalization>\n    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n  </PropertyGroup>\n</Project>\n")).unwrap();
-                let o = Command::new(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).env("PATH", common::path_with(&lib_dir)).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
+                let o = dotnet_cmd(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).env("PATH", common::path_with(&lib_dir)).output().unwrap();
                 assert_eq!(ok(o, "dotnet run"), MATHLIB_OUT, "C# ({backend})");
             }
             None => eprintln!("dotnet isn't installed: skipping the C# client"),
@@ -506,8 +515,8 @@ fn bindings_names() {
     let write = |file: &str, text: &str| std::fs::write(e.dir.join(file), text).unwrap();
     let dir = e.path("");
     let at = |sub: &str, program: &Path, args: &[&str]| {
-        let mut c = Command::new(program);
-        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
+        let mut c = dotnet_cmd(program);
+        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
         ok(c.output().unwrap(), &format!("{} {}", program.display(), args.join(" ")))
     };
     let tool = |name: &str, arg: &str| {
@@ -756,7 +765,7 @@ fn bindings_shapes() {
             std::fs::copy(e.dir.join("shapelib.cs"), proj.join("shapelib.cs")).unwrap();
             std::fs::copy(Path::new(ROOT).join("tests/interop/client_shapes.cs"), proj.join("client_shapes.cs")).unwrap();
             std::fs::write(proj.join("Client.csproj"), format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net{major}.0</TargetFramework>\n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>\n    <Nullable>enable</Nullable>\n    <InvariantGlobalization>true</InvariantGlobalization>\n    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>\n  </PropertyGroup>\n</Project>\n")).unwrap();
-            let o = Command::new(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).env("PATH", common::path_with(&lib)).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
+            let o = dotnet_cmd(&dotnet).args(["run", "--nologo"]).current_dir(&proj).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).env("PATH", common::path_with(&lib)).output().unwrap();
             // (Console.Error.WriteLine ends a line with \r\n on Windows)
             let err = String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n");
             let out = ok(o, "dotnet run client_shapes.cs");
@@ -1164,7 +1173,7 @@ fn dotnet_package() {
     std::fs::write(app.join("bolt.toml"), format!("[package]\nname = \"dotnet_app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndotnet = {{ path = '{}' }}\n\n[std]\npath = '{}'\n", Path::new(ROOT).join("interop/dotnet").display(), Path::new(ROOT).join("std").display())).unwrap();
     // the C# library, for the installed .NET (its project says so)
     let lib = e.dir.join("cs/bin");
-    let o = Command::new(&dotnet).args(["build", "-c", "Release", "--nologo", "-o"]).arg(&lib).current_dir(e.dir.join("cs")).env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1").output().unwrap();
+    let o = dotnet_cmd(&dotnet).args(["build", "-c", "Release", "--nologo", "-o"]).arg(&lib).current_dir(e.dir.join("cs")).output().unwrap();
     ok(o, "dotnet build");
     let want = "add 42\nmean 2.625\nhello, volt from .NET\njson {\"x\":3,\"y\":4}\napply 41\ndivide 0 3\ndivide by zero 1\nmissing true\n";
     for backend in ["c", "llvm"] {

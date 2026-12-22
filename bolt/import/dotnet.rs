@@ -130,6 +130,8 @@ fn dotnet() -> Result<PathBuf, String> {
 fn dotnet_cmd(dotnet: &Path) -> Command {
     let mut c = Command::new(dotnet);
     c.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
+    // no MSBuild or compiler server left running: what this builds is built once
+    c.env("DOTNET_CLI_USE_MSBUILD_SERVER", "0").env("MSBUILDDISABLENODEREUSE", "1").env("UseSharedCompilation", "false");
     c
 }
 
