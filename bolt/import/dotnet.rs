@@ -13,8 +13,9 @@
 //   constructors -> T::new(...); properties and public fields -> X() and set_X(v); as_B() for each
 //   imported base class or interface B; an enum -> a Volt enum with the same values
 //   an exception -> the program stops with its text (.NET declares none to make an error of)
-use super::glue::{FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
+use super::glue::{blame, FnPass, Gen, Kind, Lang, Model, Recv, ShimOut, ShimParam, Sig, Ty, TypeDef, TypeInfo};
 use super::{arg_path, fresh, save, stamp, Made, Req};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -93,13 +94,19 @@ pub fn import(r: &Req) -> Result<(), String> {
         let made = instances(&mut model, &mut lang, lines, &r.alias, skip);
         (model, lang, made)
     };
-    let build_with = |lines: &[String], skip: &BTreeMap<String, String>| -> Result<(String, String), String> {
-        let (model, lang, _) = model_with(lines, skip);
-        let (shim, volt) = Gen::new(&model, &r.alias, &lang).write("the assembly");
-        crate::build::write_if_changed(&dir.join("Shim.cs"), &(shim + "}\n"))?;
-        build(&dotnet, &dir, "Shim.csproj", &proj, "the glue").map_err(|e| cs_errors(&e))?;
+    let barred = RefCell::default();
+    let build_with = |lines: &[String], skip: &BTreeMap<String, String>| super::build_glue(&barred, lines, |lines, barred| {
+        let (mut model, lang, _) = model_with(lines, skip);
+        model.barred = barred.clone();
+        let (shim, volt, parts) = Gen::new(&model, &r.alias, &lang).write("the assembly");
+        let shim_file = dir.join("Shim.cs");
+        crate::build::write_if_changed(&shim_file, &(shim + "}\n"))?;
+        build(&dotnet, &dir, "Shim.csproj", &proj, "the glue").map_err(|e| {
+            let errors = cs_errors(&e);
+            super::Rejected { parts: blame(&parts, &shim_file, &errors), errors }
+        })?;
         Ok((volt, String::new()))
-    };
+    });
     let methods = |l: &str, skip: &BTreeMap<String, String>| -> Vec<String> {
         let (model, _, made) = model_with(std::slice::from_ref(&l.to_string()), skip);
         made.first().cloned().flatten().and_then(|t| model.methods.get(&t).cloned()).unwrap_or_default().into_iter().map(|s| s.name).collect()
@@ -417,7 +424,7 @@ static class Describe {
             supers.AddRange(t.GetInterfaces().Where(mine.Contains));
             foreach (var s in supers) Console.WriteLine($"super\t{s.FullName}");
             if (t.IsEnum) {
-                foreach (var n in Enum.GetNames(t)) Console.WriteLine($"value\t{n}\t{Convert.ToInt64(Enum.Parse(t, n))}");
+                foreach (var n in Enum.GetNames(t)) Console.WriteLine($"value\t{n}\t{((Enum)Enum.Parse(t, n)).ToString("D")}");
                 Console.WriteLine("end");
                 continue;
             }
@@ -655,7 +662,7 @@ fn read(desc: &str) -> (Model, Dotnet) {
                     }
                     _ => {}
                 }
-                m.methods.entry(tv).or_default().push(Sig { name, recv, params, ret, skip: None, src: f.get(3).unwrap_or(&"").to_string(), generics, thread_bounds: Vec::new(), call: None });
+                m.methods.entry(tv).or_default().push(Sig { name, recv, params, ret, skip: None, src: f.get(3).unwrap_or(&"").to_string(), generics, thread_bounds: Vec::new(), field: false, call: None });
             }
             "end" => {
                 m.types.extend(def.take());

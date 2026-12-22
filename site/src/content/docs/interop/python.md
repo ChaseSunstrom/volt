@@ -13,9 +13,13 @@ handles or object juggling: bolt asks Python what the module exports, typed by i
 writes Volt that calls it through Python's C API. Python starts the first time it's called.
 
 It needs Python 3.12 or later with its development files (Debian's `python3-dev`): bolt runs
-`python3` (`python` on Windows, or `$PYTHON`) to read the module and `python3-config` (or
-`$PYTHON_CONFIG`) for `Python.h` and the library, which it asks that python itself for when it has no
-such program (a virtual environment, Windows).
+`python3` (`python` on Windows, or `$PYTHON`) to read the module, and asks it where `Python.h` and
+the library are (or `$PYTHON_CONFIG`, a `python3-config`, when it's set).
+
+The program's Python is the one the module was read with. In a virtual environment, activated or
+named by `$PYTHON` (`PYTHON=.venv/bin/python3 bolt run`), that's the environment's: its packages can
+be imported wherever the program is started from. Activating another one builds the program again
+for it.
 
 ```volt ignore
 use std::io;
@@ -38,7 +42,7 @@ fn main() -> void {
 | a parameter with no annotation | its default's type (`n=1` is an `i64`), or with no default a type parameter: `show(3)`, `show("s")`, `show(&shape)` each convert as their type does (a type with no conversion is an error at the call); one whose default is `None` is left out |
 | `*args: T`, `**kwargs: T` | a trailing `T[..]`, and a trailing `std::map<std::string, T>&` passed as keyword arguments (a key that's also a keyword parameter stops the program); unannotated, of a type parameter |
 | a class | a handle: a reference to the object (a copy refers to the same one); `is_null()` for `None` |
-| `__init__` | `T::new(...)` |
+| `__init__` (a `NamedTuple`'s fields) | `T::new(...)` |
 | methods, `@staticmethod`, `@classmethod` | methods, and `T::f(...)` |
 | a property, an annotated attribute (a dataclass's fields) | `x()` and, unless it's read-only, `set_x(v)` |
 | a base class `B` of the module | `as_B()`: the same object, as a `B` |
@@ -60,7 +64,11 @@ through [the package](#the-interoppython-package), whose calls return errors. Ca
 any thread can make them.
 
 What the table doesn't cover (a dict of lists, a tuple of classes, a callable taking a class) is
-left out, listed in a comment of the generated declarations:
+left out, and the rest comes in without it. So is a function whose annotations can't be read (one
+names a type imported under `if TYPE_CHECKING:`), an enum with no values, a constant past an `i64`,
+and the second of two names that are one in Volt (`match` and `match_`). A default of another type
+than its annotation's (`x: int = None`) is no default. The generated declarations list what's left
+out in a comment:
 `VOLT_SHOW_IMPORT=1 voltc check main.volt` prints them.
 
 ## The interop/python package

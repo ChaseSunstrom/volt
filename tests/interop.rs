@@ -3779,3 +3779,118 @@ fn cpp_twice() {
         assert_eq!(ok(e.voltc(&["run", "cpp_twice.volt", "--backend", backend]), "voltc run cpp_twice.volt"), "2 1\n1 2\n1 2 true false\n101\n", "{backend}");
     }
 }
+
+/// tests/interop/odd/LANG: a small library with members Volt can't take, or takes only part of, each
+/// of which once kept the whole library out (or did worse). Run on both backends, as inventory's
+fn odd(lang: &str, args: &[&str], set: &[(&str, &Path)]) {
+    let e = Env::new(&format!("odd-{lang}"));
+    let dir = e.dir.join("odd");
+    copy_dir(&Path::new(ROOT).join("tests/interop/odd").join(lang), &dir);
+    let src = std::fs::read_to_string(dir.join("main.volt")).unwrap();
+    let want: String = src.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| format!("{l}\n")).collect();
+    for backend in ["c", "llvm"] {
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").args(args).args(["--backend", backend, "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std"));
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        c.envs(set.iter().copied());
+        assert_eq!(ok(c.output().unwrap(), "voltc run"), want, "use {lang} ({backend})");
+    }
+}
+
+#[test]
+fn odd_rust() {
+    odd("rust", &["--leak-check"], &[("RUSTUP_TOOLCHAIN", Path::new(&rust_toolchain()))]);
+}
+
+#[test]
+fn odd_zig() {
+    let Some(zig) = zig() else {
+        eprintln!("zig isn't installed: skipping use zig");
+        return;
+    };
+    odd("zig", &["--leak-check"], &[("ZIG", &zig)]);
+}
+
+#[test]
+fn odd_go() {
+    let Some(go) = local_tool("go", "version").filter(|_| !cfg!(all(windows, target_arch = "aarch64"))) else {
+        eprintln!("go isn't installed (or is on Windows arm64, see go_direct): skipping use go");
+        return;
+    };
+    odd("go", &[], &[("GO", &go)]);
+}
+
+#[test]
+fn odd_python() {
+    if !python_dev() {
+        eprintln!("Python's development files aren't installed: skipping use python");
+        return;
+    }
+    odd("python", &[], &[]);
+}
+
+/// Python with what a program embedding it needs
+fn python_dev() -> bool {
+    Command::new("python3-config").arg("--includes").output().is_ok_and(|o| o.status.success())
+}
+
+/// `use python` with a virtual environment: activated or named by $PYTHON, the module is read, built
+/// and run with that environment's python, whatever python3-config is on the PATH; and another
+/// environment is another build
+#[test]
+fn python_venv() {
+    if !python_dev() {
+        eprintln!("Python's development files aren't installed: skipping use python in a virtual environment");
+        return;
+    }
+    let e = Env::new("python_venv");
+    let dir = e.dir.join("app");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("which.py"), "import only_here\n\n\ndef where() -> str:\n    return only_here.NAME\n").unwrap();
+    std::fs::write(dir.join("main.volt"), "use std::io;\nuse { \"which.py\" } as which;\n\nfn main() -> void {\n    std::println(\"{}\", which::where());\n}\n").unwrap();
+    let bin = |name: &str| e.dir.join(name).join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let python = |name: &str| bin(name).join(if cfg!(windows) { "python.exe" } else { "python3" });
+    for name in ["one", "two"] {
+        ok(Command::new(if cfg!(windows) { "python" } else { "python3" }).args(["-m", "venv", "--without-pip"]).arg(e.dir.join(name)).output().unwrap(), "python3 -m venv");
+        let site = ok(Command::new(python(name)).args(["-c", "import sysconfig; print(sysconfig.get_path('purelib'))"]).output().unwrap(), "the environment's python");
+        std::fs::write(Path::new(site.trim()).join("only_here.py"), format!("NAME = \"{name}\"\n")).unwrap();
+        // (what a python3-config of another Python would say)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let config = bin(name).join("python3-config");
+            std::fs::write(&config, "#!/bin/sh\necho -I/another/python\n").unwrap();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let run = |set: &dyn Fn(&mut Command)| {
+        let mut c = Command::new(&e.voltc);
+        c.args(["run", "main.volt"]).current_dir(&dir).env("VOLT_STD", Path::new(ROOT).join("std")).env_remove("PYTHON").env_remove("PYTHON_CONFIG");
+        c.env("VOLTC", &e.voltc).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        set(&mut c);
+        ok(c.output().unwrap(), "voltc run")
+    };
+    for name in ["one", "two", "one"] {
+        let path = std::env::join_paths(std::iter::once(bin(name)).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let out = run(&|c| {
+            c.env("PATH", &path).env("VIRTUAL_ENV", e.dir.join(name));
+        });
+        assert_eq!(out, format!("{name}\n"), "activated");
+    }
+    let out = run(&|c| {
+        c.env("PYTHON", python("two"));
+    });
+    assert_eq!(out, "two\n", "named by $PYTHON");
+    // bolt builds again for another environment too
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for f in ["main.volt", "which.py"] {
+        std::fs::rename(dir.join(f), dir.join("src").join(f)).unwrap();
+    }
+    std::fs::write(dir.join("bolt.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[std]\npath = '{}'\n", Path::new(ROOT).join("std").display())).unwrap();
+    for name in ["one", "two"] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
+        c.args(["run", "-q"]).current_dir(&dir).env_remove("PYTHON_CONFIG").env("PYTHON", python(name));
+        c.env("VOLTC", &e.voltc).env("VOLT_CACHE", e.dir.join("cache")).env("BOLT_HOME", e.dir.join("bolthome"));
+        assert_eq!(ok(c.output().unwrap(), "bolt run"), format!("{name}\n"), "bolt run");
+    }
+}

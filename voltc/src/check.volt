@@ -1216,6 +1216,14 @@ attach fn only_methods(this: checker&, ds: u32) -> bool {
 // first (via_uses).
 attach fn lookup_path_ns(this: checker&, ns: u32, p: path&) -> found? {
     var f = this.lookup_in(ns, p.segs.at(0).name, p.segs.len > 1) ?? return null;
+    match (f) {
+        .DECLS(ds) => {
+            if (p.segs.len > 1) {
+                f = this.around(ns, p, ds) ?? return null;
+            }
+        },
+        default => {},
+    }
     for (i) in 1..p.segs.len {
         val seg = p.segs.at(i).name;
         var next: found? = null;
@@ -1236,6 +1244,55 @@ attach fn lookup_path_ns(this: checker&, ns: u32, p: path&) -> found? {
         f = next ?? return null;
     }
     return f;
+}
+
+// A path through the name of functions or types (ds) leads nowhere from them, but the namespace they
+// are in can have their name (`use { "greet.py" } as greet;`, with a def greet): greet::item in it is
+// the namespace's. Only a type's own names (its variants, attached fns) come first: x::y is the
+// namespace's when that y is a type and the type has no variant y
+attach fn around(this: checker&, ns: u32, p: path&, ds: u32) -> found? {
+    var types = false;
+    for (d&) in this.list(ds).items() {
+        match (this.item_of(*d).kind) {
+            .FN(f) => {},
+            .ENUM(x) => {
+                types = true;
+                for (v&) in x.variants.items() {
+                    if (p.segs.len == 2 && v.name == p.segs.at(1).name) {
+                        return null;
+                    }
+                }
+            },
+            .GLOBAL(g) => { return null; },
+            default => { types = true; },
+        }
+    }
+    var cur: u32? = ns;
+    while (cur) {
+        val c = this.ns(cur).children.get(p.segs.at(0).name);
+        if (c) {
+            if (!types || p.segs.len > 2) {
+                return found::NS(*c);
+            }
+            match (this.ns_member(*c, p.segs.at(1).name, false) ?? return null) {
+                .DECLS(l) => {
+                    for (d&) in this.list(l).items() {
+                        match (this.item_of(*d).kind) {
+                            .STRUCT(s) => { return found::NS(*c); },
+                            .ENUM(e) => { return found::NS(*c); },
+                            .TRAIT(n, fs) => { return found::NS(*c); },
+                            .ALIAS(n, t) => { return found::NS(*c); },
+                            default => {},
+                        }
+                    }
+                },
+                default => {},
+            }
+            return null;
+        }
+        cur = this.ns(cur).parent;
+    }
+    return null;
 }
 
 // methods are called as x.name(), never by path, so when a namespace's own `name` is only methods,
