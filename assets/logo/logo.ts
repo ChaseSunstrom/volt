@@ -1,7 +1,8 @@
 // The Volt logo, as code: a signal trace bent into a V, with an amber spark at its leading end (the
 // mark), and a geometric lowercase "volt" drawn with round strokes (the wordmark). No tile and no
 // glow: the mark stands on whatever it's on. `npm run build` writes the SVGs and PNGs here, the VS
-// Code extension's icons into editors/vscode/images, and the website's mark and favicon into site/.
+// Code extension's icons into editors/vscode/images, and the website's icons and the picture its
+// links are shared with into site/theme/assets.
 import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,12 +67,13 @@ function markSvg(size: number, dark: boolean, small = false): string {
   return svg(size, size, mark(0, 0, size, dark ? colors.traceDark : colors.traceLight, dark ? colors.sparkDark : colors.sparkLight, small));
 }
 
-// the mark on a flat night tile: for the places that want an app icon (the VS Code extension, PNGs)
-function iconSvg(size: number): string {
+// the mark on a flat night tile: for the places that want an app icon (the VS Code extension, PNGs);
+// square where the system rounds the corners itself
+function iconSvg(size: number, square = false): string {
   const small = size <= 48;
   const inset = size * (small ? 0.06 : 0.14);
   return svg(size, size, `
-  <rect width="${fmt(size)}" height="${fmt(size)}" rx="${fmt(size * 0.22)}" fill="${colors.night}"/>${mark(inset, inset, size - 2 * inset, colors.traceDark, colors.sparkDark, small)}`);
+  <rect width="${fmt(size)}" height="${fmt(size)}" rx="${fmt(square ? 0 : size * 0.22)}" fill="${colors.night}"/>${mark(inset, inset, size - 2 * inset, colors.traceDark, colors.sparkDark, small)}`);
 }
 
 // the favicon: the small mark, in the colours of the browser's theme
@@ -88,16 +90,6 @@ function faviconSvg(): string {
   </style>
   <path d="${tracePath(m.trace, (p) => `${p[0]} ${p[1]}`)}" fill="none" stroke-width="${m.stroke}" stroke-linecap="round" stroke-linejoin="round"/>
   <circle cx="${m.spark[0]}" cy="${m.spark[1]}" r="${m.sparkR}"/>
-</svg>
-`;
-}
-
-// the website's mark, cropped to its ink (the header reads its path and spark from this)
-function siteMarkSvg(): string {
-  const m = MARK;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="56" viewBox="0 22 100 56">
-  <path d="${tracePath(m.trace, (p) => `${p[0]} ${p[1]}`)}" fill="none" stroke="${colors.traceDark}" stroke-width="${m.stroke}" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="${m.spark[0]}" cy="${m.spark[1]}" r="${m.sparkR}" fill="${colors.sparkDark}"/>
 </svg>
 `;
 }
@@ -170,8 +162,44 @@ function logoSvg(height: number, dark: boolean): string {
   return svg(width, height, `${m}${w.body}`);
 }
 
+// the picture a link to the site is shared with (1200×630): the headline, and the mark with its trace
+// running on off the edge. headline.ttf is Bricolage Grotesque (SIL Open Font License 1.1, its notice
+// in the font's name table) cut down to the headline's letters.
+function shareSvg(): string {
+  const k = 2.6;
+  const spark = [840 + 89 * k, 96 + 32 * k];
+  const lines = ["A systems", "language that", "shows its work."]
+    .map((line, i) => `<text x="76" y="${318 + i * 118}">${line}</text>`)
+    .join("");
+  return svg(1200, 630, `
+  <rect width="1200" height="630" fill="${colors.night}"/>
+  <path d="M${spark[0]} ${spark[1]} H1158 L1172 ${spark[1] + 14} V640" fill="none" stroke="${colors.traceDark}" stroke-opacity="0.45" stroke-width="4"/>${mark(840, 96, 100 * k, colors.traceDark, colors.sparkDark)}${wordmark(76, 118, 58, colors.inkDark).body}
+  <g fill="${colors.inkDark}" font-family="Volt Headline" font-size="120" letter-spacing="-1.5">${lines}</g>`);
+}
+
 function png(svgText: string, width: number): Buffer {
-  return new Resvg(svgText, { fitTo: { mode: "width", value: width } }).render().asPng();
+  const font = { fontFiles: [join(here, "headline.ttf")], loadSystemFonts: false };
+  return new Resvg(svgText, { fitTo: { mode: "width", value: width }, font }).render().asPng();
+}
+
+// PNGs of these sizes in one .ico
+function ico(sizes: number[]): Buffer {
+  const pngs = sizes.map((size) => png(iconSvg(size), size));
+  const head = Buffer.alloc(6 + 16 * sizes.length);
+  head.writeUInt16LE(1, 2); // an icon
+  head.writeUInt16LE(sizes.length, 4);
+  let at = head.length;
+  pngs.forEach((data, i) => {
+    const e = 6 + 16 * i;
+    head.writeUInt8(sizes[i], e);
+    head.writeUInt8(sizes[i], e + 1);
+    head.writeUInt16LE(1, e + 4); // colour planes
+    head.writeUInt16LE(32, e + 6); // bits a pixel
+    head.writeUInt32LE(data.length, e + 8);
+    head.writeUInt32LE(at, e + 12);
+    at += data.length;
+  });
+  return Buffer.concat([head, ...pngs]);
 }
 
 function write(path: string, data: string | Buffer): void {
@@ -199,6 +227,9 @@ const ext = join(here, "../../editors/vscode/images");
 write(join(ext, "icon.png"), png(iconSvg(256), 256));
 write(join(ext, "volt-file.svg"), svg(100, 100, mark(0, 0, 100, "#8F6BFF", colors.sparkDark, true)));
 
-// the website's mark and favicon
-write(join(here, "../../site/src/assets/volt-mark.svg"), siteMarkSvg());
-write(join(here, "../../site/public/favicon.svg"), faviconSvg());
+// the website's icons and share picture
+const site = join(here, "../../site/theme/assets");
+write(join(site, "favicon.svg"), faviconSvg());
+write(join(site, "favicon.ico"), ico([16, 32, 48]));
+write(join(site, "apple-touch-icon.png"), png(iconSvg(180, true), 180));
+write(join(site, "og.png"), png(shareSvg(), 1200));
