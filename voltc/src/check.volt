@@ -545,7 +545,8 @@ struct checker {
     ct_consts: std::vec<cval> = {};    // the compile-time values gval::VAL names
     ct_declared: std::map<str, u32> = {}; // fns comptime fns declared, by where and what they saw
     frames: std::vec<fn_frame> = {}; // async fn instance -> frame fields
-    c_includes: std::vec<str> = {};
+    c_parts: std::vec<c_part> = {}; // the C imports' C, in Volt's own and the kept units (cimport.volt)
+    c_fn_part: std::map<str, u32> = {}; // a header function -> the part of Volt's own C that declares it
     c_first: str = ""; // what Volt's C says before its first #include, for the C imports' headers
     c_imports: std::map<str, u32> = {}; // an imported C symbol shared by every import of it
     aliases: std::map<u32, u32> = {}; // an alias decl's type, once resolved
@@ -576,8 +577,8 @@ struct checker {
     cpp_compat_units: std::vec<u32> = {};   // ...and std.compat
     cpp_shim_unit: std::vec<u32> = {};
     // C imports under another standard than Volt's own C (cimport.volt): a unit per standard (its
-    // -std, and its text: the #include lines, the C they add, a pointer to each function, which
-    // Volt calls through), and what Volt reaches that way, by C name; the import being read's
+    // -std, and the text before its parts, which define a pointer to each function, which Volt calls
+    // through), and what Volt reaches that way, by C name; the import being read's
     c_units: std::vec<str> = {};
     c_unit_text: std::vec<std::string> = {};
     c_unit_weak: std::vec<std::string> = {}; // its constructor's lines: a stub for each function nothing defines
@@ -586,10 +587,12 @@ struct checker {
     // whether any header struct only C can pass by value (struct_decl's c_opaque) was imported
     c_shims: std::map<str, bool> = {};
     c_opaque_any: bool = false;
+    c_wraps: std::map<str, bool> = {}; // the header functions with a wrapper or a shim, once a unit
     c_import_std: str = "";
     // the C++ imports, kept for the calls made per use, and those calls' Volt fns by what they call
     cpp_ctxs: std::vec<cpp_import_ctx> = {};
     c_ctxs: std::vec<c_ctx> = {}; // C imports' per-use calls (cuse.volt)
+    c_ctx_at: std::map<u32, usize> = {}; // a macro's or a per-use function's decl -> its import's
     c_used: u32 = 0;              // C functions made for them
     c_anon: std::map<str, str> = {}; // an anonymous struct result's Volt struct per import, macro and fields (c_anon_result)
     cpp_dyn: std::map<str, u32> = {};

@@ -586,7 +586,7 @@ fn vm_build(chk: checker&, hdr: std::vec<str>&, dir: str, n: u64, triple: str?, 
     put(&cs, present_includes(llvm_runtime_c(chk, hdr, false).as_str()));
     put(&stds, chk.c_own_std());
     for (u) in 0..chk.c_units.len {
-        var text = copy *chk.c_unit_text.at(u);
+        var text = chk.c_kept_unit(@cast<u32>(u));
         if (chk.c_unit_weak.at(u).len() > 0) {
             text.append("\n__attribute__((constructor)) static void volt_c_check(void) {\n");
             text.append(chk.c_unit_weak.at(u).as_str());
