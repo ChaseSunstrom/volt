@@ -125,6 +125,7 @@ struct cpp_gen {
     pending: std::vec<std::string> = {};
     inst_src: std::string = {};   // the headers and clang's arguments, for the probes (once probe_head
     inst_files: std::string = {}; // the files they came to (read_files)
+    in_field: bool = false;       // a field's type is asked for: where it is counts, not what C++ calls it
     inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
     head_asked: bool = false;
     inst_opts: u32 = 260;         // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse
@@ -575,8 +576,10 @@ attach fn record_form(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
             count = @cast<u32>(tps.len);
         }
     }
-    if (tparams.len == 0 && this.templates.get(tq.as_str()) != null && !this.rest_defaults(t, count)) {
-        return null; // (an instance handle's: Volt's generic has no place for the argument)
+    // (an instance handle's: Volt's generic has no place for the argument, or gives C++ back another
+    // instance, box<signed char> for a box<char>)
+    if (tparams.len == 0 && this.templates.get(tq.as_str()) != null && (!this.rest_defaults(t, count) || (!this.in_field && !this.round_trips(ct, 0)))) {
+        return null;
     }
     var out = S(*base);
     out.push('<');
@@ -727,7 +730,7 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
             // template <class T, int Tag = 0>)
             val tps = this.template_params(this.named_decl(tc), false);
             if (tps) {
-                if (this.rest_defaults(ct, @cast<u32>(tps.len))) {
+                if (this.rest_defaults(ct, @cast<u32>(tps.len)) && this.round_trips(ct, 0)) {
                     return null;
                 }
             }
@@ -1293,7 +1296,7 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     var key = cpp_qual(tc);
     for (i) in 0..@cast<u32>(if (n > 0) n else 0) {
         val a = clang::clang_Type_getTemplateArgumentAsType(ct, i);
-        if (!round_trips(a, 0)) {
+        if (!this.round_trips(a, 0)) {
             return false;
         }
         key.push('|');
@@ -1328,18 +1331,21 @@ attach fn rest_defaults(this: cpp_gen&, t: clang::CXType, count: u32) -> bool {
         }
         said.append(type_spelling(clang::clang_getCanonicalType(clang::clang_Type_getTemplateArgumentAsType(ct, i))).as_str());
     }
-    val same = fmt2("__is_same({} >, {})", move said, type_spelling(ct));
-    val have = this.specials.get(same.as_str());
+    return this.clang_says(fmt2("__is_same({} >, {})", move said, type_spelling(ct)).as_str());
+}
+
+// what C++ condition cond is, with the import's headers read; asked of clang once
+attach fn clang_says(this: cpp_gen&, cond: str) -> bool {
+    val have = this.specials.get(cond);
     if (have) {
         return *have;
     }
-    val yes = this.clang_says(same.as_str());
-    this.specials.put(this.c.intern(copy same), yes);
+    val yes = this.ask_clang(cond);
+    this.specials.put(this.c.intern(S(cond)), yes);
     return yes;
 }
 
-// what C++ condition cond is, with the import's headers read
-attach fn clang_says(this: cpp_gen&, cond: str) -> bool {
+attach fn ask_clang(this: cpp_gen&, cond: str) -> bool {
     this.probe_head();
     var text = copy this.inst_src;
     text.append(CPP_PROBE_HEAD);
@@ -1398,19 +1404,26 @@ attach fn named_decl(this: cpp_gen&, tc: clang::CXCursor) -> clang::CXCursor {
 }
 
 // does C++ type t come back to C++ from its Volt type as itself: no plain char, wchar_t or charN_t in
-// it (Volt's i8 is C++'s signed char); a value argument (no type) does
-fn round_trips(t: clang::CXType, depth: u32) -> bool {
+// it (Volt's i8 is C++'s signed char), nor a long or long long that int64_t (a 32-bit long:
+// int32_t) isn't; a value argument (no type) does
+attach fn round_trips(this: cpp_gen&, t: clang::CXType, depth: u32) -> bool {
     val ct = clang::clang_getCanonicalType(t);
     val k = ct.kind;
     if (depth > 16 || k == clang::CXType_Char_S || k == clang::CXType_Char_U || k == clang::CXType_WChar || k == clang::CXType_Char16 || k == clang::CXType_Char32) {
         return false;
     }
+    if (k == clang::CXType_Long || k == clang::CXType_ULong) {
+        return this.clang_says(if (clang::clang_Type_getSizeOf(ct) == 8) "__is_same(int64_t, long)" else "__is_same(int32_t, long)");
+    }
+    if (k == clang::CXType_LongLong || k == clang::CXType_ULongLong) {
+        return this.clang_says("__is_same(int64_t, long long)");
+    }
     if (k == clang::CXType_Pointer || k == clang::CXType_LValueReference || k == clang::CXType_RValueReference) {
-        return round_trips(clang::clang_getPointeeType(ct), depth + 1);
+        return this.round_trips(clang::clang_getPointeeType(ct), depth + 1);
     }
     val n = clang::clang_Type_getNumTemplateArguments(ct);
     for (i) in 0..@cast<u32>(if (n > 0) n else 0) {
-        if (!round_trips(clang::clang_Type_getTemplateArgumentAsType(ct, i), depth + 1)) {
+        if (!this.round_trips(clang::clang_Type_getTemplateArgumentAsType(ct, i), depth + 1)) {
             return false;
         }
     }
@@ -5414,10 +5427,14 @@ attach fn pads(this: cpp_gen&, from: u64, to: u64, big: bool, n: u32&, align: u6
 attach fn field_type(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&) -> std::string? {
     val ct = clang::clang_getCanonicalType(t);
     if (ct.kind != clang::CXType_ConstantArray) {
-        if (this.handle_of(t) != null) {
-            return null;
+        val was = this.in_field;
+        this.in_field = true;
+        var v: std::string? = null;
+        if (this.handle_of(t) == null) {
+            v = this.vtype(t, tparams);
         }
-        return this.vtype(t, tparams);
+        this.in_field = was;
+        return v;
     }
     // (the element as written: a class template's T by its name)
     val et = clang::clang_getArrayElementType(if (t.kind == clang::CXType_ConstantArray) t else ct);
