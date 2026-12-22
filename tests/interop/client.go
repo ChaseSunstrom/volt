@@ -32,10 +32,10 @@ func main() {
 	if _, err := mathlib.MlSqrt(-1); errors.Is(err, mathlib.MathErrorNegative) {
 		fmt.Println("error negative")
 	}
-	none, _ := mathlib.MathlibMlWord(mathlib.MlWordNone)
-	huge, _ := mathlib.MathlibMlWord(mathlib.MlWordHUGE)
+	small, _ := mathlib.MathlibMlWord(mathlib.MlWordNone)
+	huge, _ := mathlib.MathlibMlWord(mathlib.MlWordHuge)
 	if _, err := mathlib.MathlibMlWord(mathlib.MlWordSelf); errors.Is(err, mathlib.MlOddClass) {
-		fmt.Println("word", int64(none), int64(huge), "class")
+		fmt.Println("word", int64(small), int64(huge), "class")
 	}
 	fmt.Println("greet", mathlib.MlGreet("volt"))
 	s, _ := mathlib.MlRepeat("ab", 2)

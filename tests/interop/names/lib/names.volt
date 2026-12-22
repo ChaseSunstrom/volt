@@ -4,6 +4,12 @@ use std::string;
 
 // types named like keywords
 public enum lambda: u8 { off, on }
+// (values that need all the tag's bits, and none that is 0)
+public enum level: i64 { low = -5, high = 9000000000 }
+public enum huge: u64 { one = 1, most = 18446744073709551615 }
+public enum least: i64 { min = -9223372036854775808, max = 9223372036854775807 }
+public enum small: i8 { below = -1, above }
+public enum mode: i32 { read, write }
 public struct event { at: i64; kind: lambda; }
 public struct range { lo: i32; hi: i32; }
 public struct record { name: str; id: u32; }
@@ -140,6 +146,15 @@ export fn names_fail(x: i32) -> Exception!i32 {
     }
     return x;
 }
+export fn names_level(x: level, m: mode) -> level {
+    if (m == mode::write) {
+        return level::high;
+    }
+    return x;
+}
+export fn names_small(x: small) -> small { return x; }
+export fn names_huge(x: huge?) -> huge? { return x; }
+export fn names_least(x: least) -> least { return x; }
 export fn names_say(x: str) -> std::string { return std::string::from(x); }
 export fn names_list(xs: i32[..]) -> std::vec<i32> {
     var v: std::vec<i32> = {};
