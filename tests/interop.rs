@@ -3249,6 +3249,43 @@ fn libraries_link_after_archives() {
     }
 }
 
+/// an import whose toolchain isn't there says which program that is and the variable that names
+/// another; and one with no directory of the user's to build in is refused, for /tmp is everyone's
+#[test]
+fn import_says_what_is_missing() {
+    let e = Env::new("import_missing");
+    let none = e.dir.join("none").join("tool");
+    let check = |file: &str, set: &dyn Fn(&mut Command)| {
+        std::fs::write(e.dir.join("main.volt"), format!("use {{ \"{file}\" }} as lib;\n\nfn main() -> void {{}}\n")).unwrap();
+        let mut c = Command::new(&e.voltc);
+        c.args(["check", "main.volt"]).current_dir(&e.dir).env("VOLT_STD", Path::new(ROOT).join("std")).env("BOLT", env!("CARGO_BIN_EXE_bolt")).env("VOLT_CACHE", e.dir.join("cache"));
+        set(&mut c);
+        let o = c.output().unwrap();
+        assert!(!o.status.success(), "use {file} without its toolchain");
+        String::from_utf8_lossy(&o.stderr).to_string()
+    };
+    for (lang, var, file, text) in [
+        ("rust", "CARGO", "lib.rs", "pub fn one() -> i32 { 1 }\n"),
+        ("zig", "ZIG", "lib.zig", "pub fn one() i32 { return 1; }\n"),
+        ("go", "GO", "lib.go", "package lib\n\nfunc One() int { return 1 }\n"),
+        ("dotnet", "DOTNET", "Lib.cs", "public static class Lib { public static int One() => 1; }\n"),
+        ("python", "PYTHON", "lib.py", "def one() -> int:\n    return 1\n"),
+        ("js", "NODE", "lib.ts", "export function one(): number { return 1; }\n"),
+        ("kotlin", "KOTLINC_NATIVE", "lib.kt", "fun one(): Int = 1\n"),
+        ("swift", "SWIFTC", "lib.swift", "public func one() -> Int { 1 }\n"),
+    ] {
+        std::fs::write(e.dir.join(file), text).unwrap();
+        let err = check(file, &|c| _ = c.env(var, &none));
+        assert!(err.contains(&format!("use {lang}: ")) && err.contains(&none.display().to_string()) && err.contains(&format!("${var}")), "use {lang} without {var}: {err}");
+    }
+    let err = check("lib.zig", &|c| {
+        for var in ["VOLT_CACHE", "XDG_CACHE_HOME", "HOME", "LOCALAPPDATA"] {
+            c.env_remove(var);
+        }
+    });
+    assert!(err.contains("there's no $HOME to keep what it builds in: set $VOLT_CACHE"), "no directory to build in: {err}");
+}
+
 /// tests/interop/inventory/LANG: a small library of the everyday kind in one of the languages `use`
 /// imports, with what Volt can't take as it is: names that are its keywords or not ASCII (or the
 /// language's own quoted ones), two types of one name in two modules, text past ASCII and with a NUL
