@@ -10,8 +10,8 @@ public attach fn hash(this: str&) -> u64 {
     return h;
 }
 
-// integers of any width, bools and pointers (the address): their bits spread by map_mix. Tuples and
-// fixed arrays: their elements' hashes, combined
+// integers of any width, bools, pointers (the address) and enums whose variants hold nothing: their
+// bits spread by map_mix. Tuples and fixed arrays: their elements' hashes, combined
 <K: type>
 public attach fn hash(this: K&) -> u64 {
     comptime match (@typeinfo(K).kind) {
@@ -38,6 +38,17 @@ public attach fn hash(this: K&) -> u64 {
                 h = (h ^ (&(*this)[i]).hash()) *% 1099511628211;
             }
             return h;
+        },
+        .ENUM(e) => {
+            comptime for (v) in e.1 {
+                comptime if (v.payload != null) {
+                    @compile_error(@typeinfo(K).short_name + " has no hash: its variants hold values, so put @derive(eq, hash) on it, or attach hash(this: " + @typeinfo(K).short_name + "&) -> u64 and eq");
+                }
+            }
+            return std::map_mix(@cast<u64>(@discriminant(this)));
+        },
+        .FLOAT(b) => {
+            @compile_error(@typeinfo(K).short_name + " has no hash: 0.0 == -0.0 though their bits differ, and a NaN equals nothing, itself included, so it can't be found again; hash an integer made from it (its bits, or it rounded)");
         },
         default => {
             @compile_error(@typeinfo(K).short_name + " has no hash: attach hash(this: " + @typeinfo(K).short_name + "&) -> u64 (and eq), or put @derive(eq, hash) on it");
