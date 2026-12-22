@@ -274,44 +274,63 @@ public struct entry {
     value: V&;
 }
 
-// walks a map's entries in no particular order; changing the map while walking isn't allowed
+// walks a map's entries in no particular order; changing the map while walking isn't allowed.
+// It goes over the slots 64 at a time, and from one 64 to one far away (map_stride): slot by slot, the
+// keys would come in the order of their hashes, and another map filled from them (with fewer slots, or
+// with keys of its own) would get them all in one stretch, which every put then walks to its end
 <K: type, V: type>
 public struct map_iter {
     slots: std::map_slot<K, V>*;
     state: u8*;
     cap: usize;
     i: usize = 0; // the next slot to look at
+    end: usize;   // the end of the 64 it's in
+    left: usize;  // the 64s to look at after this one
 }
+
+// from one 64 slots to the next 64 to look at, going around at the end. An odd number of 64s, so every
+// 64 has its turn before one comes again; and this one because the 64s looked at so far lie evenly
+// over the slots of a map of any size: for each k, its low k bits are a fraction of 2^k that no fraction
+// with a small denominator is close to
+val map_stride: u64 = 2490266779 * 64;
 
 // for (e) in m.iter(): each entry, with e.value a reference into the map
 <K: type, V: type, A: std::mem::allocator>
 public attach fn iter(this: std::map<K, V, A>&) -> std::map_iter<K, V> {
-    return { slots: this.slots, state: this.state, cap: this.cap };
+    if (this.cap <= 64) {
+        return { slots: this.slots, state: this.state, cap: this.cap, end: this.cap, left: 0 };
+    }
+    return { slots: this.slots, state: this.state, cap: this.cap, end: 64, left: this.cap / 64 - 1 };
 }
 
 // the next full slot's entry
 <K: type, V: type>
 public attach fn next(this: std::map_iter<K, V>&) -> std::entry<K, V>? {
-    while (this.i < this.cap) {
-        val i = this.i;
-        this.i += 1;
-        if (@slice(this.state, this.cap)[i] != 0) {
-            val at = &(@slice(this.slots, this.cap)[i]);
-            return { key: &at.key, value: &at.value };
+    loop {
+        while (this.i < this.end) {
+            val i = this.i;
+            this.i += 1;
+            if (@slice(this.state, this.cap)[i] != 0) {
+                val at = &(@slice(this.slots, this.cap)[i]);
+                return { key: &at.key, value: &at.value };
+            }
         }
+        if (this.left == 0) {
+            return null;
+        }
+        this.left -= 1;
+        this.i = ((this.end - 64) +% @cast<usize>(std::map_stride)) & (this.cap - 1);
+        this.end = this.i + 64;
     }
-    return null;
 }
 
 // a deep copy: a new map holding a copy of every key and value
 <K: type, V: type, A: std::mem::allocator>
 public attach fn copy(this: std::map<K, V, A>&) -> std::map<K, V, A> {
     var out: std::map<K, V, A> = { allocator: copy this.allocator };
-    for (i) in 0..this.cap {
-        if (@slice(this.state, this.cap)[i] != 0) {
-            val at = &(@slice(this.slots, this.cap)[i]);
-            out.put(copy at.key, copy at.value);
-        }
+    out.reserve(this.len) catch @panic("out of memory");
+    for (e) in this.iter() {
+        out.put(copy *e.key, copy *e.value);
     }
     return out;
 }
