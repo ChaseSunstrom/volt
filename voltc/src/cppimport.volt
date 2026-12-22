@@ -187,6 +187,9 @@ struct cpp_gen {
     // a foreign template's instance by its leading arguments (map<int, int>) -> the whole type a
     // header wrote that way (its defaults filled in): what Volt's name for it stands for
     defaulted: std::map<str, str> = {};
+    // a template's first parameter with a default, by USR, when finding it took a look at every
+    // declaration of it (first_default)
+    late_defaults: std::map<str, usize?> = {};
     // what clang says of each class (C++ qualified names): one that isn't trivially copyable Volt
     // holds by handle
     traits: std::map<str, cpp_traits> = {};
@@ -549,7 +552,7 @@ attach fn record_form(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
     // (tcur is this parse's: cursors may hold an earlier one's)
     var count = @cast<u32>(n);
     if (this.cursors.get(tq.as_str()) != null) {
-        val tps = template_params(defaults_decl(primary_of(tcur)), false) ?? return null;
+        val tps = this.template_params(this.named_decl(primary_of(tcur)), false) ?? return null;
         if (@cast<u32>(tps.len) < count) {
             count = @cast<u32>(tps.len);
         }
@@ -698,7 +701,7 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
         // is for its own reason (a type of no form). One with a value parameter (fixed<int, 3>) is:
         // record_form spells type arguments only
         val tc = clang::clang_getSpecializedCursorTemplate(decl);
-        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null && template_params(defaults_decl(tc), false) != null) {
+        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null && this.template_params(this.named_decl(tc), false) != null) {
             return null;
         }
     }
@@ -1251,7 +1254,7 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     }
     // the arguments Volt passes (the defaulted rest are C++'s; tc is this parse's, cursors may have
     // an earlier one's)
-    val tps = template_params(defaults_decl(tc), false) ?? return false;
+    val tps = this.template_params(this.named_decl(tc), false) ?? return false;
     var n = clang::clang_Type_getNumTemplateArguments(ct);
     if (@cast<i32>(tps.len) < n) {
         n = @cast<i32>(tps.len);
@@ -1278,6 +1281,16 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     return *known == full.as_str();
 }
 
+// t, a type as a call has it (box<double>), says what the arguments it leaves out are, when it's an
+// instance of a template held by handle: the canonical type (box<double, plain<double>>) is then
+// that template's, though no header wrote the instance (foreign_instance)
+attach fn note_defaults(this: cpp_gen&, t: clang::CXType) -> void {
+    val tc = clang::clang_getSpecializedCursorTemplate(clang::clang_getTypeDeclaration(clang::clang_getCanonicalType(t)));
+    if (clang::clang_Cursor_isNull(tc) == 0 && this.tmpl_handles.get(cpp_qual(tc).as_str()) != null) {
+        val known = this.foreign_instance(t);
+    }
+}
+
 // what reference or pointer t refers to, as written (through a typedef of one: as clang has it)
 fn pointee(t: clang::CXType) -> clang::CXType {
     if (t.kind == clang::CXType_LValueReference || t.kind == clang::CXType_RValueReference || t.kind == clang::CXType_Pointer) {
@@ -1286,32 +1299,16 @@ fn pointee(t: clang::CXType) -> clang::CXType {
     return clang::clang_getPointeeType(clang::clang_getCanonicalType(t));
 }
 
-// class template tc's declaration that has the defaults (a redeclaration doesn't repeat them): the
-// fewest parameters Volt passes
-fn defaults_decl(tc: clang::CXCursor) -> clang::CXCursor {
-    // a declaration whose parameters have no names (a forward declaration, template <class, class>
-    // class vector;) can't be read: the definition says the same with its names
-    var dc = tc;
-    var have = false;
-    var n: usize = 0;
-    val own = template_params(tc, false);
-    if (own) {
-        have = true;
-        n = own.len;
-    }
-    val others: clang::CXCursor[2] = { clang::clang_getCanonicalCursor(tc), clang::clang_getCursorDefinition(tc) };
-    for (o) in others {
-        if (clang::clang_Cursor_isNull(o) != 0) {
-            continue;
-        }
-        val ot = template_params(o, false) ?? continue;
-        if (!have || ot.len < n) {
-            have = true;
-            n = ot.len;
-            dc = o;
+// class template tc's declaration to read its parameters from: one that names them (a forward
+// declaration, template <class, class> class vector;, may not)
+attach fn named_decl(this: cpp_gen&, tc: clang::CXCursor) -> clang::CXCursor {
+    val all: clang::CXCursor[3] = { tc, clang::clang_getCanonicalCursor(tc), clang::clang_getCursorDefinition(tc) };
+    for (d) in all {
+        if (clang::clang_Cursor_isNull(d) == 0 && this.template_params(d, false) != null) {
+            return d;
         }
     }
-    return dc;
+    return tc;
 }
 
 // does C++ type t come back to C++ from its Volt type as itself: no plain char, wchar_t or charN_t in
@@ -1346,8 +1343,8 @@ attach fn foreign_template(this: cpp_gen&, tc: clang::CXCursor) -> bool {
     if (!this.instancing || clang::clang_getCursorKind(tc) != clang::CXCursor_ClassTemplate || this.templates.get(q.as_str()) != null || this.own_type(tc)) {
         return false;
     }
-    val dc = defaults_decl(tc);
-    val tps = template_params(dc, false) ?? return false;
+    val dc = this.named_decl(tc);
+    val tps = this.template_params(dc, false) ?? return false;
     if (tps.len == 0) {
         return false;
     }
@@ -1449,7 +1446,7 @@ attach fn special_twin(this: cpp_gen&, c: clang::CXCursor) -> void {
 // methods too, with `fields`)
 attach fn handle_struct(this: cpp_gen&, c: clang::CXCursor, path: str, fields: bool) -> void {
     val q = cpp_qual(c);
-    val tps = template_params(c, true) ?? return;
+    val tps = this.template_params(c, true) ?? return;
     val names = pnames(&tps);
     val vn = last_part(path, "");
     val gen = generics_text(&tps);
@@ -4843,52 +4840,123 @@ fn tp_holes(spelling: str, tp: std::vec<str>&) -> std::string {
     return out;
 }
 
-// a template's parameters, the ones Volt passes: up to the first with a default, which C++ fills
-// in (typename = std::enable_if_t<...>); none when one Volt can't pass comes first (a template
-// parameter, an unnamed one without a default, a value one unless `values`). With `values` (a class
-// template's: function templates stay per use) a value parameter is its name and Volt type,
-// "N: i32", as generics_text writes it (pnames has the names)
-fn template_params(c: clang::CXCursor, values: bool) -> std::vec<std::string>? {
-    var out: std::vec<std::string> = {};
-    // the defaults can be on another declaration of it (libc++ puts std::map's on a forward
-    // declaration): the first one's parameters, by position
-    var first: std::vec<clang::CXCursor> = {};
-    val canon = clang::clang_getCanonicalCursor(c);
-    if (clang::clang_equalCursors(canon, c) == 0) {
-        for (ch&) in children(canon).items() {
-            if (clang::clang_getCursorKind(*ch) == clang::CXCursor_TemplateTypeParameter) {
-                put(&first, *ch);
-            }
-        }
-    }
+// the place of the first parameter with a default on this declaration of a template
+fn default_here(c: clang::CXCursor) -> usize? {
     var at: usize = 0;
     for (ch&) in children(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (k == clang::CXCursor_TemplateTypeParameter) {
             // a default shows up as what's under the parameter
-            val i = at;
-            at += 1;
-            if (children(*ch).len > 0 || (i < first.len && children(*first.at(i)).len > 0)) {
-                break;
+            if (children(*ch).len > 0) {
+                return at;
             }
-            val name = cursor_name(*ch);
-            if (name.len() == 0) {
-                return null;
-            }
-            put(&out, move name);
         } else if (k == clang::CXCursor_NonTypeTemplateParameter || k == clang::CXCursor_TemplateTemplateParameter) {
             // a default is an expression (or a template's name) under it; its own type's parts
             // (int (*F)(int)'s parameter) and parameters aren't
             for (d&) in children(*ch).items() {
                 val dk = clang::clang_getCursorKind(*d);
                 if (clang::clang_isExpression(dk) != 0 || dk == clang::CXCursor_TemplateRef) {
-                    return out;
+                    return at;
                 }
             }
+        } else {
+            continue;
+        }
+        at += 1;
+    }
+    return null;
+}
+
+// ...and on the other declarations of the template canon first declares, among the children of
+// scope: the namespaces in path (innermost first, `depth` of them still to go into) hold them
+fn default_among(scope: clang::CXCursor, canon: clang::CXCursor, path: std::vec<clang::CXCursor>&, depth: usize) -> usize? {
+    var least: usize? = null;
+    for (ch&) in children(scope).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        var got: usize? = null;
+        if (k == clang::CXCursor_LinkageSpec) {
+            got = default_among(*ch, canon, path, depth);
+        } else if (depth > 0) {
+            if (k == clang::CXCursor_Namespace && clang::clang_equalCursors(clang::clang_getCanonicalCursor(*ch), *path.at(depth - 1)) != 0) {
+                got = default_among(*ch, canon, path, depth - 1);
+            }
+        } else if (k == clang::clang_getCursorKind(canon) && clang::clang_equalCursors(clang::clang_getCanonicalCursor(*ch), canon) != 0) {
+            got = default_here(*ch);
+        }
+        val g = got ?? continue;
+        val l = least ?? g;
+        least = if (g < l) g else l;
+    }
+    return least;
+}
+
+// the place of template c's first parameter with a default, which any of its declarations can have:
+// libc++ puts std::map's on a forward declaration, and std::vector's (19) between a first
+// declaration without it, a friend, and the definition
+attach fn first_default(this: cpp_gen&, c: clang::CXCursor) -> usize? {
+    val canon = clang::clang_getCanonicalCursor(c);
+    val def = clang::clang_getCursorDefinition(c);
+    val here = default_here(c);
+    if (here) {
+        return here;
+    }
+    if (clang::clang_equalCursors(canon, c) == 0) {
+        val first = default_here(canon);
+        if (first) {
+            return first;
+        }
+    }
+    // (a template declared once, or a member of a class, has no others to look through)
+    if (clang::clang_Cursor_isNull(def) != 0 || clang::clang_equalCursors(canon, def) != 0) {
+        return null;
+    }
+    val usr = cx_str(clang::clang_getCursorUSR(c));
+    val known = this.late_defaults.get(usr.as_str());
+    if (known) {
+        return *known;
+    }
+    var found = default_here(def);
+    var path: std::vec<clang::CXCursor> = {};
+    var p = clang::clang_getCursorSemanticParent(canon);
+    while (clang::clang_getCursorKind(p) == clang::CXCursor_Namespace) {
+        put(&path, clang::clang_getCanonicalCursor(p));
+        p = clang::clang_getCursorSemanticParent(p);
+    }
+    if (found == null && clang::clang_getCursorKind(p) == clang::CXCursor_TranslationUnit) {
+        found = default_among(p, canon, &path, path.len);
+    }
+    this.late_defaults.put(this.c.intern(move usr), found);
+    return found;
+}
+
+// a template's parameters, the ones Volt passes: up to the first with a default, which C++ fills
+// in (typename = std::enable_if_t<...>); none when one Volt can't pass comes first (a template
+// parameter, an unnamed one without a default, a value one unless `values`). With `values` (a class
+// template's: function templates stay per use) a value parameter is its name and Volt type,
+// "N: i32", as generics_text writes it (pnames has the names)
+attach fn template_params(this: cpp_gen&, c: clang::CXCursor, values: bool) -> std::vec<std::string>? {
+    var out: std::vec<std::string> = {};
+    val stop = this.first_default(c);
+    for (ch&) in children(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k != clang::CXCursor_TemplateTypeParameter && k != clang::CXCursor_NonTypeTemplateParameter && k != clang::CXCursor_TemplateTemplateParameter) {
+            continue;
+        }
+        if (stop) {
+            if (stop == out.len) {
+                break;
+            }
+        }
+        val name = cursor_name(*ch);
+        if (k == clang::CXCursor_TemplateTypeParameter) {
+            if (name.len() == 0) {
+                return null;
+            }
+            put(&out, move name);
+        } else {
             if (!values || k != clang::CXCursor_NonTypeTemplateParameter) {
                 return null;
             }
-            val name = cursor_name(*ch);
             val vt = value_param_type(clang::clang_getCursorType(*ch)) ?? return null;
             if (name.len() == 0) {
                 return null;
@@ -5746,7 +5814,7 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
             if (clang::clang_getTemplateCursorKind(*ch) != clang::CXCursor_CXXMethod) {
                 continue;
             }
-            val got = template_params(*ch, false);
+            val got = this.template_params(*ch, false);
             if (got == null || constrained(*ch) || gen.len > 0) {
                 // the Volt name as for any method (operators by their op_ names)
                 val cn = cursor_name(*ch);
@@ -5874,7 +5942,7 @@ attach fn template_ok(this: cpp_gen&, c: clang::CXCursor) -> bool {
     if (clang::clang_isCursorDefinition(c) == 0) {
         return false; // a primary declared only (scan): held by handle
     }
-    val tps = template_params(c, true) ?? return false;
+    val tps = this.template_params(c, true) ?? return false;
     val names = pnames(&tps);
     val tp = str_views(&names);
     for (ch&) in children(c).items() {
@@ -6005,7 +6073,7 @@ attach fn prune(this: cpp_gen&) -> void {
                 this.templates.remove(*q);
                 continue;
             }
-            val tps = template_params(c, true);
+            val tps = this.template_params(c, true);
             val path = *(this.templates.get(*q) ?? continue);
             val vn = last_part(path, "");
             val special = vn.as_str() == "unique_ptr" || vn.as_str() == "shared_ptr" || vn.as_str() == "function";
@@ -7465,7 +7533,7 @@ attach fn scan(this: cpp_gen&, c: clang::CXCursor, vpath: str) -> void {
             this.templates.put(q, this.c.intern(move p));
             this.cursors.put(q, *ch);
             this.note_enum_params(*ch, q);
-        } else if (k == clang::CXCursor_ClassTemplate && clang::clang_Cursor_isNull(clang::clang_getCursorDefinition(*ch)) != 0 && template_params(*ch, false) == null && template_params(*ch, true) != null) {
+        } else if (k == clang::CXCursor_ClassTemplate && clang::clang_Cursor_isNull(clang::clang_getCursorDefinition(*ch)) != 0 && this.template_params(*ch, false) == null && this.template_params(*ch, true) != null) {
             // a primary with a value parameter that's only declared (glm's vec<L, T, Q>: each
             // partial specialization is a definition): held by handle, members per use (prune).
             // Each scan puts its cursor again: the scan after the probe's reparse must replace
@@ -7536,7 +7604,7 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
         } else if (k == clang::CXCursor_ClassTemplate && clang::clang_isCursorDefinition(*ch) != 0 && this.templates.get(cpp_qual(*ch).as_str()) != null) {
             // one whose parameters all have defaults has nothing for Volt's generics (and one
             // prune left out isn't declared)
-            val tps = template_params(*ch, true);
+            val tps = this.template_params(*ch, true);
             var n: usize = 0;
             if (tps) {
                 n = tps.len;
@@ -7557,7 +7625,7 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
                 val none: std::vec<std::string> = {};
                 this.free_fn(*ch, &none);
             } else {
-                val tps = template_params(*ch, false);
+                val tps = this.template_params(*ch, false);
                 var typed = false;
                 if (tps) {
                     if (!constrained(*ch)) {
@@ -9273,6 +9341,11 @@ attach fn cpp_instance_as(this: checker&, k: usize, expr: str, types: std::vec<u
     }
     g.instancing = true;
     g.inst_any = true;
+    g.note_defaults(clang::clang_getCursorResultType(fc));
+    val taken = params_of(fc);
+    for (c&) in taken.items() {
+        g.note_defaults(clang::clang_getNonReferenceType(clang::clang_getCursorType(*c)));
+    }
     val r = g.result(rt, &none);
     g.unnamed_as = {};
     var why: std::string? = null;
