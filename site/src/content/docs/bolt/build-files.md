@@ -42,15 +42,12 @@ A library that's installed on the system is linked by name instead, with `bolt::
 
 ```volt bolt
 fn main() -> void {
-    val inc = std::fmt::format("-I{}/vendor/include", std::process::cwd());
-    bolt::cc_arg(inc.as_str());
+    bolt::cc_arg("-Ivendor/include");   // relative to the package, wherever bolt is run
 }
 ```
 
-(`cc_arg`'s text goes to the C compiler as it is, and bolt runs that from wherever you started it, so
-a directory in a `-I` or `-L` is given in full; a build file runs in its package's directory, which
-is what `cwd()` gives.) A library with a tool that knows its flags, such as `pkg-config`, is asked with
-`std::process::capture`: [interop/lua](https://github.com/ChaseSunstrom/volt/blob/main/interop/lua/build.volt)
+When a tool knows a library's flags, as `pkg-config` does, the build file can ask it with
+`std::process::capture`, as [interop/lua](https://github.com/ChaseSunstrom/volt/blob/main/interop/lua/build.volt)
 does.
 
 What a dependency's build file adds counts too, like a Cargo build script's link lines: its
@@ -107,7 +104,7 @@ builds every executable. `bolt build` with no step runs none of them, but does b
 | --- | --- |
 | `bolt::c_source(path)` | a C file compiled into every executable |
 | `bolt::link_c(name)` | link a C library (`-lNAME`) into every executable |
-| `bolt::cc_arg(arg)` | one more C compiler argument for every executable (`-I`, `-L`, `-D`, a library), passed as it is |
+| `bolt::cc_arg(arg)` | one more C compiler argument for every executable (`-I`, `-L`, `-D`, a library) |
 | `bolt::source(path)` | one more `.volt` file in every executable |
 | `bolt::exe(name, paths...)` | another executable, from `.volt` files and directories: `bolt build` builds it, `bolt run --bin NAME` runs it |
 | `bolt::option(name, fallback) -> str` | a `-Dname=value` from the command line, or the fallback |

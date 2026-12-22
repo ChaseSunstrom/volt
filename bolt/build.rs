@@ -1353,6 +1353,17 @@ pub enum Action {
     Run(String, Vec<String>),
 }
 
+/// a C compiler argument a build file gave after `before`, its path the package's when it's a relative
+/// one: a directory joined to its flag (-Iinclude) or after it (-isystem, then include), or a file
+/// (a library, say)
+fn package_path(arg: &str, before: &str, dir: &Path) -> String {
+    const DIRS: [&str; 6] = ["-iquote", "-isystem", "-idirafter", "-I", "-L", "-F"];
+    let (flag, path) = DIRS.iter().find_map(|f| Some((*f, arg.strip_prefix(f)?))).unwrap_or(("", arg));
+    // (-I=x and -I$SYSROOT/x are under the compiler's sysroot)
+    let relative = if flag.is_empty() { DIRS.contains(&before) || dir.join(path).is_file() } else { !path.is_empty() && !path.starts_with(['=', '$']) };
+    if relative { format!("{flag}{}", dir.join(path).display()) } else { arg.to_string() }
+}
+
 /// a named step from the build files: its actions, and the steps that run first
 #[derive(Default, Clone)]
 pub struct Step {
@@ -1404,7 +1415,7 @@ impl Plan {
             }
             "cc_arg" => {
                 need(1)?;
-                self.cc.push(args[0].to_string());
+                self.cc.push(package_path(args[0], self.cc.last().map_or("", |a| a), dir));
             }
             "step" => {
                 need(1)?;
@@ -1435,4 +1446,28 @@ impl Plan {
 /// whether a test executable's counts say something failed
 fn failed_any(counts: Option<(usize, usize)>) -> bool {
     counts.is_some_and(|(_, f)| f > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_paths() {
+        let dir = std::env::temp_dir().join(format!("bolt-package-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libz.a"), "").unwrap();
+        let full = |p: &str| dir.join(p).display().to_string();
+        let of = |arg: &str, before: &str| package_path(arg, before, &dir);
+        assert_eq!(of("-Iinclude", ""), format!("-I{}", full("include")));
+        assert_eq!(of("-isysteminclude", ""), format!("-isystem{}", full("include")));
+        assert_eq!(of("vendor", "-L"), full("vendor"));
+        assert_eq!(of("libz.a", "-O2"), full("libz.a"));
+        // an absolute path, the sysroot's, and what names no path stay as they are
+        let absolute = format!("-L{}", full("vendor"));
+        for arg in [absolute.as_str(), "-I=/usr/include/x", "-I$SYSROOT/x", "-I", "-DX=libz.a", "-lz", "-O2", "Cocoa"] {
+            assert_eq!(of(arg, "-framework"), arg);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
