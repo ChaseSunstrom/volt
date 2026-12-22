@@ -1975,6 +1975,14 @@ attach fn convert(this: lg&, v: llvm::LLVMOpaqueValue*, from: u32, to: u32) -> l
         if (this.int_signed(from)) {
             return llvm::LLVMBuildSIToFP(this.b, v, tl, "");
         }
+        if (tk == llvm::LLVMFP128TypeKind && llvm::LLVMGetIntTypeWidth(fl) == 128 && (this.c.opts.target ?? "") == "riscv32-none") {
+            // LLVM 23 has no call for a u128 to an f128 on 32-bit RISC-V, and its own code takes the top
+            // bit for a sign: high * 2^64 + low, both exact, so only the sum rounds
+            val high = llvm::LLVMBuildTrunc(this.b, llvm::LLVMBuildLShr(this.b, v, llvm::LLVMConstInt(fl, 64, 0), ""), this.i64t(), "");
+            val low = llvm::LLVMBuildTrunc(this.b, v, this.i64t(), "");
+            val up = llvm::LLVMBuildFMul(this.b, llvm::LLVMBuildUIToFP(this.b, high, tl, ""), llvm::LLVMConstReal(tl, 18446744073709551616.0), "");
+            return llvm::LLVMBuildFAdd(this.b, up, llvm::LLVMBuildUIToFP(this.b, low, tl, ""), "");
+        }
         return llvm::LLVMBuildUIToFP(this.b, v, tl, "");
     }
     if (this.is_fp(fk) && tk == llvm::LLVMIntegerTypeKind) {
