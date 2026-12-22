@@ -348,6 +348,8 @@ attach fn whole_covered(this: checker&, t: u32, cov: coverage&, span: span) -> c
         val co = cov.open;
         if (co) {
             upto = co;
+        } else if (cov.lens.len == 0) {
+            return fail(span, fmt("match on {} needs a default arm", this.ty_name(t))); // ("a", "b": no length whole)
         } else {
             for (x&) in cov.lens.items() {
                 if (*x + 1 > upto) {
