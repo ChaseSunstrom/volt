@@ -1,0 +1,57 @@
+error: struct 'direct' contains itself
+  ┌─ tests/diag/holds_itself.volt:6:11
+  │
+6 │     next: direct;
+  │           ^^^^^^
+  │
+  = help: a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between
+
+error: struct 'maybe' contains itself
+   ┌─ tests/diag/holds_itself.volt:10:11
+   │
+10 │     next: maybe?;
+   │           ^^^^^^
+   │
+   = help: a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between
+
+error: struct 'left' contains itself
+   ┌─ tests/diag/holds_itself.volt:18:8
+   │
+18 │     l: (i32, left);
+   │        ^^^^^^^^^^^
+   │
+   = help: a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between
+
+error: struct 'through' contains itself
+   ┌─ tests/diag/holds_itself.volt:22:8
+   │
+22 │     e: arm;
+   │        ^^^
+   │
+   = help: a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between
+
+error: enum 'tree' contains itself
+   ┌─ tests/diag/holds_itself.volt:30:6
+   │
+30 │ enum tree {
+   │      ^^^^
+   │
+   = help: a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between
+
+error: struct 'growing' contains itself
+   ┌─ tests/diag/holds_itself.volt:36:11
+   │
+36 │     next: growing<T*>?;
+   │           ^^^^^^^^^^^^
+   │
+   = help: a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between
+
+error: enum 'growing_too' contains itself
+   ┌─ tests/diag/holds_itself.volt:39:16
+   │
+39 │ <T: type> enum growing_too {
+   │                ^^^^^^^^^^^
+   │
+   = help: a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between
+
+error: aborting due to 7 errors

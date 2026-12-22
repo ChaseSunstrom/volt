@@ -1,0 +1,15 @@
+error: unknown type 'int'
+  ┌─ tests/diag/field_type_unknown.volt:4:14
+  │
+4 │     balance: int;
+  │              ^^^
+  │
+  = help: Volt's is i32
+
+error: unknown type 'radius'
+  ┌─ tests/diag/field_type_unknown.volt:8:13
+  │
+8 │     CIRCLE: radius,
+  │             ^^^^^^
+
+error: aborting due to 2 errors

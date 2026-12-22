@@ -611,7 +611,6 @@ fn unwrap_binds(binds: std::vec<gval?>&) -> std::vec<gval> {
     return out;
 }
 
-// a struct instance's fields, resolved on first use; fails if the struct contains itself by value
 // whether a value of t is zero bytes (an empty struct, like the default allocator)
 attach fn takes_no_space(this: checker&, t: u32, span: span) -> compile_error!bool {
     var parts: std::vec<u32> = {};
@@ -656,15 +655,49 @@ attach fn niche(this: checker&, t: u32) -> bool {
     return this.t.is_niche(t) || this.niche_field(t) != null;
 }
 
+// how many structs and enums deep a type may hold others by value. A generic one that holds itself
+// with other arguments (struct s { x: s<T*>; }) is a new type each time, with no end
+val MAX_HELD: usize = 200;
+
+// a struct instance's fields, resolved on first use; fails if the struct holds itself by value. A
+// failure is the same each time it's asked for, whichever use asks first
 attach fn struct_fields(this: checker&, sid: u32, span: span) -> compile_error!(std::vec<field_info>&) {
+    return this.struct_fields_in(sid, span, 0);
+}
+
+fn holds_itself(what: str, name: str, at: span) -> compile_error {
+    return with_help(fail(at, fmt2("{} '{}' contains itself", S(what), S(name))), S("a value can't hold itself by value: put a std::box<T>, a reference or a pointer in between"));
+}
+
+// a type's name without its arguments, which grew all the way to MAX_HELD
+fn before_args(name: str) -> str {
+    return name[0..(name.find("<") ?? name.len)];
+}
+
+// struct_fields, for a struct held by `held` others
+attach fn struct_fields_in(this: checker&, sid: u32, span: span, held: usize) -> compile_error!(std::vec<field_info>&) {
     val info = this.si(sid);
     if (info.has_fields) {
         return &info.fields;
     }
     if (info.resolving) {
-        return fail(span, fmt("struct '{}' contains itself (use a reference or box)", S(info.name)));
+        return holds_itself("struct", info.name, span);
+    }
+    if (held > MAX_HELD) {
+        return holds_itself("struct", before_args(info.name), span);
     }
     info.resolving = true;
+    this.resolve_fields(sid, held) catch |e| {
+        this.si(sid).has_fields = false;
+        this.si(sid).resolving = false;
+        return e;
+    };
+    this.si(sid).resolving = false;
+    return &this.si(sid).fields;
+}
+
+attach fn resolve_fields(this: checker&, sid: u32, held: usize) -> compile_error!void {
+    val info = this.si(sid);
     val decl = info.decl;
     val env = info.env;
     var out: std::vec<field_info> = {};
@@ -684,11 +717,74 @@ attach fn struct_fields(this: checker&, sid: u32, span: span) -> compile_error!(
     val again = this.si(sid);
     again.fields = move out;
     again.has_fields = true;
-    again.resolving = false;
-    if (again.align > 0) {
+    match (this.item_of(decl).kind) {
+        .STRUCT(s) => {
+            for (i) in 0..s.fields.len {
+                var enums: std::map<u32, bool> = {};
+                try this.sized(this.si(sid).fields.at(i).ty, s.fields.at(i).ty.span, held + 1, &enums);
+            }
+        },
+        default => {},
+    }
+    if (this.si(sid).align > 0) {
         try this.check_align(sid);
     }
-    return &this.si(sid).fields;
+    return;
+}
+
+// fails if a value of t (written at `at`) holds, by value, a struct whose fields are being resolved or
+// an enum it's inside of: one with itself inside has no size. enums are the ones met so far: true while
+// inside it, false once it's through
+attach fn sized(this: checker&, t: u32, at: span, held: usize, enums: std::map<u32, bool>&) -> compile_error!void {
+    match (*this.t.get(t)) {
+        .OPT(x) => { return this.sized(x, at, held, enums); },
+        .ERR_UNION(e, x) => { return this.sized(x, at, held, enums); },
+        .ARRAY(x, n) => { return this.sized(x, at, held, enums); },
+        .TUPLE(ts, names) => {
+            val parts = copy ts;
+            for (x) in parts.items() {
+                try this.sized(x, at, held, enums);
+            }
+        },
+        .STRUCT(s) => {
+            // (resolved and not being resolved: it was checked then)
+            if (this.si(s).has_fields && this.si(s).resolving) {
+                return holds_itself("struct", this.si(s).name, at);
+            }
+            try this.struct_fields_in(s, at, held);
+        },
+        .ENUM(e) => {
+            if (held > MAX_HELD) {
+                return holds_itself("enum", before_args(this.ei(e).name), at);
+            }
+            val met = enums.get(e);
+            if (met) {
+                if (*met) {
+                    return holds_itself("enum", this.ei(e).name, at);
+                }
+                return;
+            }
+            enums.put(e, true);
+            try this.sized_payloads(e, at, held, enums);
+            enums.put(e, false);
+        },
+        default => {},
+    }
+}
+
+// sized, for what enum e's variants hold. If it fails, e's payloads are asked for anew by its next use,
+// which then fails too
+attach fn sized_payloads(this: checker&, e: u32, at: span, held: usize, enums: std::map<u32, bool>&) -> compile_error!void {
+    val payloads = copy *(try this.payload_types(e, at));
+    for (x) in payloads.items() {
+        if (x) {
+            this.sized(x, at, held + 1, enums) catch |err| {
+                this.ei(e).payloads = {};
+                this.ei(e).has_payloads = false;
+                return err;
+            };
+        }
+    }
 }
 
 // @align(n) on struct sid can't be below what its fields need: C would ignore it, and the layout
@@ -1272,11 +1368,17 @@ attach fn holds_union(this: checker&, t: u32, want: u32?, seen: idset&) -> bool 
 
 // ---------- globals ----------
 
+// in global_c, the node of a global whose initializer is being checked
+val GLOBAL_BUSY: u32 = 4294967295;
+
 // A global's place, type and mutability. The first use checks its initializer (which must be
 // constant) and adds it to the IR's globals.
 attach fn global(this: checker&, d: u32, span: span) -> compile_error!global_ref {
     val have = this.global_c.get(d);
     if (have) {
+        if (have.c == GLOBAL_BUSY) {
+            return fails(span, "this global is defined in terms of itself");
+        }
         return *have;
     }
     var gl: let_stmt* = null;
@@ -1322,10 +1424,12 @@ attach fn global(this: checker&, d: u32, span: span) -> compile_error!global_ref
         c = this.fresh_c_name(n.as_str());
     }
     // check the initializer in an empty function context: it must be a constant
+    this.global_c.put(d, { c: GLOBAL_BUSY, ty: VOID, mutable: false });
     var saved = new_cx(VOID, genv, 0);
     swap(&this.cx, &saved);
     val r = this.global_init(l, span);
     swap(&this.cx, &saved);
+    this.global_c.remove(d);
     val gv = try r;
     var link = linkage::STATIC;
     var init: u32? = gv.c;

@@ -246,13 +246,38 @@ attach fn unknown(this: checker&, span: span, what: str, ns: u32, p: path&, loca
             return with_fix(helped, fmt("change to '{}'", copy below), { file: span.file, lo: span.lo, hi: at.hi }, copy below);
         }
     }
+    val e = fail(span, fmt2("unknown {} '{}'", S(what), S(missing)));
+    if (p.segs.len == 1) {
+        // another language's name for it (int, printf)
+        if (what == "type") {
+            val t = foreign_type(missing);
+            if (t) {
+                val helped = with_help(move e, fmt("Volt's is {}", S(t)));
+                if (!this.opts.lsp) {
+                    return helped;
+                }
+                val at = this.lsp_word(span, missing, true) ?? span;
+                return with_fix(helped, fmt("change to '{}'", S(t)), at, S(t));
+            }
+        } else {
+            val how = foreign_name(missing);
+            if (how) {
+                return with_help(move e, S(how));
+            }
+        }
+    }
+    if (p.segs.len == 1 && what != "type") {
+        val v = this.variant_named(ns, missing);
+        if (v) {
+            return with_help(move e, fmt3("{}::{} names the variant; where that enum is wanted, .{} does too", copy v, S(missing), S(missing)));
+        }
+    }
     var cands = this.path_candidates(ns, p, locals);
     if (what == "type" && p.segs.len == 1) {
         for (k) in PRIMITIVES {
             put(&cands, k);
         }
     }
-    val e = fail(span, fmt2("unknown {} '{}'", S(what), S(missing)));
     val c = closest(missing, &cands);
     if (c) {
         val helped = with_help(move e, fmt("did you mean '{}'?", S(c)));
@@ -262,11 +287,41 @@ attach fn unknown(this: checker&, span: span, what: str, ns: u32, p: path&, loca
         val at = this.lsp_word(span, missing, true) ?? span;
         return with_fix(helped, fmt("change to '{}'", S(c)), at, S(c));
     }
+    if (what == "type" && p.segs.len == 1 && missing.len == 1 && missing[0] >= 'A' && missing[0] <= 'Z') {
+        return with_help(move e, fmt("a type parameter is declared in front of the fn or struct: <{}: type> fn ...", S(missing)));
+    }
     return e;
+}
+
+// the enum with a variant of this name, declared in namespace ns or in one around it, or none
+attach fn variant_named(this: checker&, ns: u32, name: str) -> std::string? {
+    var cur: u32? = ns;
+    while (cur) {
+        val n = cur;
+        for (en) in this.ns(n).names.iter() {
+            for (d) in this.list(*en.value).items() {
+                match (this.item_of(d).kind) {
+                    .ENUM(e&) => {
+                        for (v&) in e.variants.items() {
+                            if (v.name == name) {
+                                return S(e.name);
+                            }
+                        }
+                    },
+                    default => {},
+                }
+            }
+        }
+        cur = this.ns(n).parent;
+    }
+    return null;
 }
 
 // what an error union's value needs before a field or method is used on it
 val UNWRAP_HELP: str = "it's an error union: unwrap it with try (or catch) first, then use its value";
+
+// and what an optional's needs
+val NULL_HELP: str = "it may be null: if (x) { ... } has its value inside, and x ?? y is y for null";
 
 // a candidate at least 3 letters long whose name begins the wanted one, or that begins with it
 // (len for length)
@@ -280,6 +335,24 @@ fn prefix_match(want: str, cands: std::vec<str>&) -> str? {
     return null;
 }
 
+// does a value of t have a field len: a str, an array, a slice, or a struct with one (std::vec)?
+attach fn has_len(this: checker&, t: u32) -> bool {
+    match (*this.t.get(t)) {
+        .STR => { return true; },
+        .ARRAY(x, n) => { return true; },
+        .SLICE(x) => { return true; },
+        .STRUCT(s) => {
+            for (f&) in this.si(s).fields.items() {
+                if (f.name == "len") {
+                    return true;
+                }
+            }
+            return false;
+        },
+        default => { return false; },
+    }
+}
+
 // `T has no method 'x'`: on an error union, that its value needs unwrapping first; else a
 // did-you-mean from T's own methods (a close spelling, or one whose name begins the wanted one)
 attach fn no_method(this: checker&, span: span, t: u32, name: str) -> compile_error {
@@ -287,6 +360,7 @@ attach fn no_method(this: checker&, span: span, t: u32, name: str) -> compile_er
     val base = this.t.ref_inner(t) ?? t;
     match (*this.t.get(base)) {
         .ERR_UNION(x, y) => { return with_help(move e, S(UNWRAP_HELP)); },
+        .OPT(x) => { return with_help(move e, S(NULL_HELP)); },
         default => {},
     }
     var all: std::vec<str> = {};
@@ -303,6 +377,9 @@ attach fn no_method(this: checker&, span: span, t: u32, name: str) -> compile_er
             }
         }
     }
+    if (one_of(name, "len length size count") && this.has_len(base)) {
+        return with_help(move e, S("how many it holds is a field: x.len"));
+    }
     val c = closest(name, &names) ?? prefix_match(name, &names) ?? return e;
     return with_help(move e, fmt("did you mean '{}'?", S(c)));
 }
@@ -313,9 +390,10 @@ attach fn no_field(this: checker&, span: span, t: u32, name: str, fields: std::v
     val e = fail(span, fmt2("{} has no field '{}'", this.ty_name(t), S(name)));
     match (*this.t.get(this.t.ref_inner(t) ?? t)) {
         .ERR_UNION(x, y) => { return with_help(move e, S(UNWRAP_HELP)); },
+        .OPT(x) => { return with_help(move e, S(NULL_HELP)); },
         default => {},
     }
-    val c = closest(name, fields);
+    val c: str? = closest(name, fields) ?? (prefix_match(name, fields) ?? return e);
     if (c) {
         val helped = with_help(move e, fmt("did you mean '{}'?", S(c)));
         if (!this.opts.lsp) {

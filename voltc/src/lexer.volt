@@ -127,10 +127,111 @@ fn utf8_at(s: str, i: usize) -> (len: usize, cp: u32) {
     return (n, cp);
 }
 
+// how many bytes the UTF-8 character at s[i] takes, or 0 when the bytes there aren't one
+fn utf8_len(s: str, i: usize) -> usize {
+    val c = s[i];
+    if (c < 0x80) {
+        return 1;
+    }
+    var n: usize = 0;
+    if (c >= 0xc2 && c < 0xe0) {
+        n = 2;
+    } else if (c >= 0xe0 && c < 0xf0) {
+        n = 3;
+    } else if (c >= 0xf0 && c < 0xf5) {
+        n = 4;
+    }
+    if (n == 0 || i + n > s.len) {
+        return 0;
+    }
+    for (k) in 1..n {
+        if ((s[i + k] & 0xc0) != 0x80) {
+            return 0;
+        }
+    }
+    val second = s[i + 1];
+    // overlong forms, UTF-16's surrogates, past U+10FFFF
+    if ((c == 0xe0 && second < 0xa0) || (c == 0xed && second >= 0xa0) || (c == 0xf0 && second < 0x90) || (c == 0xf4 && second >= 0x90)) {
+        return 0;
+    }
+    return n;
+}
+
+// the byte order mark some Windows editors start a UTF-8 file with
+val BOM: str = "\xef\xbb\xbf";
+
+// v in uppercase hex, at least `width` digits
+fn append_hex(out: std::string&, v: u32, width: u32) -> void {
+    var shift: u32 = 32;
+    while (shift > 0) {
+        shift -= 4;
+        if (shift < width * 4 || (v >> shift) != 0) {
+            out.push("0123456789ABCDEF"[@cast<usize>((v >> shift) & 15)]);
+        }
+    }
+}
+
+// the error for a character no token starts with, saying what it is when it doesn't show (a control
+// character, a no-break space) or looks like another one (curly quotes, a full-width semicolon)
+fn bad_char(src: str, i: usize, file: u32) -> compile_error {
+    val c = src[i];
+    val n = utf8_len(src, i);
+    var msg: std::string = {};
+    if (n == 0) {
+        val bom = i == 0 && src.len > 1 && ((c == 0xff && src[1] == 0xfe) || (c == 0xfe && src[1] == 0xff));
+        if (bom) {
+            return with_help(fail(i, i + 2, file, "this file is UTF-16, and Volt source is UTF-8"), S("save it as UTF-8"));
+        }
+        msg.append("unexpected byte 0x");
+        append_hex(&msg, @cast<u32>(c), 2);
+        msg.append(": Volt source is UTF-8, and this isn't");
+        return fail(i, i + 1, file, msg.as_str());
+    }
+    if (c < 0x20 || c == 0x7f) {
+        msg.append("unexpected control character 0x");
+        append_hex(&msg, @cast<u32>(c), 2);
+        return fail(i, i + 1, file, msg.as_str());
+    }
+    msg.append("unexpected character '");
+    msg.append(src[i..i + n]);
+    msg.append("'");
+    if (n == 1) {
+        val e = fail(i, i + 1, file, msg.as_str());
+        if (c != '#') {
+            return e;
+        }
+        if (src[i..src.len].starts_with("#include")) {
+            return with_help(e, S("a C header is imported with use { \"stdio.h\" } as c; and its names are c::printf"));
+        }
+        if (i + 1 < src.len && src[i + 1] == '[') {
+            return with_help(e, S(ATTRIBUTES_HELP));
+        }
+        return with_help(e, S("a comment starts with //"));
+    }
+    val cp = utf8_at(src, i).cp;
+    msg.append(" (U+");
+    append_hex(&msg, cp, 4);
+    msg.append(")");
+    val e = fail(i, i + n, file, msg.as_str());
+    if (cp >= 0x2018 && cp <= 0x201f) {
+        return with_help(e, S("it's a curly quote, often from a web page or a word processor: Volt's quotes are \" and '"));
+    }
+    if (cp == 0xa0 || (cp >= 0x2000 && cp <= 0x200f) || cp == 0x202f || cp == 0x3000 || cp == 0xfeff) {
+        return with_help(e, S("it's a special space that often comes along from a web page: use a plain one"));
+    }
+    if (cp == 0x37e || cp == 0xff1b) {
+        return with_help(e, S("it only looks like ;"));
+    }
+    return e;
+}
+
 // tokenizes a whole file; the result always ends with EOF. Fails at the first bad character or literal
 fn lex(src: str, file: u32) -> compile_error!std::vec<token> {
     var out: std::vec<token> = {};
     var i: usize = 0;
+    if (starts_with(src, BOM)) {
+        i = BOM.len;
+    }
     var glued = false;
     while (i < src.len) {
         val c = src[i];
@@ -194,8 +295,8 @@ fn lex(src: str, file: u32) -> compile_error!std::vec<token> {
             t = try string_lit(src, &i, start, false, file);
         } else if (c == '\'') {
             i++;
-            if (i >= src.len) {
-                return fail(start, i, file, "unterminated char literal");
+            if (i >= src.len || src[i] == '\n' || src[i] == '\r') {
+                return fail(start, start + 1, file, "unterminated char literal");
             }
             var v: u32 = 0;
             if (src[i] == '\\') {
@@ -204,12 +305,15 @@ fn lex(src: str, file: u32) -> compile_error!std::vec<token> {
                 val b = bytes.as_str();
                 v = utf8_at(b, 0).cp;
             } else {
+                if (utf8_len(src, i) == 0) {
+                    return bad_char(src, i, file);
+                }
                 val ch = utf8_at(src, i);
                 i += ch.len;
                 v = ch.cp;
             }
             if (i >= src.len || src[i] != '\'') {
-                return fail(start, i, file, "expected ' to close char literal");
+                return bad_char_lit(src, start, i, file);
             }
             i++;
             t = tok::CHAR(v);
@@ -225,10 +329,7 @@ fn lex(src: str, file: u32) -> compile_error!std::vec<token> {
                 }
             }
             if (!found) {
-                var msg = std::string::from("unexpected character '");
-                msg.append(rest[0..utf8_at(rest, 0).len]);
-                msg.append("'");
-                return fail(i, i + 1, file, msg.as_str());
+                return bad_char(src, i, file);
             }
         }
         out.push({ tok: move t, span: { file: file, lo: @cast<u32>(start), hi: @cast<u32>(i) }, glued: glued }) catch @panic("out of memory");
@@ -236,6 +337,22 @@ fn lex(src: str, file: u32) -> compile_error!std::vec<token> {
     }
     out.push({ tok: tok::EOF, span: { file: file, lo: @cast<u32>(src.len), hi: @cast<u32>(src.len) }, glued: false }) catch @panic("out of memory");
     return out;
+}
+
+// the error for a char literal from start that has no ' at i, after its first character: '' and
+// 'more' (a string in another language's quotes) say what a char literal is
+fn bad_char_lit(src: str, start: usize, i: usize, file: u32) -> compile_error {
+    if (src[start + 1] == '\'') {
+        return fail(start, start + 2, file, "a char literal holds one character: 'a'");
+    }
+    var end = i;
+    while (end < src.len && src[end] != '\'' && src[end] != '\n' && src[end] != '\r') {
+        end++;
+    }
+    if (end >= src.len || src[end] != '\'') {
+        return fail(start, i, file, "expected ' to close char literal");
+    }
+    return with_help(fail(start, end + 1, file, "a char literal holds one character"), S("a string goes in double quotes: \"...\""));
 }
 
 // the value of a digit in any radix up to 36; 99 for a non-digit
@@ -303,6 +420,13 @@ fn lex_number(src: str, ip: usize&, int_only: bool, start: usize, file: u32) -> 
         }
     }
     *ip = i;
+    if (is_float && i < src.len && (src[i] == 'f' || src[i] == 'F' || src[i] == 'l' || src[i] == 'L')) {
+        // 1.5f, 1.5f32
+        while (i < src.len && is_alnum(src[i])) {
+            i++;
+        }
+        return typed_number(src[*ip..i], start, i, file);
+    }
     // the digits without _
     var text: std::string = {};
     for (c) in src[digits_start..i] {
@@ -331,12 +455,58 @@ fn lex_number(src: str, ip: usize&, int_only: bool, start: usize, file: u32) -> 
         v = v * @cast<u128>(radix) + @cast<u128>(d);
     }
     if (!ok) {
-        var msg = std::string::from("bad number literal '");
-        msg.append(text.as_str());
-        msg.append("'");
-        return fail(start, i, file, msg.as_str());
+        return bad_number(src[start..i], start, radix, file);
     }
     return tok::INT(v);
+}
+
+// the error for a number written with a type after its digits, as Rust and C do: 10u8, 10UL, 1.5f
+fn typed_number(suffix: str, start: usize, end: usize, file: u32) -> compile_error {
+    var msg = S("a number takes no type after its digits: '");
+    msg.append(suffix);
+    msg.append("'");
+    return with_help(fail(start, end, file, msg.as_str()), S("it has the type it's used as; to give it one, val x: u8 = 10; or 10 as u8"));
+}
+
+// the error for a number literal (all of it, a 0x prefix and _ included) that isn't one: no digits, a
+// type or another letter after them, a digit its radix doesn't have, or more than 128 bits
+fn bad_number(text: str, start: usize, radix: u32, file: u32) -> compile_error {
+    val end = start + text.len;
+    var at: usize = 0;
+    var kind = "decimal";
+    if (radix != 10) {
+        at = 2;
+        kind = if (radix == 16) "hex" else if (radix == 2) "binary" else "octal";
+    }
+    var digits: usize = 0;
+    for (k) in at..text.len {
+        if (text[k] == '_') {
+            continue;
+        }
+        if (digit_value(text[k]) < radix) {
+            digits += 1;
+            continue;
+        }
+        val rest = text[k..text.len];
+        if (digits > 0 && (rest[0] == 'u' || rest[0] == 'i' || rest[0] == 'f' || rest[0] == 'U' || rest[0] == 'L' || rest[0] == 'l')) {
+            return typed_number(rest, start, end, file);
+        }
+        var msg = S("'");
+        msg.push(text[k]);
+        msg.append("' isn't a digit of a ");
+        msg.append(kind);
+        msg.append(" number");
+        return fail(start + k, start + k + 1, file, msg.as_str());
+    }
+    if (digits == 0) {
+        var msg = S("a ");
+        msg.append(kind);
+        msg.append(" number needs digits after '");
+        msg.append(text[0..2]);
+        msg.append("'");
+        return fail(start, end, file, msg.as_str());
+    }
+    return fail(start, end, file, "this number is too big: it doesn't fit in 128 bits");
 }
 
 // a string literal from its opening quote at src[*ip] (the token starts at start, before an r): "..."
@@ -455,9 +625,10 @@ fn spaces(s: str) -> bool {
 
 // decodes the backslash escape at src[*ip] and moves *ip past it; its bytes (`\u{...}` as UTF-8) go into out
 fn escape(src: str, ip: usize&, file: u32, out: std::string&) -> compile_error!void {
-    var i = *ip + 1; // backslash
+    val at = *ip;
+    var i = at + 1; // backslash
     if (i >= src.len) {
-        return fail(i, i + 1, file, "unterminated escape");
+        return fail(at, i, file, "unterminated escape");
     }
     val c = src[i];
     i++;
@@ -474,20 +645,20 @@ fn escape(src: str, ip: usize&, file: u32, out: std::string&) -> compile_error!v
         out.push(c);
     } else if (c == 'x') {
         if (i + 2 > src.len || digit_value(src[i]) >= 16 || digit_value(src[i + 1]) >= 16) {
-            return fail(i, i + 1, file, "bad \\x escape");
+            return fail(at, i, file, "\\x takes two hex digits: \\x41");
         }
         out.push(@cast<u8>(digit_value(src[i]) * 16 + digit_value(src[i + 1])));
         *ip = i + 2;
     } else if (c == 'u') {
         if (i >= src.len || src[i] != '{') {
-            return fail(i, i + 1, file, "expected \\u{...}");
+            return fail(at, i, file, "\\u takes a code point in braces: \\u{e9}");
         }
         var end = i;
-        while (end < src.len && src[end] != '}') {
+        while (end < src.len && src[end] != '}' && src[end] != '"' && src[end] != '\n') {
             end++;
         }
-        if (end >= src.len) {
-            return fail(i, i + 1, file, "unterminated \\u{");
+        if (end >= src.len || src[end] != '}') {
+            return fail(at, i + 1, file, "unterminated \\u{");
         }
         var cp: u32 = 0;
         var ok = end > i + 1 && end - i - 1 <= 8;
@@ -499,14 +670,18 @@ fn escape(src: str, ip: usize&, file: u32, out: std::string&) -> compile_error!v
             }
         }
         if (!ok || cp > 0x10ffff || (cp >= 0xd800 && cp < 0xe000)) {
-            return fail(end + 1, end + 2, file, "bad \\u escape");
+            return fail(at, end + 1, file, "bad \\u escape: it takes a code point in hex, up to 10FFFF");
         }
         *ip = end + 1;
         push_utf8(out, cp);
     } else {
+        val n = utf8_len(src, at + 1);
+        if (n == 0 || c < 0x20) {
+            return with_help(fail(at, at + 1, file, "nothing to escape after this \\"), S("a backslash itself is \\\\"));
+        }
         var msg = std::string::from("unknown escape \\");
-        msg.push(c);
-        return fail(i, i + 1, file, msg.as_str());
+        msg.append(src[at + 1..at + 1 + n]);
+        return with_help(fail(at, at + 1 + n, file, msg.as_str()), S("the escapes are \\n \\t \\r \\0 \\\" \\' \\x41 \\u{e9} and \\\\ (a backslash)"));
     }
 }
 
