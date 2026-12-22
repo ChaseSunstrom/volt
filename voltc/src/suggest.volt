@@ -393,7 +393,7 @@ attach fn no_field(this: checker&, span: span, t: u32, name: str, fields: std::v
         .OPT(x) => { return with_help(move e, S(NULL_HELP)); },
         default => {},
     }
-    val c = closest(name, fields);
+    val c: str? = closest(name, fields) ?? (prefix_match(name, fields) ?? return e);
     if (c) {
         val helped = with_help(move e, fmt("did you mean '{}'?", S(c)));
         if (!this.opts.lsp) {

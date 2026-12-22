@@ -293,14 +293,14 @@ attach fn expect(this: parser&, p: str) -> compile_error!span {
     return this.unexpected(what.as_str());
 }
 
-// the error for the bracket `at` when the next declaration comes before the one that closes it: a word
-// that starts one, no further in than the one being read. None otherwise
+// the error for the bracket `at` when the next item comes before the one that closes it: a word that
+// starts one, no further in than the item being read. None otherwise
 attach fn unclosed(this: parser&, at: span) -> compile_error? {
     val col = this.line_col(this.pos) ?? return null;
     if (col > this.item_col || this.at_eof() || !this.starts_item()) {
         return null;
     }
-    return with_label(fails(at, fmt("this '{}' is never closed", S(this.source_of(at))).as_str()), this.span(), S("the next declaration starts here"));
+    return with_label(fails(at, fmt("this '{}' is never closed", S(this.source_of(at))).as_str()), this.span(), S("the next item starts here"));
 }
 
 // after an element of the list that `at` opened: past its ',', or at the `close` that ends it

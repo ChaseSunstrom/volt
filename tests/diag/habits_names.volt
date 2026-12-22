@@ -30,6 +30,14 @@ fn length(s: str) -> void {
     val n = s.length();
 }
 
+struct list {
+    len: usize;
+}
+
+fn length_field(x: list) -> usize {
+    return x.length;
+}
+
 fn unwrap(x: i32?) -> void {
     val n = x.unwrap();
 }
@@ -42,5 +50,6 @@ fn main() -> void {
     undeclared(1);
     bare_variant();
     length("a");
+    length_field({ len: 1 });
     unwrap(1);
 }

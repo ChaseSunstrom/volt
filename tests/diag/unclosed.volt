@@ -1,4 +1,4 @@
-// a struct or an enum without its '}' is said where it opens, not at the next declaration
+// a struct, an enum or a block without its '}' is said where it opens, not at the next item
 struct file {
     handle: i32;
 
@@ -16,6 +16,14 @@ struct after_enum {
 struct pair { a: i32; b: i32;
 
 public fn after_line() -> void {
+}
+
+fn block() -> void {
+    while (true) {
+        return;
+    }
+
+<T: type> fn after_block(x: T) -> void {
 }
 
 fn main() -> void {

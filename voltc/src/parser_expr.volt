@@ -33,8 +33,8 @@ attach fn block(this: parser&) -> compile_error!block {
     return { stmts: move stmts, span: start.to(this.prev_span()) };
 }
 
-// a block runs into the next item: a line at or left of the item's column that starts with a word
-// only items start with
+// a block runs into the next item: a line at or left of the item's column that starts with a word (or
+// a generic parameter list) only items start with
 attach fn runs_into_item(this: parser&) -> bool {
     val c = this.line_col(this.pos) ?? return false;
     if (c > this.item_col) {
@@ -46,7 +46,7 @@ attach fn runs_into_item(this: parser&) -> bool {
             return true;
         }
     }
-    return false;
+    return this.is("<");
 }
 
 // a block opened at `open` reaches the next item or the end of the file. The brace most likely

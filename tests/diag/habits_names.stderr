@@ -54,12 +54,20 @@ error: str has no method 'length'
    │
    = help: how many it holds is a field: x.len
 
-error: i32? has no method 'unwrap'
-   ┌─ tests/diag/habits_names.volt:34:13
+error: list has no field 'length'
+   ┌─ tests/diag/habits_names.volt:38:12
    │
-34 │     val n = x.unwrap();
+38 │     return x.length;
+   │            ^^^^^^^^
+   │
+   = help: did you mean 'len'?
+
+error: i32? has no method 'unwrap'
+   ┌─ tests/diag/habits_names.volt:42:13
+   │
+42 │     val n = x.unwrap();
    │             ^^^^^^^^^^
    │
    = help: it may be null: if (x) { ... } has its value inside, and x ?? y is y for null
 
-error: aborting due to 8 errors
+error: aborting due to 9 errors
