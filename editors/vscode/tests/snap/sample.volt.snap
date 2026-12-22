@@ -132,7 +132,8 @@
 # ^ source.volt entity.name.type.parameter.volt
 #  ^^ source.volt
 #    ^^^^ source.volt support.type.primitive.volt
-#        ^^ source.volt
+#        ^ source.volt punctuation.separator.volt
+#         ^ source.volt
 #          ^ source.volt entity.name.type.parameter.volt
 #           ^^ source.volt
 #             ^^^^^ source.volt support.type.primitive.volt

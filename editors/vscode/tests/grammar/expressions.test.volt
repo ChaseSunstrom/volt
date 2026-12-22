@@ -62,4 +62,12 @@ fn main() -> void {
         \d+ "x"
 //      ^^^^^^^ string.quoted.triple.raw.volt
         """;
+    // a string being typed ends with its line, not at the next quote
+    val a = "half
+//          ^^^^^ string.quoted.double.volt
+    val b = r"half
+//  ^^^ storage.type.volt
+//          ^^^^^^ string.quoted.raw.volt
+    val c = 1;
+//  ^^^ storage.type.volt
 }

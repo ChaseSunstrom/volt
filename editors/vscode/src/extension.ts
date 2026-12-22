@@ -3,16 +3,20 @@
 // The server's code lenses call two commands from here: volt.showLocations (references, attached
 // fns, the types that attach a trait) and volt.run (Run above main).
 // voltc and bolt are found where a terminal would find them (see find.ts), and the status bar
-// says whether the server is running.
+// says whether the server is running. In a workspace that isn't trusted nothing runs: there's the
+// highlighting and the snippets.
+import { execFile } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
-import { find, where } from "./find";
+import { LanguageClient, LanguageClientOptions, ServerOptions, State } from "vscode-languageclient/node";
+import { find, forgetShell, targetArgs, toolEnv, where } from "./find";
 
 const GUIDE = "https://chasesunstrom.github.io/volt/editors/vscode/";
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem;
+/** the last start or stop asked for: they run one after the other */
+let turn: Promise<void> = Promise.resolve();
 
 function settings(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration("volt");
@@ -28,33 +32,48 @@ function locate(name: "voltc" | "bolt"): { path: string; how: string } | undefin
   return find(name, where(setting, folders()));
 }
 
+/** the environment voltc and bolt run in: each finds the other, and voltc its C compiler */
+function env(): NodeJS.ProcessEnv {
+  const tools = [locate("voltc")?.path, locate("bolt")?.path].filter((p) => p !== undefined);
+  return toolEnv(where("", folders()), tools);
+}
+
+/** the same for a task, which adds to VS Code's environment: only what differs */
+function taskEnv(): { [key: string]: string } {
+  const all = Object.entries(env()).filter(([k, v]) => v !== undefined && v !== process.env[k]);
+  return Object.fromEntries(all) as { [key: string]: string };
+}
+
 function show(state: "running" | "missing" | "failed", detail: string): void {
   status.text = state === "running" ? "$(zap) Volt" : "$(warning) Volt";
   status.tooltip = `${detail}\nClick to restart the language server.`;
   status.show();
 }
 
-async function notFound(what: string): Promise<void> {
+async function notFound(what: string, setting: string): Promise<void> {
   const pick = await vscode.window.showErrorMessage(what, "Set path", "Install guide");
   if (pick === "Set path") {
-    await vscode.commands.executeCommand("workbench.action.openSettings", "volt.serverPath");
+    await vscode.commands.executeCommand("workbench.action.openSettings", setting);
   } else if (pick === "Install guide") {
     await vscode.env.openExternal(vscode.Uri.parse(GUIDE));
   }
 }
 
 async function startServer(): Promise<void> {
+  if (!vscode.workspace.isTrusted) {
+    return;
+  }
   const voltc = locate("voltc");
   if (!voltc) {
     const setting = settings().get<string>("serverPath");
     const what = setting && setting !== "voltc" ? `volt.serverPath is ${setting}, which isn't a voltc that can run.` : "can't find voltc: not on PATH, in your shell's PATH, ~/.local/bin or a Volt checkout.";
     show("missing", `Volt: ${what}`);
-    await notFound(`Volt: ${what} Errors, completion and hover need it.`);
+    void notFound(`Volt: ${what} Errors, completion and hover need it.`, "volt.serverPath");
     return;
   }
   const std = settings().get<string>("stdPath");
   // stdin and stdout (no transport given: one would add --stdio to the arguments)
-  const server: ServerOptions = { command: voltc.path, args: std ? ["lsp", "--std", std] : ["lsp"] };
+  const server: ServerOptions = { command: voltc.path, args: std ? ["lsp", "--std", std] : ["lsp"], options: { env: env() } };
   const options: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "volt" }],
     outputChannelName: "Volt Language Server",
@@ -66,21 +85,35 @@ async function startServer(): Promise<void> {
       },
     },
   };
-  client = new LanguageClient("volt", "Volt", server, options);
+  const c = new LanguageClient("volt", "Volt", server, options);
+  client = c;
+  // (the client starts a server that ended again, a few times)
+  c.onDidChangeState((e) => {
+    if (client === c && e.newState === State.Running) {
+      show("running", `Volt language server: ${voltc.path} (found through ${voltc.how})`);
+    } else if (client === c && e.newState === State.Stopped) {
+      show("failed", "Volt: the language server ended (see Output, Volt Language Server).");
+    }
+  });
   try {
-    await client.start();
-    show("running", `Volt language server: ${voltc.path} (found through ${voltc.how})`);
+    await c.start();
   } catch (e) {
     client = undefined;
     show("failed", `Volt: \`${voltc.path} lsp\` didn't start: ${e}`);
-    await notFound(`Volt: \`${voltc.path} lsp\` didn't start (${e}). It may need std: set volt.stdPath or $VOLT_STD.`);
+    void notFound(`Volt: \`${voltc.path} lsp\` didn't start (${e}). It may need std: set volt.stdPath or $VOLT_STD.`, "volt.stdPath");
   }
 }
 
 async function stopServer(): Promise<void> {
   const c = client;
   client = undefined;
-  await c?.stop();
+  await c?.stop().catch(() => {}); // (one that never got going has nothing to stop)
+}
+
+function restart(): Promise<void> {
+  forgetShell();
+  turn = turn.then(stopServer).then(startServer);
+  return turn;
 }
 
 // bolt's everyday commands, for each workspace folder that is a bolt package or workspace
@@ -120,7 +153,7 @@ class BoltTasks implements vscode.TaskProvider {
   private task(folder: vscode.WorkspaceFolder, def: { type: string; command: string; args: string[] }): vscode.Task {
     const bolt = locate("bolt")?.path ?? (settings().get<string>("boltPath") || "bolt");
     const name = [def.command, ...def.args].join(" ");
-    const exec = new vscode.ProcessExecution(bolt, [def.command, ...def.args], { cwd: folder.uri.fsPath });
+    const exec = new vscode.ProcessExecution(bolt, [def.command, ...def.args], { cwd: folder.uri.fsPath, env: taskEnv() });
     return new vscode.Task(def, folder, name, "bolt", exec, ["$volt"]);
   }
 }
@@ -137,15 +170,39 @@ function packageDir(file: string): string | undefined {
   }
 }
 
-/** Run above main: `bolt run` in its package, else `voltc run FILE` */
-async function run(uri: string): Promise<void> {
-  const file = vscode.Uri.parse(uri).fsPath;
+/** bolt's arguments to run the program file is part of; undefined when no target of its package has it */
+function boltRun(bolt: string, pkg: string, file: string): Promise<string[] | undefined> {
+  return new Promise((done) => {
+    const args = ["metadata", "--quiet", "--offline"];
+    execFile(bolt, args, { cwd: pkg, env: env(), timeout: 20000, maxBuffer: 1 << 26 }, (error, out) => {
+      try {
+        // (without an answer: the package's own program, and bolt says what's wrong)
+        done(error ? ["run"] : targetArgs(JSON.parse(out), fs.realpathSync(file)));
+      } catch {
+        done(["run"]);
+      }
+    });
+  });
+}
+
+/** Run above main: `bolt run` of its target in a bolt package, else `voltc run FILE` */
+async function run(uri: vscode.Uri): Promise<void> {
+  if (uri.scheme !== "file") {
+    void vscode.window.showErrorMessage("Volt: save the file to run it.");
+    return;
+  }
+  const file = uri.fsPath;
   const pkg = packageDir(file);
-  const exec = pkg
-    ? new vscode.ProcessExecution(locate("bolt")?.path ?? "bolt", ["run"], { cwd: pkg })
-    : new vscode.ProcessExecution(locate("voltc")?.path ?? "voltc", ["run", file], { cwd: path.dirname(file) });
-  const scope = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file)) ?? vscode.TaskScope.Workspace;
-  const task = new vscode.Task({ type: "bolt", command: "run" }, scope, `run ${path.basename(pkg ?? file)}`, "volt", exec, ["$volt"]);
+  const bolt = locate("bolt")?.path;
+  const args = pkg && bolt ? await boltRun(bolt, pkg, file) : undefined;
+  const tool = args ? bolt : locate("voltc")?.path;
+  if (!tool) {
+    void notFound("Volt: can't find voltc to run the program with.", "volt.serverPath");
+    return;
+  }
+  const exec = new vscode.ProcessExecution(tool, args ?? ["run", file], { cwd: args ? pkg : path.dirname(file), env: taskEnv() });
+  const scope = vscode.workspace.getWorkspaceFolder(uri) ?? vscode.TaskScope.Workspace;
+  const task = new vscode.Task({ type: "bolt", command: "run" }, scope, `run ${path.basename(file)}`, "volt", exec, ["$volt"]);
   await vscode.tasks.executeTask(task);
 }
 
@@ -186,13 +243,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     status,
     vscode.tasks.registerTaskProvider("bolt", new BoltTasks()),
-    vscode.commands.registerCommand("volt.restartServer", async () => {
-      await stopServer();
-      await startServer();
-    }),
+    vscode.commands.registerCommand("volt.restartServer", restart),
     vscode.commands.registerCommand("volt.showLocations", showLocations),
     vscode.commands.registerCommand("volt.run", async (uri?: string) => {
-      const u = uri ?? vscode.window.activeTextEditor?.document.uri.toString();
+      const u = uri ? vscode.Uri.parse(uri) : vscode.window.activeTextEditor?.document.uri;
       if (u) {
         await run(u);
       }
@@ -200,12 +254,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("volt.expand", expand),
     vscode.workspace.onDidChangeConfiguration(async (e) => {
       if (["serverPath", "stdPath", "boltPath", "inlayHints"].some((k) => e.affectsConfiguration(`volt.${k}`))) {
-        await stopServer();
-        await startServer();
+        await restart();
       }
     }),
+    vscode.workspace.onDidGrantWorkspaceTrust(restart),
   );
-  await startServer();
+  await restart();
 }
 
 export function deactivate(): Thenable<void> | undefined {
