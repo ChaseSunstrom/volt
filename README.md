@@ -88,8 +88,8 @@ fn main() -> !void {
   `@typeinfo`.
 - **Async** as stackless frames of known size, driven by hand or together by `std::exec::run_all`;
   awaiting a Rust future sleeps until its waker fires.
-- **Two backends**: readable C, or native code through LLVM (the default on x86-64 and aarch64,
-  except on Windows), with DWARF debug info for gdb in debug builds.
+- **Two backends**: readable C, or native code through LLVM (the default on x86-64 and aarch64),
+  with DWARF debug info for gdb in debug builds.
 - **Embeddable, like Lua**: `libvoltvm` compiles Volt source in memory and runs it through LLVM's
   JIT, with host functions, sandboxes, and C, C++, Rust and Python bindings.
 - **Bare metal with no C at all**: `--target riscv32-none`, `riscv64-none`, `thumbv6m-none`,
