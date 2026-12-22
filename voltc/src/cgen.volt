@@ -807,6 +807,8 @@ attach fn float_to_int(this: cgen&, out: std::string&, x: u32, t: u32) -> void {
     }
     if (this.is_f128(this.c.ir.ty_of(x))) {
         out.append("volt_f128_to_");
+    } else if (k.bits() > 64 && this.float_bits(this.c.ir.ty_of(x)) == 16) {
+        out.append("volt_f16_to_");
     } else {
         out.append("volt_f64_to_");
     }
@@ -1522,6 +1524,14 @@ attach fn expr_node(this: cgen&, out: std::string&, n: u32) -> void {
                 out.append(") != 0)");
             } else if (this.c.t.is_float(xt) && !this.c.t.is_float(t)) {
                 this.float_to_int(out, x, t);
+            } else if (!this.in_init && this.float_bits(t) == 16 && (this.c.t.int_of(xt) ?? int_ty::U8).bits() > 16) {
+                out.append("((");
+                out.append(this.ty(t));
+                out.append(")volt_");
+                out.append(this.q_kind(xt));
+                out.append("_f16(");
+                this.full(out, x);
+                out.append("))");
             } else {
                 out.append("((");
                 out.append(this.ty(t));
