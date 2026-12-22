@@ -3274,6 +3274,20 @@ fn c_libs() {
 }
 
 #[test]
+fn c_header_mistake() {
+    // a mistake in a header's inline function, which the import reads past: the C compiler's error
+    // is the header's, and voltc says so instead of calling it a bug of its own
+    let e = Env::new("c-mistake");
+    std::fs::write(e.dir.join("half.h"), "static inline int half(int x) { return x / two; }\n").unwrap();
+    std::fs::write(e.dir.join("half.volt"), "use std::io;\nuse { \"half.h\" } as h;\nfn main() -> void { std::println(\"{}\", h::half(4)); }\n").unwrap();
+    for backend in ["c", "llvm"] {
+        let o = e.voltc(&["run", &e.path("half.volt"), "--backend", backend]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && err.contains("can't compile a header the program imports: ") && err.contains("half.h:1") && !err.contains("voltc bug"), "{backend}: {err}");
+    }
+}
+
+#[test]
 fn cpp_std_alone() {
     // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
     // to_chars writes into a char array a cstr would hide the constness of

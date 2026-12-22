@@ -1771,6 +1771,11 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
         if (msg.contains("ld returned") || msg.contains("linker command failed")) {
             die(fmt("linking {} failed (the linker's errors are above): a C library or extern function may be missing; if not, this is a voltc bug", S(out)));
         }
+        // (one in the body of a header's inline function, which the import reads past)
+        val (place, what) = first_error(msg).split_once(": ") ?? ("", "");
+        if (place.contains(".h:")) {
+            die(fmt("the C compiler can't compile a header the program imports: {} (above)", S(place)));
+        }
         die(fmt("the C compiler failed on {} (this is a voltc bug)", S(*inputs.at(0))));
     }
 }
