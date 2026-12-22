@@ -173,18 +173,6 @@ attach fn check_uses(this: checker&) -> void {
     }
 }
 
-// the type a fn that isn't generic is attached to with `static this`; NO_TY for another fn
-attach fn static_type(this: checker&, d: u32) -> u32 {
-    match (this.recv_of(d)) {
-        .STATIC(pat) => {
-            val gps = this.fn_generics(d);
-            var binds = none_binds(gps.len);
-            return this.recv_pat_type(pat ?? return NO_TY, gps, &binds, this.dl(d).ns) ?? NO_TY;
-        },
-        default => { return NO_TY; },
-    }
-}
-
 // fn d again, in the same namespace with the same parameters and result: no call could pick one. (A
 // trait's fns and a block's aren't looked at: two traits may each give a type a fn of one name)
 attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
@@ -199,19 +187,18 @@ attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
     } else {
         same = this.named(&this.ns(this.dl(d).ns).names, f.name);
     }
-    val of = this.static_type(d);
+    val of = this.static_of(d) ?? NO_TY;
     for (o) in same.items() {
         if (o >= d || this.dl(o).ns != this.dl(d).ns || this.dl(o).parent != null) {
             continue;
         }
         val g = this.fn_decl_of(o) ?? continue;
         // (a method and a fn, or static fns of two types, are called in ways that tell them apart)
-        if (g.is_attach != f.is_attach || this.static_type(o) != of || this.cpp_call_attr(o) != null || g.body == null || g.spec != null || g.is_comptime || g.is_export || g.params.len != f.params.len || this.fn_generics(o).len > 0) {
+        if (g.is_attach != f.is_attach || (this.static_of(o) ?? NO_TY) != of || this.cpp_call_attr(o) != null || g.body == null || g.spec != null || g.is_comptime || g.is_export || g.params.len != f.params.len || this.fn_generics(o).len > 0) {
             continue;
         }
         val j = this.fn_inst(o, {}, this.item_of(o).span) catch |e| { continue; }; // (said already)
-        // (a static fn's receiver isn't among its parameters)
-        var eq = this.fi(i).ret == this.fi(j).ret && (this.static_of(d) ?? NO_TY) == (this.static_of(o) ?? NO_TY);
+        var eq = this.fi(i).ret == this.fi(j).ret;
         for (k) in 0..this.fi(i).params.len {
             eq = eq && k < this.fi(j).params.len && this.fi(i).params.at(k).ty == this.fi(j).params.at(k).ty;
         }
