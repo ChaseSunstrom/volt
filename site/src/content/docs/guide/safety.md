@@ -38,7 +38,7 @@ fn main() -> void {
 
 The message names the place: `app.volt:8:22: panic: index 3 out of bounds (len 3)`.
 
-### The calls that led there
+## The calls that led there
 
 Built with `--backtrace` (`voltc run --backtrace`, `bolt run --backtrace`), a panic also lists
 the calls that led to it, innermost first: each function, and where its caller called it from.

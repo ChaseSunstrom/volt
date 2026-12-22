@@ -1,6 +1,8 @@
 // The website: site/gen, built by the bootstrap compiler, makes every page (the docs under
 // site/src/content/docs, a std::FILE page per file in site/src/data/std.json, the landing page and
-// 404) with Starlight's structure, and refuses to finish when a link goes nowhere.
+// 404) for the address it's given, refuses to finish when a link goes nowhere, and loads nothing
+// from anywhere else.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -32,6 +34,52 @@ fn generate(site: &Path, out: &Path) -> Output {
     Command::new(generator()).arg(site).arg(out).output().unwrap()
 }
 
+/// the site made for url, in a directory of its own
+fn site_for(name: &str, url: &str) -> PathBuf {
+    let out = temp(name);
+    let r = Command::new(generator()).arg(Path::new(ROOT).join("site")).arg(&out).arg(url).output().unwrap();
+    assert!(r.status.success(), "the generator failed:\n{}", String::from_utf8_lossy(&r.stderr));
+    out
+}
+
+/// the site as it's published, made once
+fn dist() -> &'static Path {
+    static OUT: OnceLock<PathBuf> = OnceLock::new();
+    OUT.get_or_init(|| {
+        let out = temp("dist");
+        let r = generate(&Path::new(ROOT).join("site"), &out);
+        assert!(r.status.success(), "the generator failed:\n{}", String::from_utf8_lossy(&r.stderr));
+        out
+    })
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// every .html file under dir: its path there (guide/basics/index.html) and text
+fn html_files(dir: &Path) -> Vec<(String, String)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.extension().is_some_and(|x| x == "html") {
+                out.push((p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), read(&p)));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    assert!(out.len() > 60, "only {} pages", out.len());
+    out
+}
+
+/// the values of an attribute, in order: attr is what's before one, up to its quote
+fn values<'a>(html: &'a str, attr: &'a str) -> impl Iterator<Item = &'a str> {
+    html.split(attr).skip(1).map(|s| s.split('"').next().unwrap())
+}
+
 /// the .md files under dir, as paths relative to base without the extension
 fn docs(base: &Path, dir: &Path, out: &mut Vec<String>) {
     for e in std::fs::read_dir(dir).unwrap() {
@@ -59,15 +107,12 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
-fn every_page_with_starlights_structure() {
-    let out = temp("dist");
-    let r = generate(&Path::new(ROOT).join("site"), &out);
-    assert!(r.status.success(), "the generator failed:\n{}", String::from_utf8_lossy(&r.stderr));
-
+fn every_page_in_the_sites_frame() {
+    let out = dist();
     let mut pages = Vec::new();
     let base = Path::new(ROOT).join("site/src/content/docs");
     docs(&base, &base, &mut pages);
-    let std_json = std::fs::read_to_string(Path::new(ROOT).join("site/src/data/std.json")).unwrap();
+    let std_json = read(&Path::new(ROOT).join("site/src/data/std.json"));
     let mut files: Vec<&str> = std_json.split("\"file\":\"").skip(1).map(|s| s.split(".volt\"").next().unwrap()).collect();
     files.sort();
     files.dedup();
@@ -77,28 +122,175 @@ fn every_page_with_starlights_structure() {
     for page in &pages {
         let path = out.join(page).join("index.html");
         let html = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("no page for {page}"));
-        // header with search and theme, sidebar with this page current, table of contents, footer
-        // made by site/gen, not by Astro and Starlight (whose markup it was cut from)
+        // header with search and theme, the menu with this page current, table of contents, footer
         assert!(!html.contains("name=\"generator\""), "{page} names a generator");
-        for part in ["<header class=\"header", "<site-search", "<starlight-theme-select", "id=\"starlight__sidebar\"", "aria-current=\"page\"", "<starlight-toc", "<mobile-starlight-toc", "pagination-links", "/volt/search.js"] {
+        for part in ["<header class=\"header", "<site-search", "<theme-select", "<nav id=\"_menu\"", "aria-current=\"page\"", "class=\"pagination\"", "/volt/site.js"] {
             assert!(html.contains(part), "{page}: no {part}");
         }
-        // code goes in Expressive Code frames, each with its copy button
-        if html.contains("<pre") {
-            assert_eq!(html.matches("<div class=\"expressive-code").count(), html.matches("data-code=").count(), "{page}: a code frame without its copy button");
+        // (a page of one section has no contents to list)
+        for part in ["class=\"page-toc\"", "class=\"page-bar\""] {
+            assert_eq!(html.contains(part), html.contains("<h2 id=") && html.contains("class=\"heading"), "{page}: {part}");
         }
+        // each code block has its copy button (what an item's signature is in has none)
+        let blocks = html.matches("<pre").count() - html.matches("<pre class=\"signature\"").count();
+        assert_eq!(html.matches("<button class=\"copy\"").count(), blocks, "{page}: a code block without its copy button");
     }
-    for file in ["index.html", "404.html", "search.json", "sitemap-index.xml", "sitemap-0.xml", "favicon.svg", "search.js", "theme.css", "landing.css", "current.js"] {
+    for file in ["index.html", "404.html", "search.json", "sitemap.xml", "robots.txt", "favicon.svg", "favicon.ico", "apple-touch-icon.png", "og.png", "site.css", "site.js", "search.js", "landing.css", "current.js"] {
         assert!(out.join(file).is_file(), "no {file}");
     }
     // the sitemap and the search index list every page
-    let sitemap = std::fs::read_to_string(out.join("sitemap-0.xml")).unwrap();
-    let search = std::fs::read_to_string(out.join("search.json")).unwrap();
-    // a copy button's text (its lines joined by DEL) stays in its attribute, out of the index
-    assert!(!search.contains('\u{7f}'), "copy-button text in the search index");
+    let sitemap = read(&out.join("sitemap.xml"));
+    let search = read(&out.join("search.json"));
     for page in &pages {
         assert!(sitemap.contains(&format!("/volt/{page}/</loc>")), "{page} isn't in the sitemap");
-        assert!(search.contains(&format!("\"/volt/{page}/\"")), "{page} isn't in the search index");
+        assert!(search.contains(&format!("\"p\":\"{page}\"")), "{page} isn't in the search index");
+    }
+}
+
+/// what a screen reader and a link to a part of a page go by: one h1, headings that don't skip a
+/// level, no id twice, and every id that's referred to there
+#[test]
+fn pages_are_sound_documents() {
+    for (page, html) in html_files(dist()) {
+        assert_eq!(html.matches("<h1").count(), 1, "{page}: h1s");
+        // (the table of contents' own heading comes after the content's)
+        let mut last = 1;
+        for h in html.split("<h").skip(1).filter(|h| h.as_bytes()[0].is_ascii_digit() && matches!(h.as_bytes()[1], b' ' | b'>')) {
+            let level = h.as_bytes()[0] - b'0';
+            assert!(level <= last + 1, "{page}: an h{level} after an h{last}: {}", h.chars().take(80).collect::<String>());
+            last = level;
+        }
+        let mut ids = HashSet::new();
+        for id in values(&html, " id=\"") {
+            assert!(ids.insert(id), "{page}: the id {id} twice");
+        }
+        for attr in [" for=\"", "popovertarget=\"", "aria-labelledby=\"", "<use href=\"#"] {
+            for id in values(&html, attr) {
+                assert!(ids.contains(id), "{page}: {attr}{id}\" names nothing");
+            }
+        }
+        assert_eq!(html.matches("<main id=\"_main\"").count(), 1, "{page}: main");
+        assert!(html.contains("<a class=\"skip\" href=\"#_main\">"), "{page}: no skip link");
+    }
+}
+
+/// every page says where it is, what it's about and how a link to it looks, and the picture it's
+/// shared with is there, as big as it says
+#[test]
+fn heads_describe_the_pages() {
+    let out = dist();
+    let mut titles = HashSet::new();
+    for (page, html) in html_files(out) {
+        let head = html.split("</head>").next().unwrap();
+        let title = head.split("<title>").nth(1).unwrap().split("</title>").next().unwrap();
+        assert!(title.contains("Volt") && titles.insert(title.to_string()), "{page}: the title {title}");
+        let description = values(head, "<meta name=\"description\" content=\"").next().unwrap();
+        let shown = description.replace("&#39;", "'").replace("&quot;", "'").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").chars().count();
+        assert!((10..=160).contains(&shown), "{page}: a description of {shown} characters: {description}");
+        if page == "404.html" {
+            assert!(head.contains("name=\"robots\" content=\"noindex\"") && !head.contains("canonical"), "404.html asks to be indexed");
+            continue;
+        }
+        let url = format!("https://chasesunstrom.github.io/volt/{}", page.strip_suffix("index.html").unwrap());
+        assert_eq!(values(head, "rel=\"canonical\" href=\"").next(), Some(url.as_str()), "{page}");
+        assert_eq!(values(head, "property=\"og:url\" content=\"").next(), Some(url.as_str()), "{page}");
+        assert_eq!(values(head, "property=\"og:image\" content=\"").next(), Some("https://chasesunstrom.github.io/volt/og.png"), "{page}");
+        // the structured data is a script no text in it can end
+        let data = head.split("<script type=\"application/ld+json\">").nth(1).unwrap().split("</script>").next().unwrap();
+        assert!(data.starts_with('{') && data.ends_with('}') && !data.contains('<'), "{page}: {data}");
+    }
+    // a PNG's width and height, big-endian, are at 16 and 20
+    let png = std::fs::read(out.join("og.png")).unwrap();
+    let size = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    assert_eq!((size(16), size(20)), (1200, 630), "og.png");
+    assert!(read(&out.join("index.html")).contains("og:image:width\" content=\"1200\""));
+    // dates are left out where git can't say (a shallow clone); one that's there is a date
+    let sitemap = read(&out.join("sitemap.xml"));
+    for date in sitemap.split("<lastmod>").skip(1).map(|s| s.split("</lastmod>").next().unwrap()) {
+        assert!(date.len() == 10 && date.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() }), "{date} in the sitemap");
+    }
+    assert!(read(&out.join("robots.txt")).contains("Sitemap: https://chasesunstrom.github.io/volt/sitemap.xml"));
+}
+
+/// the sitemap dates each page by its file's last commit
+#[test]
+fn the_sitemap_dates_pages() {
+    let dir = temp("dated");
+    let site = dir.join("site");
+    copy_dir(&Path::new(ROOT).join("site/theme"), &site.join("theme"));
+    copy_dir(&Path::new(ROOT).join("site/src"), &site.join("src"));
+    let git = |date: &str, args: &[&str]| {
+        let r = Command::new("git").arg("-C").arg(&dir).args(["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]).args(args).env("GIT_COMMITTER_DATE", date).output().unwrap();
+        assert!(r.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&r.stderr));
+    };
+    git("", &["init", "-q"]);
+    for (date, page) in [("2024-01-02T12:00:00Z", "guide/errors.md"), ("2025-03-04T12:00:00Z", "guide/basics.md")] {
+        let page = site.join("src/content/docs").join(page);
+        std::fs::write(&page, read(&page) + "\nMore.\n").unwrap();
+        git(date, &["add", "-A"]);
+        git(date, &["commit", "-q", "-m", "pages"]);
+    }
+    let out = dir.join("dist");
+    let r = generate(&site, &out);
+    assert!(r.status.success(), "the generator failed:\n{}", String::from_utf8_lossy(&r.stderr));
+    let sitemap = read(&out.join("sitemap.xml"));
+    for (page, date) in [("guide/errors/", "2024-01-02"), ("guide/basics/", "2025-03-04"), ("", "2024-01-02")] {
+        assert!(sitemap.contains(&format!("/volt/{page}</loc><lastmod>{date}</lastmod>")), "/{page} isn't dated {date}");
+    }
+}
+
+/// fonts, styles and scripts are the site's own: reading it tells no one else
+#[test]
+fn nothing_is_loaded_from_elsewhere() {
+    let out = dist();
+    for (page, html) in html_files(out) {
+        for tag in ["<link ", "<script ", "<img ", "<iframe ", "<source "] {
+            for t in html.split(tag).skip(1).map(|t| t.split('>').next().unwrap()) {
+                assert!(!t.contains("//") || t.contains("rel=\"canonical\""), "{page} loads {tag}{t}>");
+            }
+        }
+    }
+    for file in ["site.css", "landing.css", "site.js", "search.js", "current.js"] {
+        let text = read(&out.join(file)).replace("http://www.w3.org/2000/svg", "");
+        assert!(!text.contains("http://") && !text.contains("https://") && !text.contains("@import"), "{file} loads something");
+        for url in text.split("url(").skip(1).map(|s| s.split(')').next().unwrap().trim_matches('"')) {
+            assert!(out.join(url).is_file(), "{file}: no {url}");
+        }
+    }
+    // the fonts' licence goes where they go
+    for font in ["bricolage-grotesque", "jetbrains-mono"] {
+        assert!(out.join(format!("fonts/{font}.woff2")).is_file() && read(&out.join(format!("fonts/{font}.OFL.txt"))).contains("SIL OPEN FONT LICENSE"), "{font}");
+    }
+}
+
+/// links into the repository's files go to files that are there
+#[test]
+fn links_to_the_repository_are_right() {
+    let mut seen = HashSet::new();
+    for (page, html) in html_files(dist()) {
+        for kind in ["blob", "tree", "edit"] {
+            for path in values(&html, &format!("href=\"https://github.com/ChaseSunstrom/volt/{kind}/main/")) {
+                let path = path.split('#').next().unwrap();
+                if seen.insert(path.to_string()) {
+                    let p = Path::new(ROOT).join(path);
+                    assert!(if kind == "tree" { p.is_dir() } else { p.is_file() }, "{page} links {kind}/main/{path}, which isn't there");
+                }
+            }
+        }
+    }
+    assert!(seen.len() > 60, "only {} links", seen.len());
+}
+
+/// the pages are made for the address they're given: a repository's new name, or a domain of its own
+#[test]
+fn links_follow_the_address() {
+    for (name, url, base) in [("moved", "https://example.org/other-name", "/other-name/"), ("domain", "https://example.org/", "/")] {
+        for (page, html) in html_files(&site_for(name, url)) {
+            for link in values(&html, "href=\"").chain(values(&html, "src=\"")).filter(|l| l.starts_with('/')) {
+                assert!(link.starts_with(base) && !link.starts_with("/volt/") && !link.starts_with("//"), "{page} for {url} links {link}");
+            }
+            assert!(!html.contains("chasesunstrom.github.io"), "{page} for {url} names the usual address");
+        }
     }
 }
 
@@ -110,7 +302,7 @@ fn broken_links_fail_the_build() {
     copy_dir(&Path::new(ROOT).join("site/src"), &site.join("src"));
     let page = site.join("src/content/docs/guide/basics.md");
     let mut md = std::fs::read_to_string(&page).unwrap();
-    md.push_str("\n[a](/volt/guide/nope/) [b](/volt/guide/basics/#nope) [c](#nope) [d](/elsewhere/) [e](/volt/stale.css) [f](/volt/guide/basics/#variables) [g](/volt/theme.css)\n");
+    md.push_str("\n[a](/volt/guide/nope/) [b](/volt/guide/basics/#nope) [c](#nope) [d](/elsewhere/) [e](/volt/stale.css) [f](/volt/guide/basics/#variables) [g](/volt/site.css)\n");
     std::fs::write(&page, md).unwrap();
     // a file an earlier build left in the output directory doesn't count
     std::fs::create_dir_all(dir.join("dist")).unwrap();
@@ -129,10 +321,7 @@ fn broken_links_fail_the_build() {
 /// benchmarks table, whatever columns the table has
 #[test]
 fn landing_chart_shows_the_volt_columns() {
-    let out = temp("chart");
-    let r = generate(&Path::new(ROOT).join("site"), &out);
-    assert!(r.status.success(), "the generator failed:\n{}", String::from_utf8_lossy(&r.stderr));
-    let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+    let html = read(&dist().join("index.html"));
     let md = std::fs::read_to_string(Path::new(ROOT).join("site/src/content/docs/internals/benchmarks.md")).unwrap();
     let measured = md.split("<!-- bench:start -->").nth(1).and_then(|s| s.split("<!-- bench:end -->").next()).expect("the measured table");
     let table: Vec<&str> = measured.lines().filter(|l| l.starts_with("| ")).collect();
@@ -155,10 +344,7 @@ fn landing_chart_shows_the_volt_columns() {
 /// page (the generator fails on a link to an anchor that isn't there)
 #[test]
 fn landing_links_each_metaprogramming_example() {
-    let out = temp("meta");
-    let r = generate(&Path::new(ROOT).join("site"), &out);
-    assert!(r.status.success(), "the generator failed:\n{}", String::from_utf8_lossy(&r.stderr));
-    let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+    let html = read(&dist().join("index.html"));
     let md = std::fs::read_to_string(Path::new(ROOT).join("site/src/content/docs/guide/metaprogramming.md")).unwrap();
     let headings: Vec<&str> = md.lines().filter_map(|l| l.strip_prefix("## ")).collect();
     assert!(headings.len() >= 6, "only {} examples", headings.len());

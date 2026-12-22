@@ -1,14 +1,13 @@
-// Code blocks as Expressive Code frames, highlighted as Shiki highlights them with the site's themes:
-// Volt by the rules of the VS Code extension's grammar (editors/vscode/syntaxes/volt.tmLanguage.json),
-// mirrored here pattern by pattern; sh, toml and plain text as Shiki colours them; the other
-// languages by their keywords, types, strings, numbers and comments. Each character gets a colour,
-// and a line is its runs of one colour. The first frame on a page brings Expressive Code's
-// stylesheet and script.
+// Code blocks, highlighted: Volt by the rules of the VS Code extension's grammar
+// (editors/vscode/syntaxes/volt.tmLanguage.json), mirrored here pattern by pattern; toml as VS
+// Code's grammar colours it; sh by its commands, quoted strings and comments; the other languages by
+// their keywords, types, strings, numbers and comments. Each character gets a colour, and a line is
+// its runs of one colour, whose values are site.css's (--code-k and the rest).
 use std::fmt;
 use std::html;
 use std::json;
 
-// the colours: Expressive Code's dark (--0) and light (--1) values for each
+// the colours, and each one's class in site.css (plain code has none)
 val FG: u8 = 0;
 val KW: u8 = 1;
 val TY: u8 = 2;
@@ -17,17 +16,7 @@ val STR: u8 = 4;
 val NUM: u8 = 5;
 val COM: u8 = 6;
 val PLAIN: u8 = 7;
-
-val STYLES: str[8] = {
-    "--0:#E6E1FF;--1:#1B1538",
-    "--0:#C4B5FF;--1:#5A2EE0",
-    "--0:#9FB8FF;--1:#2E4FC4",
-    "--0:#FFFFFF;--1:#120D2C",
-    "--0:#F5B38A;--1:#9C4615",
-    "--0:#7FD8C9;--1:#0D6B5F",
-    "--0:#8C86B2;--1:#5F5983",
-    "--0:#e6e1ff;--1:#1b1538",
-};
+val CLASSES: str[8] = { "", "k", "t", "f", "s", "n", "c", "" };
 
 // what carries over from one line to the next: inside a block comment or a string
 struct carry {
@@ -38,75 +27,92 @@ struct carry {
     continued: bool = false;   // sh: the line before ended in \
 }
 
-// a frame (site/theme/code.html); component: as Starlight's Code component renders it (std
-// reference pages): wrapped, the longest line's length given
-fn code_frame(th: theme&, info: str, body: str, first: bool, component: bool, out: std::string&) -> void {
-    var lang = (info.split_once(" ") ?? (info, "")).0;
-    if (lang.len == 0) {
-        lang = "plaintext";
-    }
-    val terminal = lang == "sh" || lang == "bash" || lang == "shell" || lang == "console";
+// a fenced block (site/theme/code.html); info: the fence's language and what's after it
+fn code_frame(th: theme&, info: str, body: str, out: std::string&) -> void {
+    val (first, flag) = info.split_once(" ") ?? (info, "");
+    val lang = either(first.len == 0, "plaintext", first);
     var lines: std::vec<str> = {};
     for (l&) in body.lines().items() {
         lines.push(l.trim_end());
     }
-
-    // a first line that's a comment naming a file is the frame's title
-    var title: str? = null;
+    // the caption: the file that a first line of only a comment names, or what kind of block it is
+    var caption = "";
     if (lines.len > 0) {
-        title = file_title(*lines.at(0));
+        val title = file_title(*lines.at(0));
         if (title) {
+            caption = title;
             lines.remove(0);
         }
     }
-    var widest: usize = 0;
-    for (l&) in lines.items() {
-        val n = utf8_len(*l);
-        if (n > widest) {
-            widest = n;
-        }
+    if (caption.len == 0 && shell(lang)) {
+        caption = "terminal";
+    } else if (caption.len == 0 && flag == "fail") {
+        caption = "doesn't compile";
     }
+    var code: std::string = {};
+    code_lines(lang, &lines, false, &code);
     var d = std::json::object();
-    d.set("component", std::json::boolean(component));
-    d.set("first", std::json::boolean(first));
-    d.set("title", std::json::string(title ?? ""));
-    d.set("caption", std::json::boolean(title != null || terminal));
-    d.set("terminal", std::json::boolean(terminal));
+    d.set("caption", std::json::string(caption));
     d.set("lang", std::json::string(lang));
-    d.set("widest", std::json::number(@cast<f64>(widest)));
-    var ls = std::json::array();
+    d.set("code", std::json::string(code.as_str()));
+    fill(&th.code, &d, out);
+}
+
+fn shell(lang: str) -> bool {
+    return lang == "sh" || lang == "bash" || lang == "shell" || lang == "console";
+}
+
+// lines of lang as HTML; spans: each in a <span class="line"> of its own
+fn code_lines(lang: str, lines: std::vec<str>&, spans: bool, out: std::string&) -> void {
     var c: carry = {};
-    for (l&) in lines.items() {
+    for (l&, n) in lines.items() {
+        if (n > 0) {
+            out.push('\n');
+        }
+        if (spans) {
+            out.append("<span class=\"line\">");
+        }
         var colors: std::vec<u8> = {};
         for (i) in 0..l.len {
             colors.push(FG);
         }
         if (lang == "volt") {
             volt_line(*l, &c, &colors);
-        } else if (lang == "sh" || lang == "bash" || lang == "shell") {
-            sh_line(*l, &c, &colors);
         } else if (lang == "toml") {
             toml_line(*l, &colors);
+        } else if (shell(lang)) {
+            sh_line(*l, &c, &colors);
         } else if (lang == "text" || lang == "txt" || lang == "plaintext") {
-            for (i) in 0..l.len {
-                *colors.at(i) = PLAIN;
-            }
+            paint(&colors, 0, l.len, PLAIN);
         } else {
             other_line(lang, *l, &c, &colors);
         }
-        ls.add(line_value(*l, &colors));
-    }
-    d.set("lines", move ls);
-    // the copy button's text: the lines joined by DEL
-    var code: std::string = {};
-    for (l&, i) in lines.items() {
-        if (i > 0) {
-            code.append("\x7f");
+        line_html(*l, &colors, out);
+        if (spans) {
+            out.append("</span>");
         }
-        code.append(untab(*l).as_str());
     }
-    d.set("code", std::json::string(code.as_str()));
-    fill(&th.code, &d, out);
+}
+
+// a line's runs of one colour (white space goes on in whichever it's in), escaped, a tab as two
+// spaces
+fn line_html(l: str, colors: std::vec<u8>&, out: std::string&) -> void {
+    var i: usize = 0;
+    while (i < l.len) {
+        val cls = CLASSES[*colors.at(i)];
+        var j = i;
+        while (j < l.len && (CLASSES[*colors.at(j)] == cls || space(l[j]))) {
+            j += 1;
+        }
+        if (cls.len > 0) {
+            std::write(out, "<span class=\"{}\">", cls);
+        }
+        std::html::escape(l[i..j].replace("\t", "  ").as_str(), out);
+        if (cls.len > 0) {
+            out.append("</span>");
+        }
+        i = j;
+    }
 }
 
 // a comment that only names a file (// lib/main.volt, # bolt.toml): the name
@@ -143,67 +149,6 @@ fn name_only(name: str) -> str? {
         }
     }
     return name;
-}
-
-// one line: its runs of one colour; the indentation a run of its own (with the colour of the run
-// it starts when that goes on past it)
-fn line_value(l: str, colors: std::vec<u8>&) -> std::json::value {
-    var x = std::json::object();
-    x.set("empty", std::json::boolean(l.len == 0));
-    var indent: usize = 0;
-    while (indent < l.len && (l[indent] == ' ' || l[indent] == '\t')) {
-        indent += 1;
-    }
-    var i: usize = 0;
-    if (indent > 0 && indent < l.len) {
-        var run_end: usize = 0;
-        while (run_end < l.len && *colors.at(run_end) == *colors.at(0)) {
-            run_end += 1;
-        }
-        x.set("indent", std::json::string(l[0..indent]));
-        if (run_end > indent) {
-            x.set("indent_style", std::json::string(STYLES[*colors.at(0)]));
-        }
-        i = indent;
-    }
-    var runs = std::json::array();
-    while (i < l.len) {
-        var j = i;
-        while (j < l.len && *colors.at(j) == *colors.at(i)) {
-            j += 1;
-        }
-        var r = std::json::object();
-        r.set("style", std::json::string(STYLES[*colors.at(i)]));
-        r.set("text", std::json::string(untab(l[i..j]).as_str()));
-        runs.add(move r);
-        i = j;
-    }
-    x.set("runs", move runs);
-    return x;
-}
-
-// code's text as shown: a tab as two spaces
-fn untab(s: str) -> std::string {
-    var out: std::string = {};
-    for (c) in s {
-        if (c == '\t') {
-            out.append("  ");
-        } else {
-            out.push(c);
-        }
-    }
-    return out;
-}
-
-// characters, not bytes
-fn utf8_len(s: str) -> usize {
-    var n: usize = 0;
-    for (i) in 0..s.len {
-        if ((s[i] & 0xC0) != 0x80) {
-            n += 1;
-        }
-    }
-    return n;
 }
 
 // ---------- character classes ----------
@@ -817,8 +762,9 @@ fn operator_len(s: str) -> usize {
 
 // ---------- sh ----------
 
-// a command's first word is a function, its arguments strings (numbers as numbers); # comments;
-// && | ; and $( start a command; $NAME is plain; a line after one ending in \ goes on with its command
+// a command's first word is a function, what's quoted a string, its other arguments plain; #
+// comments; && | ; and $( start a command; $NAME is plain; a line after one ending in \ goes on
+// with its command
 fn sh_line(l: str, c: carry&, colors: std::vec<u8>&) -> void {
     var p: usize = 0;
     var command = !c.continued;
@@ -855,47 +801,47 @@ fn sh_line(l: str, c: carry&, colors: std::vec<u8>&) -> void {
         // a word: up to a space (quotes keep spaces in)
         var e = p;
         while (e < l.len && !space(l[e])) {
-            if (l[e] == '"' || l[e] == '\'') {
-                val q = l[e];
-                e += 1;
-                while (e < l.len && l[e] != q) {
-                    e += 1;
-                }
-            }
-            if (e < l.len) {
-                e += 1;
-            }
+            e = quoted_end(l, e) ?? e + 1;
         }
         // VAR=value before the command
         val eq = l[p..e].find("=");
         if (command && eq != null && (ident_at(l, p) ?? 0) == p + (eq ?? 0)) {
             paint(colors, p + (eq ?? 0), p + (eq ?? 0) + 1, KW);
-            paint(colors, p + (eq ?? 0) + 1, e, STR);
-        } else if (command && ch == '.' && e > p + 1) {
-            // ./x, ../x: Shiki's shell grammar reads the dot as the source builtin
-            paint(colors, p, p + 1, FN);
-            paint(colors, p + 1, e, STR);
-            command = false;
+            quoted(l, p + (eq ?? 0) + 1, e, colors);
         } else if (command) {
             paint(colors, p, e, FN);
             command = false;
-        } else if (all_digits(l[p..e])) {
-            paint(colors, p, e, NUM);
         } else {
-            paint(colors, p, e, STR);
+            quoted(l, p, e, colors);
         }
         expansions(l, p, e, colors);
         p = e;
     }
 }
 
-fn all_digits(w: str) -> bool {
-    for (i) in 0..w.len {
-        if (!digit(w[i])) {
-            return false;
+// a word's "..." and '...' as strings
+fn quoted(l: str, from: usize, to: usize, colors: std::vec<u8>&) -> void {
+    var i = from;
+    while (i < to) {
+        val end = quoted_end(l, i);
+        if (end) {
+            paint(colors, i, end, STR);
         }
+        i = end ?? i + 1;
     }
-    return w.len > 0;
+}
+
+// where the "..." or '...' that starts at l[p] ends, if one does (\" doesn't end the first)
+fn quoted_end(l: str, p: usize) -> usize? {
+    val q = l[p];
+    if (q != '"' && q != '\'') {
+        return null;
+    }
+    var i = p + 1;
+    while (i < l.len && l[i] != q) {
+        i = either_len(q == '"' && l[i] == '\\', i + 2, i + 1);
+    }
+    return either_len(i < l.len, i + 1, l.len);
 }
 
 // inside a word: $NAME plain (not in '...' or after \), $(cmd starts a command
@@ -1081,7 +1027,7 @@ fn other_line(lang: str, l: str, c: carry&, colors: std::vec<u8>&) -> void {
     }
 }
 
-// Shiki's grammars for these colour int, double and the like as keywords
+// VS Code's grammars for these colour int, double and the like as keywords
 fn primitive_keywords(lang: str) -> bool {
     return lang == "c" || lang == "cpp" || lang == "zig" || lang == "csharp";
 }
