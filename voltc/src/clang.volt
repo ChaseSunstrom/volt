@@ -247,6 +247,41 @@ fn clang_parse(name: str, text: str, args: std::vec<str>&) -> clang_tu {
 
 // clang_parse with these CXTranslationUnit options
 fn clang_parse_opts(name: str, text: str, args: std::vec<str>&, opts: u32) -> clang_tu {
+    var tu = clang_parse_once(name, text, args, opts);
+    // a build running alongside may empty the cache of precompiled headers (save_headers), and each
+    // parse opens its own: those are made again
+    for (k) in 0..3 {
+        val p = lost_headers(args);
+        if (p == null || (tu.tu != null && tu.first_error() == null) || !save_headers(&*p)) {
+            break;
+        }
+        tu = clang_parse_once(name, text, args, opts);
+    }
+    return tu;
+}
+
+// headers precompiled in the cache: the file (in dir), and the text and clang's arguments that make it
+struct saved_headers {
+    path: std::string;
+    dir: std::string;
+    text: std::string;
+    args: std::vec<std::string>;
+}
+var saved_heads: std::vec<saved_headers> = {};
+
+// the precompiled headers args read, when their file is gone
+fn lost_headers(args: std::vec<str>&) -> saved_headers* {
+    for (h&) in saved_heads.items() {
+        for (a) in args.items() {
+            if (a == h.path.as_str() && !std::fs::exists(a)) {
+                return h;
+            }
+        }
+    }
+    return null;
+}
+
+fn clang_parse_once(name: str, text: str, args: std::vec<str>&, opts: u32) -> clang_tu {
     var owned: std::vec<std::string> = {};
     val res = clang_resource_dir();
     if (res) {

@@ -68,7 +68,8 @@ fn main() -> void {
 | variadic templates, number parameters, `auto` results that hang on the arguments, function-like macros | called as in C++, each call [worked out per use](#calls-worked-out-per-use) |
 | `std::string`, `std::vector`, `std::optional`, `std::function`... | Volt's own strings, slices, optionals and closures ([more](#strings-containers-and-callbacks)) |
 | a function that can throw | also a `try_` form returning the exception as an error ([more](#exceptions)) |
-| operators | methods and functions named after them: `op_add` (`+`), `op_sub`, `op_mul`, `op_div`, `op_rem`, `op_eq`, `op_ne`, `op_lt`, `op_le`, `op_gt`, `op_ge`, `op_index` (`[]`), `op_call` (`()`), `op_neg` (unary `-`), `op_not`, `op_add_assign` (`+=`)...; `operator=` is `assign(v)` |
+| operators | methods and functions named after them: `op_add` (`+`), `op_sub`, `op_mul`, `op_div`, `op_rem`, `op_eq`, `op_ne`, `op_lt`, `op_le`, `op_gt`, `op_ge`, `op_index` (`[]`), `op_call` (`()`), `op_neg` (unary `-`), `op_not`, `op_add_assign` (`+=`)...; `operator=` is `assign(v)`, and `operator<=>` gives `op_lt`, `op_le`, `op_gt` and `op_ge` (and `op_eq` when it's defaulted) |
+| a friend function declared in its class | a function beside the class: `ns::op_eq(&a, &b)` |
 | `operator T()` (explicit or not) | `to_T()`: `to_bool()`, `to_i32()`, `to_string()`; in a class template the name follows the template's spelling, so `template <class T> struct Box { operator T() const; }` gives `to_T()` on every instance |
 | a `T&&` parameter | `T`: Volt hands the value over and C++ moves from it |
 | a `T&&` result | `T`: a copy of what it refers to (for a class held by handle, a new object moved from it, or a borrowed handle when it can't be moved) |

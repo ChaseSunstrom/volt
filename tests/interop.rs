@@ -3702,3 +3702,47 @@ fn inventory_swift() {
     };
     inventory("swift", &[], &[("SWIFTC", &swiftc)]);
 }
+
+#[test]
+fn cpp_compare() {
+    // a class's <=> gives op_lt, op_le, op_gt and op_ge (and op_eq, when it's defaulted), one outside
+    // the class functions of the same names, and a friend defined in its class is a function: all
+    // three went missing without a word
+    let e = Env::new("cpp-compare");
+    for backend in ["c", "llvm"] {
+        assert_eq!(
+            ok(e.voltc(&["run", "cpp_compare.volt", "--backend", backend]), "voltc run cpp_compare.volt"),
+            "true true false false false\ntrue true\ntrue false\nfalse true volt-3\ntrue false\n",
+            "{backend}"
+        );
+    }
+}
+
+#[test]
+fn cpp_cache_emptied() {
+    // the precompiled headers going away while a build uses them, as when another one empties a full
+    // cache: they're made again, where a std::map "can't be made from nothing"
+    let e = Env::new("cpp-cache-emptied");
+    let cache = e.dir.join("cache");
+    let check = || {
+        let mut c = Command::new(&e.voltc);
+        c.args(["check", "cpp_stdlib.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", &cache);
+        c.stderr(std::process::Stdio::piped());
+        c
+    };
+    ok(check().output().unwrap(), "voltc check cpp_stdlib.volt");
+    let start = std::time::Instant::now();
+    ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
+    let whole = start.elapsed();
+    for part in [3, 5, 7] {
+        let run = check().spawn().unwrap();
+        std::thread::sleep(whole * part / 10);
+        for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
+            let f = f.unwrap().path();
+            if f.extension().is_some_and(|x| x == "pch") {
+                let _ = std::fs::remove_file(f); // (Windows keeps one that's open)
+            }
+        }
+        ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
+    }
+}

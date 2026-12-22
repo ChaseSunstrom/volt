@@ -3439,6 +3439,75 @@ fn op_name(name: str, operands: usize) -> str? {
     return null;
 }
 
+// what a C++20 <=> gives a class: C++ makes a < b and the rest out of it. Their Volt names, the
+// operators, and the calls that compare two operands with one (C++ picks between < and <=>); the
+// last, ==, comes only with a defaulted <=>, in a class that declares none itself
+val ORDER_NAMES: str[5] = { "op_lt", "op_le", "op_gt", "op_ge", "op_eq" };
+val ORDER_OPS: str[5] = { "<", "<=", ">", ">=", "==" };
+val ORDER_CALLS: str[4] = { "std::less<void>()(", "std::less_equal<void>()(", "std::greater<void>()(", "std::greater_equal<void>()(" };
+
+// the C++ up to the other operand for call ("a.op_lt(") when it's a method c, a <=>, gives: "(a < "
+fn order_call(c: clang::CXCursor, call: str) -> std::string? {
+    if (cursor_name(c).as_str() != "operator<=>") {
+        return null;
+    }
+    for (i) in 0..5 {
+        val end = fmt(".{}(", S(ORDER_NAMES[i]));
+        if (ends_with(call, end.as_str())) {
+            return fmt2("({} {} ", S(call[0..call.len - end.len()]), S(ORDER_OPS[i]));
+        }
+    }
+    return null;
+}
+
+// how many of those method m of class c, a <=>, gives
+fn orders_of(c: clang::CXCursor, m: clang::CXCursor) -> usize {
+    if (clang::clang_CXXMethod_isDefaulted(m) == 0) {
+        return 4;
+    }
+    for (ch&) in children(c).items() {
+        if (cursor_name(*ch).as_str() == "operator==") {
+            return 4;
+        }
+        for (f&) in friends_of(*ch).items() {
+            if (cursor_name(*f).as_str() == "operator==") {
+                return 4;
+            }
+        }
+    }
+    return 5;
+}
+
+// the functions a friend declaration in a class names (none for another member, or a friend class)
+fn friends_of(c: clang::CXCursor) -> std::vec<clang::CXCursor> {
+    var out: std::vec<clang::CXCursor> = {};
+    if (clang::clang_getCursorKind(c) != clang::CXCursor_FriendDecl) {
+        return out;
+    }
+    for (f&) in children(c).items() {
+        val k = clang::clang_getCursorKind(*f);
+        if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) {
+            put(&out, *f);
+        }
+    }
+    return out;
+}
+
+// is c's text in a class (a friend's: C++ has no ns::f for one declared nowhere else)
+fn in_class(c: clang::CXCursor) -> bool {
+    val k = clang::clang_getCursorKind(clang::clang_getCursorLexicalParent(c));
+    return k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl || k == clang::CXCursor_ClassTemplate;
+}
+
+// a function's name in a C++ call: ns::f, or f alone for a friend declared in its class, which C++
+// finds by its arguments
+fn call_name(c: clang::CXCursor) -> std::string {
+    if (in_class(c)) {
+        return cursor_name(c);
+    }
+    return cpp_qual(c);
+}
+
 // a function's parameters: clang_Cursor_getArgument's, or for a template (which it doesn't answer
 // for) the ParmDecls under it (a function type in its result has some of its own: int(int) in
 // std::function<int(int)>, so they're only the fallback)
@@ -4030,8 +4099,8 @@ attach fn callable_of(this: cpp_gen&, generics: str, head: str, has_params: bool
             }
         }
     }
-    var pick: std::string? = null;
-    if (self_arg == null || my_dot < my_call.len()) {
+    var pick = order_call(fn_cursor, my_call.as_str());
+    if (pick == null && (self_arg == null || my_dot < my_call.len())) {
         pick = pick_twin(fn_cursor, my_call.as_str(), tparams.len, my_dot);
     }
     if (pick != null) {
@@ -5125,16 +5194,31 @@ fn str_views(v: std::vec<std::string>&) -> std::vec<str> {
     return out;
 }
 
+// the comment for an operator Volt has no name for
+attach fn no_operator(this: cpp_gen&, c: clang::CXCursor) -> void {
+    this.line(fmt("// left out: {} (an operator Volt has no name for)", cpp_decl_text(c)).as_str());
+}
+
 attach fn free_fn(this: cpp_gen&, c: clang::CXCursor, tps: std::vec<std::string>&) -> void {
     var name = cursor_name(c);
     if (clang::clang_CXXMethod_isDeleted(c) != 0) {
         return;
     }
-    if (starts_with(name.as_str(), "operator")) {
-        name = S(op_name(name.as_str(), param_count(c)) ?? return);
-    }
     val tp = str_views(tps);
-    var call = cpp_qual(c);
+    if (name.as_str() == "operator<=>") {
+        for (i) in 0..4 {
+            this.callable(generics_text(tps).as_str(), fmt("fn {}(", S(ORDER_NAMES[i])).as_str(), false, c, { vty: S("bool") }, ORDER_CALLS[i], null, extra_types(tps).as_str(), &tp, ORDER_NAMES[i]);
+        }
+        return;
+    }
+    if (starts_with(name.as_str(), "operator")) {
+        val on = op_name(name.as_str(), param_count(c));
+        if (on == null) {
+            this.no_operator(c);
+        }
+        name = S(on ?? return);
+    }
+    var call = call_name(c);
     if (tps.len > 0) {
         call = cpp_template_ref(call.as_str(), tps.len);
     }
@@ -5853,8 +5937,18 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
                 // the Volt name as for any method (operators by their op_ names)
                 val cn = cursor_name(*ch);
                 var pn = vname(cn.as_str());
+                if (cn.as_str() == "operator<=>") {
+                    for (i) in 0..4 {
+                        this.per_use(fmt2("attach fn {}(this: {}&", S(ORDER_NAMES[i]), S(self_ty)).as_str(), fmt2("{}.{}(", S(obj), S(ORDER_NAMES[i])).as_str(), true);
+                    }
+                    continue;
+                }
                 if (starts_with(cn.as_str(), "operator")) {
-                    pn = S(op_name(cn.as_str(), param_count(*ch) + 1) ?? continue);
+                    val on = op_name(cn.as_str(), param_count(*ch) + 1);
+                    if (on == null) {
+                        this.no_operator(*ch);
+                    }
+                    pn = S(on ?? continue);
                 }
                 if (!is_static_cursor(*ch)) {
                     this.per_use(fmt2("attach fn {}(this: {}&", move pn, S(self_ty)).as_str(), fmt2("{}.{}(", S(obj), copy cn).as_str(), true);
@@ -5891,6 +5985,7 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
             if (ret) {
                 vn_m = fmt("to_{}", type_word(ret.vty.as_str()));
             } else {
+                this.line(fmt2("// left out: {}::{} (its type has no Volt form)", S(q), copy mn).as_str());
                 continue;
             }
             if (gen.len > 0) {
@@ -5902,7 +5997,18 @@ attach fn member_list(this: cpp_gen&, c: clang::CXCursor, self_ty: str, cpp_self
             if (is_static) {
                 continue;
             }
-            vn_m = S(op_name(mn.as_str(), param_count(*ch) + 1) ?? continue);
+            if (mn.as_str() == "operator<=>") {
+                for (i) in 0..orders_of(c, *ch) {
+                    val head = fmt2("attach fn {}(this: {}&", S(ORDER_NAMES[i]), S(self_ty));
+                    this.callable(my_gen.as_str(), head.as_str(), true, *ch, { vty: S("bool") }, fmt2("{}.{}(", S(obj), S(ORDER_NAMES[i])).as_str(), self_arg, my_extra.as_str(), &my_tp, fmt2("{}::{}", S(q), copy mn).as_str());
+                }
+                continue;
+            }
+            val on = op_name(mn.as_str(), param_count(*ch) + 1);
+            if (on == null) {
+                this.no_operator(*ch);
+            }
+            vn_m = S(on ?? continue);
             if (vn_m.as_str() == "assign") {
                 // what it returns (the object again) isn't needed
                 ret = { vty: S("void") };
@@ -7582,6 +7688,76 @@ attach fn scan(this: cpp_gen&, c: clang::CXCursor, vpath: str) -> void {
     }
 }
 
+// a function or function template (once, however often it's declared)
+attach fn function(this: cpp_gen&, c: clang::CXCursor) -> void {
+    if (!this.first_decl(c) || clang::clang_getCursorAvailability(c) == clang::CXAvailability_NotAvailable) {
+        return; // (deleted: <charconv>'s to_chars of a bool)
+    }
+    if (clang::clang_getCursorKind(c) == clang::CXCursor_FunctionDecl) {
+        val none: std::vec<std::string> = {};
+        this.free_fn(c, &none);
+        return;
+    }
+    val tps = this.template_params(c, false);
+    if (tps) {
+        if (!constrained(c)) {
+            this.free_fn(c, &tps);
+            return;
+        }
+    }
+    // non-type, template-template or constrained parameters: per use (an operator by its op_ name, as
+    // free_fn has it)
+    this.function_per_use(c);
+}
+
+// function c by its Volt name, each call worked out by clang where it's made
+attach fn function_per_use(this: cpp_gen&, c: clang::CXCursor) -> void {
+    val cn = cursor_name(c);
+    if (cn.as_str() == "operator<=>") {
+        for (i) in 0..4 {
+            this.per_use(fmt("fn {}(", S(ORDER_NAMES[i])).as_str(), ORDER_CALLS[i], false);
+        }
+        return;
+    }
+    var pn = vname(cn.as_str());
+    if (starts_with(cn.as_str(), "operator")) {
+        val on = op_name(cn.as_str(), param_count(c));
+        if (on == null) {
+            this.no_operator(c);
+        }
+        pn = S(on ?? return);
+    }
+    this.per_use(fmt("fn {}(", move pn).as_str(), fmt("{}(", call_name(c)).as_str(), false);
+}
+
+// the friend functions class c declares with a parameter of its type, which is how C++ finds one no
+// namespace declares: functions beside the class, a class template's worked out per use (each
+// instance has its own)
+attach fn friends(this: cpp_gen&, c: clang::CXCursor) -> void {
+    val q = cpp_qual(c);
+    for (ch&) in children(c).items() {
+        for (f&) in friends_of(*ch).items() {
+            var takes = false;
+            for (p&) in params_of(*f).items() {
+                val t = clang::clang_getNonReferenceType(clang::clang_getCursorType(*p));
+                if (cpp_qual(clang::clang_getTypeDeclaration(t)).as_str() == q.as_str()) {
+                    takes = true;
+                }
+            }
+            if (!takes) {
+                continue;
+            }
+            if (clang::clang_getCursorKind(c) == clang::CXCursor_ClassTemplate) {
+                if (this.first_decl(*f) && clang::clang_getCursorAvailability(*f) != clang::CXAvailability_NotAvailable) {
+                    this.function_per_use(*f);
+                }
+            } else {
+                this.function(*f);
+            }
+        }
+    }
+}
+
 // the Volt source for the declarations under c
 attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
     val from = this.aliases.len;
@@ -7615,6 +7791,7 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
             this.line("}");
         } else if ((k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl) && clang::clang_isCursorDefinition(*ch) != 0) {
             this.class(*ch, null);
+            this.friends(*ch);
             this.nested(*ch);
         } else if (k == clang::CXCursor_VarDecl) {
             // (not a class's static member, defined out here: <locale>'s collate<C>::id)
@@ -7646,47 +7823,15 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
             }
             if (n > 0) {
                 this.class(*ch, copy tps);
+                this.friends(*ch);
                 if (this.specialized.get(cpp_qual(*ch).as_str()) != null) {
                     this.special_twin(*ch);
                 }
             }
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enum_decl(*ch);
-        } else if ((k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) && this.first_decl(*ch)) {
-            if (clang::clang_getCursorAvailability(*ch) == clang::CXAvailability_NotAvailable) {
-                continue; // (deleted: <charconv>'s to_chars of a bool)
-            }
-            if (k == clang::CXCursor_FunctionDecl) {
-                val none: std::vec<std::string> = {};
-                this.free_fn(*ch, &none);
-            } else {
-                val tps = this.template_params(*ch, false);
-                var typed = false;
-                if (tps) {
-                    if (!constrained(*ch)) {
-                        this.free_fn(*ch, &tps);
-                        typed = true;
-                    }
-                }
-                if (!typed) {
-                    // non-type, template-template or constrained parameters: per use (an operator
-                    // by its op_ name, as free_fn has it)
-                    val cn = cursor_name(*ch);
-                    var pn = vname(cn.as_str());
-                    var named = true;
-                    if (starts_with(cn.as_str(), "operator")) {
-                        val on = op_name(cn.as_str(), param_count(*ch));
-                        if (on) {
-                            pn = S(on);
-                        } else {
-                            named = false;
-                        }
-                    }
-                    if (named) {
-                        this.per_use(fmt("fn {}(", move pn).as_str(), fmt("{}(", cpp_qual(*ch)).as_str(), false);
-                    }
-                }
-            }
+        } else if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) {
+            this.function(*ch);
         } else if (k == clang::CXCursor_MacroDefinition && clang::clang_Cursor_isMacroFunctionLike(*ch) != 0 && clang::clang_Cursor_isMacroBuiltin(*ch) == 0 && this.scope.len() == 0 && !this.skip(*ch)) {
             // a function-like macro: each call is expanded where it's made
             val mn = cursor_name(*ch);
@@ -7843,6 +7988,7 @@ attach fn nested(this: cpp_gen&, c: clang::CXCursor) -> void {
         val k = clang::clang_getCursorKind(*ch);
         if ((k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl) && clang::clang_isCursorDefinition(*ch) != 0 && cursor_name(*ch).len() > 0) {
             this.class(*ch, null);
+            this.friends(*ch);
             this.nested(*ch);
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enum_decl(*ch);
@@ -8857,9 +9003,23 @@ attach fn probe_head(this: cpp_gen&) -> void {
     var with = copy args;
     put(&with, "-include-pch");
     put(&with, this.c.intern(copy path));
+    var head: saved_headers* = null;
+    for (h&) in saved_heads.items() {
+        if (h.path.as_str() == path.as_str()) {
+            head = h;
+        }
+    }
+    if (head == null) {
+        var owned: std::vec<std::string> = {};
+        for (a) in args.items() {
+            put(&owned, S(a));
+        }
+        put(&saved_heads, { path: copy path, dir: move dir, text: move text, args: move owned });
+        head = saved_heads.at(saved_heads.len - 1);
+    }
     for (round) in 0..2 {
         if (round == 1 || !std::fs::exists(path.as_str())) {
-            if (!save_headers(text.as_str(), &args, dir.as_str(), path.as_str())) {
+            if (head == null || !save_headers(&*head)) {
                 return;
             }
         }
@@ -8879,8 +9039,9 @@ attach fn probe_head(this: cpp_gen&) -> void {
 // how many precompiled headers Volt's cache keeps: past it, all of them go
 val MAX_PCH: usize = 32;
 
-// text's headers precompiled at path (in dir); false when they can't be
-fn save_headers(text: str, args: std::vec<str>&, dir: str, path: str) -> bool {
+// precompiles h into its file; false when it can't be
+fn save_headers(h: saved_headers&) -> bool {
+    val (dir, path) = (h.dir.as_str(), h.path.as_str());
     std::fs::create_dir_all(dir) catch |e| { return false; };
     val had = std::fs::list_dir(dir) catch |e| { return false; };
     if (had.len >= MAX_PCH) {
@@ -8890,14 +9051,12 @@ fn save_headers(text: str, args: std::vec<str>&, dir: str, path: str) -> bool {
             }
         }
     }
-    var as_header = copy *args;
-    for (a&) in as_header.items() {
-        if (*a == "c++") {
-            *a = "c++-header";
-        }
+    var as_header: std::vec<str> = {};
+    for (a&) in h.args.items() {
+        put(&as_header, if (a.as_str() == "c++") "c++-header" else a.as_str());
     }
     // CXTranslationUnit_ForSerialization
-    val tu = clang_parse_opts("volt_cpp_headers.hpp", text, &as_header, 16);
+    val tu = clang_parse_opts("volt_cpp_headers.hpp", h.text.as_str(), &as_header, 16);
     if (tu.tu == null || tu.first_error() != null) {
         return false;
     }
