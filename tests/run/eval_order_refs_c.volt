@@ -1,5 +1,6 @@
-// (eval_order.volt with the C backend) operands, arguments and literal entries are evaluated left to right on both backends: a variable read
-// before a call that changes it gives its value of before the call
+// (eval_order_refs.volt with the C backend) operands, arguments and literal entries are evaluated
+// left to right on both backends: a variable read before a call that changes it gives its value of
+// before the call
 use std::io;
 
 struct pair {

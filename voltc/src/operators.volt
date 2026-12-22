@@ -1122,7 +1122,7 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     // a C enum's place computes on its number, and takes the result back
     val place_ty = l.ty;
     val lty = this.c_enum_tag(place_ty) ?? place_ty;
-    var r = this.c_enum_view(try this.expr(re, lty));
+    val r = this.c_enum_view(try this.expr(re, lty));
     // evaluate the target once
     var pre: std::vec<u32> = {};
     var target = l.c;
@@ -1145,16 +1145,11 @@ attach fn assign(this: checker&, op: binop?, le: expr&, re: expr&, span: span) -
     var cur = l;
     cur.c = target;
     cur = this.c_enum_view(cur);
-    if (!r.pure) {
-        // the place is read before a value that may change it (`x += next(&x)` adds to the old x)
-        var pair: std::vec<tval> = {};
-        put(&pair, cur);
-        put(&pair, r);
-        for (s&) in this.seq_vals(&pair).items() {
-            put(&pre, *s);
-        }
-        cur = *pair.at(0);
-        r = *pair.at(1);
+    if (!r.pure && this.reads_shared(cur.c)) {
+        // it's read before r runs, which might change it
+        val t = this.tmp_local("s", cur.ty);
+        put(&pre, this.ir.decl(t.id, cur.c));
+        cur.c = t.c;
     }
     var v = vnew(0, 0);
     val is_ptr = this.t.get(lty);
@@ -1425,7 +1420,7 @@ attach fn op_pair(this: checker&, op: binop, a: tval, b: tval, ae: expr&, be: ex
     var pair: std::vec<tval> = {};
     put(&pair, a);
     put(&pair, b);
-    var pre = this.seq_impure(&pair, false); // (an operand passed by reference must stay the variable itself)
+    var pre = this.seq_sides(&pair);
     var recv = *pair.at(0);
     var arg = *pair.at(1);
     var args: std::vec<expr> = {};
