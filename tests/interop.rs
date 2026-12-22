@@ -3349,3 +3349,14 @@ fn cpp_default_between() {
         assert_eq!(ok(e.voltc(&["run", "cpp_default_between.volt", "--backend", backend]), "voltc run cpp_default_between.volt"), "15 4\n8\n1.5 8\n12 12\n", "{backend}");
     }
 }
+
+#[test]
+fn cpp_array_fields() {
+    // array members (numbers, text, enums, pointers, classes, arrays of arrays) are the Volt
+    // struct's fields, in a class and in a class template
+    let e = Env::new("cpp-array-fields");
+    let want = "97 2 60 9\nBLUE 8 5\n84\n1.25 120 8\n15 98\nn 6\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_array_fields.volt", "--backend", backend]), "voltc run cpp_array_fields.volt"), want, "{backend}");
+    }
+}

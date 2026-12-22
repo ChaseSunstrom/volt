@@ -5228,6 +5228,28 @@ attach fn pads(this: cpp_gen&, from: u64, to: u64, big: bool, n: u32&, align: u6
     }
 }
 
+// the Volt type of a field of C++ type t, laid out as C++ lays it out: an array by its
+// elements; none for a class held by handle, or one of the C++ library's inside an array
+attach fn field_type(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&) -> std::string? {
+    val ct = clang::clang_getCanonicalType(t);
+    if (ct.kind != clang::CXType_ConstantArray) {
+        if (this.handle_of(t) != null) {
+            return null;
+        }
+        return this.vtype(t, tparams);
+    }
+    // (the element as written: a class template's T by its name)
+    val et = clang::clang_getArrayElementType(if (t.kind == clang::CXType_ConstantArray) t else ct);
+    val n = clang::clang_getArraySize(ct);
+    if (n <= 0 || std_template(et) != null || (clang::clang_getCanonicalType(et).kind == clang::CXType_Enum && !this.enum_fits(et))) {
+        return null;
+    }
+    var v = this.field_type(et, tparams) ?? return null;
+    // (the outermost length last: C++'s T f[2][3] is T[3][2])
+    v.append(fmt("[{}]", unum(@cast<u64>(n))).as_str());
+    return v;
+}
+
 // a class's struct: its public fields at their offsets, padding around them (so Volt's layout is
 // C++'s); false when that can't be done (its alignment comes from something padding can't copy, or
 // a field sits where Volt's alignment of its type wouldn't put it: an aligned typedef's)
@@ -5253,10 +5275,15 @@ attach fn class_struct(this: cpp_gen&, c: clang::CXCursor, vname_: str, q: str) 
         }
         val ft = clang::clang_getCursorType(*f);
         // (a class held by handle isn't laid out as C++ lays it out: its bytes are padding)
-        if (ft.kind == clang::CXType_LValueReference || ft.kind == clang::CXType_RValueReference || this.handle_of(ft) != null) {
+        var form: std::string? = null;
+        if (ft.kind != clang::CXType_LValueReference && ft.kind != clang::CXType_RValueReference) {
+            form = this.field_type(ft, &none);
+        }
+        if (form == null) {
+            this.line(fmt2("// left out: field {} ({} has no Volt form; @cpp reads it)", cpp_qual(*f), type_spelling(ft)).as_str());
             continue;
         }
-        val vt = this.vtype(ft, &none) ?? continue;
+        val vt = form ?? continue;
         val bits = clang::clang_Cursor_getOffsetOfField(*f);
         // the canonical type's alignment is the one Volt gives the field's type (vtype maps that):
         // an aligned typedef's, past or below it, isn't (T-0627)
@@ -5338,10 +5365,7 @@ attach fn class(this: cpp_gen&, c: clang::CXCursor, tps: std::vec<std::string>?)
         for (ch&) in children(c).items() {
             if (clang::clang_getCursorKind(*ch) == clang::CXCursor_FieldDecl) {
                 // a class held by handle isn't laid out as C++ lays it out
-                var vt: std::string? = null;
-                if (this.handle_of(clang::clang_getCursorType(*ch)) == null) {
-                    vt = this.vtype(clang::clang_getCursorType(*ch), &tp);
-                }
+                val vt = this.field_type(clang::clang_getCursorType(*ch), &tp);
                 if (vt) {
                     this.line(fmt2("{}: {};", vname(cursor_name(*ch).as_str()), copy vt).as_str());
                 } else {
@@ -5956,7 +5980,7 @@ attach fn template_ok(this: cpp_gen&, c: clang::CXCursor) -> bool {
         }
         if (k == clang::CXCursor_FieldDecl) {
             val ft = clang::clang_getCursorType(*ch);
-            if (!is_public(*ch) || this.handle_of(ft) != null || this.vtype(ft, &tp) == null || layout_attr_field(*ch)) {
+            if (!is_public(*ch) || this.field_type(ft, &tp) == null || layout_attr_field(*ch)) {
                 return false;
             }
         }
