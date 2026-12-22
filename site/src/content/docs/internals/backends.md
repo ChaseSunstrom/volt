@@ -16,8 +16,10 @@ comment naming its Volt declaration.
 Checked arithmetic becomes calls to the prelude's `volt_add_i32` and friends, which use the C
 compiler's overflow builtins; release builds use plain wrapping arithmetic.
 
-`emit-c -o DIR` splits the output into `volt.h`, one `.c` per source file, `glue.c` and
-`runtime.c`, with a `program.c` that includes them.
+`emit-c -o DIR` splits the output into `prelude.h`, `runtime.c`, `volt.h`, one `.c` per source file
+and `glue.c`, with a `program.c` that includes them. The C headers a program imports are in
+`volt.h`, after the runtime, so none of their macros reaches it. Each name of one that the program's
+own C uses too is put back to what it was once the headers are read (`#pragma push_macro`).
 
 ## lgen: LLVM
 

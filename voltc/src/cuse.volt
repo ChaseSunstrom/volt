@@ -447,7 +447,7 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         },
         .COMPLEX(e) => {
             ret = fmt("volt_{}", S(complex_name(e)));
-            body = fmt3("{} _Complex volt_z = {}; {} volt_o; volt_o.re = __real__ volt_z; volt_o.im = __imag__ volt_z; return volt_o;", S(e), copy call, copy ret);
+            body = fmt3("{} _Complex volt_z = {}; {} volt_o; volt_o.volt_re = __real__ volt_z; volt_o.volt_im = __imag__ volt_z; return volt_o;", S(e), copy call, copy ret);
         },
         default => {
             ret = m.c_text(&rc, &x.c_names) ?? return fail(span, fmt2("{} gives a {}, which Volt has no type for", copy shown, type_spelling(clang::clang_getCanonicalType(r))));

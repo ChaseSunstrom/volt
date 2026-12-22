@@ -7,3 +7,5 @@
 // expect: 6 105 6
 // expect: 3 24
 // expect: 1.5 2.5
+// expect: 3 12
+// expect: 6

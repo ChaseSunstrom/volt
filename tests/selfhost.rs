@@ -31,7 +31,7 @@ fn checks_itself_and_emits_readable_c() {
     let own = Command::new(&exe).arg("check").args(&srcs).arg("--std").arg(&std_dir).output().unwrap();
     assert!(own.status.success(), "the self-hosted checker rejects its own sources ({}):\n{}", own.status, String::from_utf8_lossy(&own.stderr));
     // the readable C: emit-c -o DIR of tests/cgen/point.volt matches the reviewed files in tests/cgen/point
-    // (volt.h from its types on: the prelude before them has its own tests), and builds and runs.
+    // (all but prelude.h, which is runtime/prelude.h after a few #defines), and builds and runs.
     // VOLT_BLESS=1 rewrites them
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cgen-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -42,9 +42,11 @@ fn checks_itself_and_emits_readable_c() {
     let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     names.sort();
     for n in &names {
-        let mut text = std::fs::read_to_string(dir.join(n)).unwrap();
-        if n == "volt.h" {
-            text = text[text.find("// ---------- types").expect("volt.h has a types section")..].to_string();
+        let text = std::fs::read_to_string(dir.join(n)).unwrap();
+        if n == "prelude.h" {
+            let own = std::fs::read_to_string(root.join("runtime/prelude.h")).unwrap();
+            assert!(text.trim_end().ends_with(own.trim_end()), "prelude.h doesn't end with runtime/prelude.h:\n{text}");
+            continue;
         }
         if std::env::var_os("VOLT_BLESS").is_some() {
             std::fs::create_dir_all(&snap).unwrap();

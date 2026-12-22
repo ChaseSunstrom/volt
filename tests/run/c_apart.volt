@@ -28,6 +28,10 @@ fn main() -> void {
     val x: c::box = { width: 2, height: 3 };
     std::println("{} {}", x.height, c::box_area(&x, 4));
     std::println("{} {}", a::strtold("1.5", null) as f64, b::strtold("2.5", null) as f64);
+    var d: c::door = {};
+    c::door_set_open_(&d, 3);
+    std::println("{} {}", c::door_get_open_(&d), c::door_sum(&d, 4));
+    std::println("{}", c::both(n, 6).total);
 }
 // expect: 1 55
 // expect: 8 100000 44 6
@@ -36,3 +40,5 @@ fn main() -> void {
 // expect: 6 105 6
 // expect: 3 24
 // expect: 1.5 2.5
+// expect: 3 12
+// expect: 6
