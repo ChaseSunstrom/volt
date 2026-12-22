@@ -3729,17 +3729,7 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
         if (args.len != 1) {
             return fails(span, "@typeof(x) takes one value");
         }
-        var e: expr* = null;
-        match (*args.at(0)) {
-            .EXPR(x&) => { e = x; },
-            .TYPE(t) => {
-                match (t.kind) {
-                    .PATH(p) => { e = this.keep_expr({ kind: expr_kind::PATH(copy p), span: t.span }); },
-                    default => { return fails(t.span, "expected a value"); },
-                }
-            },
-        }
-        val x = e ?? return fails(span, "");
+        val x = try this.garg_value(args.at(0));
         // compile-time values have types; runtime expressions are type checked (not run)
         if (this.ct.len == 1 && !this.is_ct_expr(x)) {
             match (x.kind) {
@@ -3752,6 +3742,22 @@ attach fn ct_builtin(this: checker&, name: str, gargs: std::vec<garg>&, args: st
                     }
                 },
                 default => {},
+            }
+            // a runtime expression is checked for its type only, as the running fn's code: nothing
+            // runs, and what it would move isn't moved
+            if (env == this.cx.env) {
+                val before = copy this.cx.moved;
+                var frames: std::vec<ct_frame> = {};
+                swap(&this.ct, &frames);
+                val r = this.expr(x, null);
+                swap(&this.ct, &frames);
+                this.cx.moved = copy before;
+                val rt = r catch |e| {
+                    // (or one of compile-time values only)
+                    val c = this.ct_expr(x, null) catch return copy e;
+                    return cval::TYPE(this.ct_type_of(&c));
+                };
+                return cval::TYPE(rt.ty);
             }
         }
         val v = try this.ct_expr(x, null);
