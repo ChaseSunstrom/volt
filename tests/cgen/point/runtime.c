@@ -318,7 +318,10 @@ int __stdcall volt_SetConsoleOutputCP(unsigned) VOLT_WINAPI("SetConsoleOutputCP"
    line, split as the C runtime splits it: the program's name first, where a quote only hides spaces;
    then 2n backslashes before a quote are n and a quoting quote, 2n + 1 are n and a quote, and two
    quotes inside quotes are one */
+static bool volt_win_args_read;
 static void volt_win_args(void) {
+    if (volt_win_args_read) return;
+    volt_win_args_read = true;
     const uint16_t *w = volt_GetCommandLineW();
     int n = volt_WideCharToMultiByte(65001, 0, w, -1, 0, 0, 0, 0); /* with its NUL */
     if (n <= 1) return;
@@ -388,8 +391,19 @@ void volt_rt_binary_stdio(void) {
     volt_win_args();
 }
 #endif
-int volt_rt_argc(void) { return volt_argc; }
-volt_str volt_rt_arg(int i) { return (volt_str){ (const uint8_t *)volt_argv[i], volt_strlen(volt_argv[i]) }; }
+/* (a program the bootstrap compiled has main's still: its main doesn't call volt_rt_binary_stdio) */
+int volt_rt_argc(void) {
+#if defined(_WIN32)
+    volt_win_args();
+#endif
+    return volt_argc;
+}
+volt_str volt_rt_arg(int i) {
+#if defined(_WIN32)
+    volt_win_args();
+#endif
+    return (volt_str){ (const uint8_t *)volt_argv[i], volt_strlen(volt_argv[i]) };
+}
 /* bolt hot's sampler (voltc --profiler builds only; Linux on x86-64 and aarch64). Every 100 us of the
    process's CPU time a SIGPROF records the interrupted pc and the frame-pointer chain above it, and at
    exit the samples go to $VOLT_PROFILE_OUT: "VPROF001", the interval in ns, the number of words, then

@@ -317,6 +317,8 @@ namespace process {
             var n = platform::wide(name) ?? return;
             var none: u16 = 0;
             win::_wputenv_s(n.ptr, &none); // an empty value removes it
+            // (one that was set to nothing the CRT doesn't have, so it leaves it to Windows)
+            win::SetEnvironmentVariableW(n.ptr, @cast<u16*>(0));
         } else {
             var n = std::string::from(name);
             unsetenv(n.c_str());

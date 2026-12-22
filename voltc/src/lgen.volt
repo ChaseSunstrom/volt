@@ -1972,6 +1972,19 @@ attach fn convert(this: lg&, v: llvm::LLVMOpaqueValue*, from: u32, to: u32) -> l
         return llvm::LLVMBuildZExt(this.b, v, tl, "");
     }
     if (fk == llvm::LLVMIntegerTypeKind && this.is_fp(tk)) {
+        if (tk == llvm::LLVMHalfTypeKind && llvm::LLVMGetIntTypeWidth(fl) > 16) {
+            // 65520 is the first that rounds to infinity, and stands for all past it: a 128-bit int's
+            // conversion is a call only libgcc has, and LLVM 23 takes a power of two for one an f16
+            // holds exactly however large it is (2^17 read back as 131072)
+            val signed = this.int_signed(from);
+            val most = llvm::LLVMConstInt(fl, 65520, 0);
+            var near = llvm::LLVMBuildSelect(this.b, llvm::LLVMBuildICmp(this.b, if (signed) llvm::LLVMIntSGT else llvm::LLVMIntUGT, v, most, ""), most, v, "");
+            if (signed) {
+                val least = llvm::LLVMConstNeg(most);
+                near = llvm::LLVMBuildSelect(this.b, llvm::LLVMBuildICmp(this.b, llvm::LLVMIntSLT, v, least, ""), least, near, "");
+            }
+            return llvm::LLVMBuildSIToFP(this.b, this.convert(near, from, I32), tl, "");
+        }
         if (this.int_signed(from)) {
             return llvm::LLVMBuildSIToFP(this.b, v, tl, "");
         }
