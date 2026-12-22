@@ -842,19 +842,23 @@ attach fn cpp_dyn_fits(this: checker&, d: u32, rv: tval?, static_ty: u32?) -> bo
     }
 }
 
-// the type static fn d is attached to, as its receiver names it ("T" when that's generic), for an
-// error saying to call it through its type
-attach fn static_owner(this: checker&, d: u32) -> std::string {
+// the type static fn d is attached to (null: d isn't one, or it's generic)
+attach fn static_of(this: checker&, d: u32) -> u32? {
     match (this.recv_of(d)) {
         .STATIC(pat) => {
-            val p = pat ?? return S("T");
+            val p = pat ?? return null;
             val gps = this.fn_generics(d);
             var binds = none_binds(gps.len);
-            val t = this.recv_pat_type(p, gps, &binds, this.decls.at(@cast<usize>(d)).ns) ?? return S("T");
-            return this.ty_name(t);
+            return this.recv_pat_type(p, gps, &binds, this.dl(d).ns);
         },
-        default => { return S("T"); },
+        default => { return null; },
     }
+}
+
+// that type as its receiver names it ("T" when it's generic), for an error saying to call it through its type
+attach fn static_owner(this: checker&, d: u32) -> std::string {
+    val t = this.static_of(d) ?? return S("T");
+    return this.ty_name(t);
 }
 
 // a receiver pattern's type; `this: T*` takes its receiver like `this: T&`
