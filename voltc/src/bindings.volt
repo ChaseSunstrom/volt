@@ -88,6 +88,8 @@ struct bind {
     // declares them in)
     layout: std::vec<u32> = {};
     uses_str: bool = false;
+    // the types (see plain) whose names in Go or Ruby another of the package's has: Result, beside result
+    twins: std::vec<std::string> = {};
     // the export fns' C names, once c_named has asked
     exported: std::vec<str> = {};
     // structs whose fields are being looked at (a pointer back to one is fine: C declares them first)
@@ -1922,17 +1924,101 @@ attach fn relay_shim(this: bind&, k: u32, out: std::string&) -> void {
 attach fn local(this: bind&, name: str) -> std::string {
     var n = this.plain(name);
     // (Java's types are inside a class of the package's name, which none of them can have)
-    if (has_type(this.lang, n.as_str()) || (this.lang == "java" && n.as_str() == this.pkg)) {
+    if (has_type(this.lang, n.as_str()) || is_named(&this.twins, n.as_str()) || (this.lang == "java" && n.as_str() == this.pkg) || this.own_member(n.as_str())) {
         n.push('_');
     }
     return n;
+}
+
+// is n a class that has a member of its own named n (a handle release's release()), in a language
+// that can't have that?
+attach fn own_member(this: bind&, n: str) -> bool {
+    val l = this.lang;
+    if (l != "cpp" && l != "csharp" && l != "dart") {
+        return false;
+    }
+    if (has_word(own_methods(l), n)) {
+        for (s&) in this.handles.items() {
+            if (this.plain(this.c.si(*s).name).as_str() == n) {
+                return true;
+            }
+        }
+    }
+    if (l == "dart") {
+        // (what an enum has there, and an error set's exception)
+        val of_enum: str[] = { "index", "of", "value", "values" };
+        val of_error: str[] = { "code", "name" };
+        for (e&) in this.enums.items() {
+            if (has_word(of_enum, n) && this.plain(this.c.ei(*e).name).as_str() == n) {
+                return true;
+            }
+        }
+        for (t&) in this.codes.items() {
+            if (has_word(of_error, n) && this.plain(this.short(*t).as_str()).as_str() == n) {
+                return true;
+            }
+        }
+        return n == "of"; // (a struct's constructor)
+    }
+    return false;
+}
+
+// a declared type's name (see local) where the code uses it: one a local or a member there has too
+// (user, value, r), which would hide the type, by its full name
+attach fn used(this: bind&, name: str) -> std::string {
+    val n = this.local(name);
+    val l = this.lang;
+    if (l == "zig") {
+        if (has_word(ZIG_FNS, n.as_str())) {
+            return fmt("volt_file.{}", copy n);
+        }
+        return this.zig_mark(name);
+    }
+    val words = locals_of(l);
+    if (words.len == 0 || (n.len() > 1 && !has_word(words, n.as_str()) && !has_prefix(words, n.as_str()))) {
+        return n;
+    }
+    if (l == "cpp") {
+        return fmt2("::{}::{}", S(this.pkg), copy n);
+    }
+    if (l == "csharp") {
+        return fmt2("global::{}.{}", S(this.pkg), copy n);
+    }
+    if (l == "rust") {
+        return fmt("self::{}", copy n);
+    }
+    if (l == "dart") {
+        return fmt("{}$type", copy n); // (a typedef of dart_text's)
+    }
+    return fmt2("{}.{}", S(this.pkg), copy n);
+}
+
+// what the locals and members of the code lang's bindings generate are called (besides names of one
+// letter), for the languages whose types' names they would hide
+fn locals_of(lang: str) -> str[..] {
+    if (lang == "cpp") {
+        return CPP_LOCALS[..];
+    }
+    if (lang == "csharp") {
+        return CS_LOCALS[..];
+    }
+    if (lang == "java") {
+        return JAVA_LOCALS[..];
+    }
+    if (lang == "rust") {
+        return RUST_GENERICS[..];
+    }
+    if (lang == "dart") {
+        return DART_LOCALS[..];
+    }
+    return NO_WORDS[..];
 }
 
 // can't a type of the package's be called n in lang's bindings: a word lang keeps, or a type (or a
 // module, or a helper) their code names, which would then mean the package's?
 fn has_type(lang: str, n: str) -> bool {
     if (lang == "cpp") {
-        return c_taken(n) || has_word(CPP_OWN, n);
+        return c_taken(n) || has_word(CPP_OWN, n) || has_prefix(CPP_OWN, n);
     }
     if (lang == "rust") {
         val words: str[] = { "Self", "std", "raw", "TABLE", "AsRef", "Box", "Drop", "Error", "Fn", "FnMut", "Option", "Result", "String", "Vec", "Volt*" };
@@ -1947,11 +2033,13 @@ fn has_type(lang: str, n: str) -> bool {
     if (lang == "csharp") {
         // (the first line's are words C# reads specially where a type is named)
         val words: str[] = { "var", "dynamic", "record", "nint", "nuint", "partial", "where", "yield", "await", "async", "nameof", "notnull", "unmanaged", "managed", "scoped", "required", "file", "field", "extension", "allows", "union", "closed", "global",
-            "System", "Action", "Api", "ArgumentException", "Callback", "Callbacks", "Dictionary", "Encoding", "Exception", "Func", "GC", "GCHandle", "IDisposable", "IEnumerable", "IntPtr", "Interlocked", "InvalidOperationException", "LayoutKind", "LibraryImport", "List", "Marshal", "Math", "Native", "NativeMemory", "ObjectDisposedException", "SafeHandle", "Span", "StructLayout", "UnmanagedCallersOnly", "Volt*" };
+            "System", "Action", "Api", "ArgumentException", "FromC", "ToC", "Callback", "Callbacks", "Dictionary", "Encoding", "Exception", "Func", "GC", "GCHandle", "IDisposable", "IEnumerable", "IntPtr", "Interlocked", "InvalidOperationException", "LayoutKind", "LibraryImport", "List", "Marshal", "Math", "Native", "NativeMemory", "ObjectDisposedException", "SafeHandle", "Span", "StructLayout", "UnmanagedCallersOnly", "Volt*" };
         return cs_keyword(n) || has_word(words, n) || has_prefix(words, n);
     }
     if (lang == "java") {
-        val words: str[] = { "java", "permits", "sealed", "Arena", "AtomicLong", "AutoCloseable", "Boolean", "Byte", "Callback#", "Cleaner", "Closure#", "ConcurrentHashMap", "Double", "Error", "Exception", "Float", "FunctionDescriptor", "FunctionalInterface", "IllegalArgumentException", "IllegalStateException", "Integer", "Linker", "Long", "Math", "MemoryLayout", "MemorySegment", "MethodHandle", "MethodHandles", "MethodType", "Object", "Override", "ReflectiveOperationException", "RuntimeException", "SegmentAllocator", "Short", "StandardCharsets", "String", "StructLayout", "SuppressWarnings", "SymbolLookup", "System", "ThreadLocal", "Throwable", "UnsatisfiedLinkError", "Void", "Volt*" };
+        // (the second line's are the package's class's own fields)
+        val words: str[] = { "java", "permits", "sealed",
+            "CALL_DROP", "CLEANER", "DROP_OBJ", "DROP_TEXT", "GIVEN", "H_*", "KEPT", "LIB", "LINKER", "L_*", "NEXT", "OBJECTS", "THROWN", "Arena", "AtomicLong", "AutoCloseable", "Boolean", "Byte", "Callback#", "Cleaner", "Closure#", "ConcurrentHashMap", "Double", "Error", "Exception", "Float", "FunctionDescriptor", "FunctionalInterface", "IllegalArgumentException", "IllegalStateException", "Integer", "Linker", "Long", "Math", "MemoryLayout", "MemorySegment", "MethodHandle", "MethodHandles", "MethodType", "Object", "Override", "ReflectiveOperationException", "RuntimeException", "SegmentAllocator", "Short", "StandardCharsets", "String", "StructLayout", "SuppressWarnings", "SymbolLookup", "System", "ThreadLocal", "Throwable", "UnsatisfiedLinkError", "Void", "Volt*" };
         return java_keyword(n) || has_word(words, n) || has_prefix(words, n);
     }
     if (lang == "go") {
@@ -1964,15 +2052,19 @@ fn has_type(lang: str, n: str) -> bool {
         return has_word(words, n) || has_prefix(words, n);
     }
     if (lang == "dart") {
-        val words: str[] = { "abstract", "as", "covariant", "deferred", "export", "extension", "external", "factory", "get", "implements", "import", "interface", "late", "library", "mixin", "operator", "part", "required", "set", "static", "typedef", "DynamicLibrary", "Finalizable", "NativeFinalizer", "Platform" };
+        val words: str[] = { "abstract", "as", "covariant", "deferred", "export", "extension", "external", "factory", "get", "implements", "import", "interface", "late", "library", "mixin", "operator", "override", "part", "required", "set", "static", "typedef", "DynamicLibrary", "Finalizable", "NativeFinalizer", "Platform" };
         return dart_keyword(n) || has_word(DART_TAKEN, n) || has_prefix(DART_TAKEN, n) || has_word(words, n);
     }
     if (lang == "swift") {
-        val words: str[] = { "Type", "Protocol", "any", "some", "Swift", "AnyObject", "Array", "Bool", "CChar", "CustomStringConvertible", "Double", "Error", "Float", "Int", "Int8", "Int16", "Int32", "Int64", "Never", "OpaquePointer", "Optional", "RawRepresentable", "Result", "String", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "UTF8", "Unmanaged", "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeMutablePointer", "UnsafeMutableRawPointer", "UnsafePointer", "UnsafeRawPointer", "Void", "Volt*" };
+        // (the first line's are the file's own functions, and one of Swift's it calls)
+        val words: str[] = { "voltAnyError", "voltArray", "voltBusy", "voltCatching", "voltCode", "voltDrop", "voltError", "voltGive", "voltGiving", "voltKeep", "voltLending", "voltLive", "voltMake", "voltOwned", "voltPending", "voltRaw", "voltString", "voltTake", "voltWithCString", "voltWithStrs", "withoutActuallyEscaping",
+            "Type", "Protocol", "any", "some", "Swift", "AnyObject", "Array", "Bool", "CChar", "CustomStringConvertible", "Double", "Error", "Float", "Int", "Int8", "Int16", "Int32", "Int64", "Never", "OpaquePointer", "Optional", "RawRepresentable", "Result", "String", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "UTF8", "Unmanaged", "UnsafeBufferPointer", "UnsafeMutableBufferPointer", "UnsafeMutablePointer", "UnsafeMutableRawPointer", "UnsafePointer", "UnsafeRawPointer", "Void", "Volt*" };
         return swift_keyword(n) || has_word(words, n) || has_prefix(words, n);
     }
     if (lang == "kotlin") {
-        val words: str[] = { "kotlin", "kotlinx", "platform", "Any", "Arena", "Array", "ArrayList", "AutoCloseable", "AutofreeScope", "Boolean", "Byte", "CFunction", "COpaquePointer", "COpaquePointerVar", "CPointer", "CPointerVar", "CStructVar", "CValue", "Closure#", "Double", "Exception", "ExperimentalUnsignedTypes", "Float", "IllegalStateException", "Int", "List", "Long", "MemScope", "Nothing", "Result", "Short", "StableRef", "String", "ThreadLocal", "Throwable", "UByte", "UInt", "ULong", "UShort", "Unit", "Volt*" };
+        // (the first line's are the file's own functions and properties, and one it calls)
+        val words: str[] = { "voltCleaner", "voltCstr", "voltDropObj", "voltError", "voltFatal", "voltFn", "voltFreeText", "voltFreer", "voltGiveText", "voltGiveUp", "voltKeep", "voltKept", "voltKeptMem", "voltList", "voltMake", "voltPending", "voltStrTo", "voltString", "voltStringVar", "voltTake", "voltTakeVar", "voltThrown", "nativeHeap",
+            "in", "out", "kotlin", "kotlinx", "platform", "OptIn", "Suppress", "Any", "Arena", "Array", "ArrayList", "AutoCloseable", "AutofreeScope", "Boolean", "Byte", "CFunction", "COpaquePointer", "COpaquePointerVar", "CPointer", "CPointerVar", "CStructVar", "CValue", "Closure#", "Double", "Exception", "ExperimentalUnsignedTypes", "Float", "IllegalStateException", "Int", "List", "Long", "MemScope", "Nothing", "Result", "Short", "StableRef", "String", "ThreadLocal", "Throwable", "UByte", "UInt", "ULong", "UShort", "Unit", "Volt*" };
         val made: str[] = { "Array", "Var" };
         var base = n;
         for (suffix) in made {
@@ -1993,6 +2085,33 @@ fn has_type(lang: str, n: str) -> bool {
 // trait t's (see trait_of) name in the language being written
 attach fn tname(this: bind&, t: u32) -> std::string {
     return this.local(this.short(t).as_str());
+}
+
+// fills in twins (see type_names)
+attach fn find_twins(this: bind&) -> void {
+    if (this.lang != "go" && this.lang != "ruby") {
+        return;
+    }
+    var seen: std::vec<std::string> = {};
+    for (n&) in this.type_names().items() {
+        var made = rb_const(n.as_str());
+        if (this.lang == "go") {
+            made = go_name(n.as_str());
+        }
+        if (is_named(&seen, made.as_str())) {
+            put(&this.twins, copy *n);
+        }
+        put(&seen, move made);
+    }
+}
+
+fn is_named(names: std::vec<std::string>&, name: str) -> bool {
+    for (n&) in names.items() {
+        if (n.as_str() == name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // a declared name as bindings spell it: without the package's own namespace, and as an identifier
@@ -2081,7 +2200,10 @@ attach fn made_name(this: bind&, kind: str, t: u32, cpp: bool) -> std::string {
 attach fn cb_name(this: bind&, i: u32, cpp: bool) -> std::string {
     var n = S("cb");
     n.append_uint(@cast<u64>(i));
-    return this.c_named(n.as_str(), cpp);
+    if (cpp) {
+        return n; // (its own: a type of the package's by that name gets a _, see has_type)
+    }
+    return this.c_named(n.as_str(), false);
 }
 
 // a declared type's name: pkg_name in C, name in C++ (inside namespace pkg)
@@ -2158,8 +2280,18 @@ attach fn c_prim(this: bind&, t: u32, cpp: bool) -> std::string {
             s.push('*');
             return s;
         },
-        .STRUCT(s) => { return this.c_named(this.c.si(s).name, cpp); },
-        .ENUM(e) => { return this.c_named(this.c.ei(e).name, cpp); },
+        .STRUCT(s) => {
+            if (cpp) {
+                return this.used(this.c.si(s).name);
+            }
+            return this.c_named(this.c.si(s).name, false);
+        },
+        .ENUM(e) => {
+            if (cpp) {
+                return this.used(this.c.ei(e).name);
+            }
+            return this.c_named(this.c.ei(e).name, false);
+        },
         .CODE => { return S("uint32_t"); },
         .RESULT(e, x) => { return this.c_named(this.result_name(t).as_str(), cpp); },
         .ARRAY(elem, n) => { return this.c_prim(elem, cpp); },
@@ -2230,7 +2362,10 @@ attach fn c_out(this: bind&, t: u32, cpp: bool) -> std::string {
         .CLOSURE(i) => {
             var n = S("closure");
             n.append_uint(@cast<u64>(i));
-            return this.c_named(n.as_str(), cpp);
+            if (cpp) {
+                return n; // (its own, see cb_name)
+            }
+            return this.c_named(n.as_str(), false);
         },
         default => { return this.c_val(t, cpp); },
     }
@@ -2397,8 +2532,8 @@ fn c_vt_name(name: str) -> std::string {
 // and of C++'s copy of it, which is the trait class's method too
 fn cpp_vt_name(name: str) -> std::string {
     var n = c_field(name, true);
-    if (has_word(C_CALLED, n.as_str())) {
-        n.push('_');
+    if (has_word(C_CALLED, n.as_str()) || has_word(CPP_OWN, n.as_str())) {
+        n.push('_'); // (str in the class would hide the type str)
     }
     return n;
 }
@@ -2762,7 +2897,10 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
         }
         var n = S("closure");
         n.append_uint(@cast<u64>(i));
-        val cn = this.c_named(n.as_str(), cpp);
+        var cn = copy n;
+        if (!cpp) {
+            cn = this.c_named(n.as_str(), false);
+        }
         if (cpp) {
             out.append(fmt("\n// {}, given out by Volt: call(self, ...) calls it, drop(self) frees it\nstruct ", this.c.ty_name(*this.closures.at(i))).as_str());
             out.append(fmt2("{} {{\n    {} call;\n    void *self;\n    void (*drop)(void *self);\n}};\n", copy cn, this.cb_name(@cast<u32>(i), cpp)).as_str());
@@ -2962,7 +3100,7 @@ attach fn cpp_param(this: bind&, t: u32, name0: str, ty: std::string&, arg: std:
     val name = nm.as_str();
     val h = this.lent_handle(t);
     if (h) {
-        val cls = this.local(this.c.si(h).name);
+        val cls = this.used(this.c.si(h).name);
         match (*this.c.t.get(t)) {
             .REF(x) => {
                 ty.append(fmt2("{} &{}", move cls, S(name)).as_str());
@@ -3005,16 +3143,17 @@ attach fn cpp_param(this: bind&, t: u32, name0: str, ty: std::string&, arg: std:
         },
         .HANDLE(s) => {
             // a handle given to Volt: the class gives it up
-            ty.append(fmt2("{} {}", this.local(this.c.si(s).name), S(name)).as_str());
+            ty.append(fmt2("{} {}", this.used(this.c.si(s).name), S(name)).as_str());
             arg.append(fmt("{}.release()", S(name)).as_str());
         },
         .TRAIT(i) => {
             val cls = this.tname(this.trait_of(t));
+            val ct = this.used(this.short(this.trait_of(t)).as_str());
             if (this.is_ref(t)) {
-                ty.append(fmt2("{} &{}", copy cls, S(name)).as_str());
+                ty.append(fmt2("{} &{}", move ct, S(name)).as_str());
                 arg.append(fmt2("{}_lend({})", copy cls, S(name)).as_str());
             } else {
-                ty.append(fmt2("std::unique_ptr<{}> {}", copy cls, S(name)).as_str());
+                ty.append(fmt2("std::unique_ptr<{}> {}", move ct, S(name)).as_str());
                 arg.append(fmt2("{}_give(std::move({}))", copy cls, S(name)).as_str());
             }
         },
@@ -3053,7 +3192,7 @@ attach fn cpp_conv_param(this: bind&, t: u32, name: str, ty: std::string&, arg: 
             }
             val h = this.handle_of(x) ?? return false;
             // given to Volt: the class gives it up
-            ty.append(fmt2("std::optional<{}> {}", this.local(this.c.si(h).name), S(name)).as_str());
+            ty.append(fmt2("std::optional<{}> {}", this.used(this.c.si(h).name), S(name)).as_str());
             arg.append(fmt2("({} ? {}->release() : nullptr)", S(name), S(name)).as_str());
             return true;
         },
@@ -3062,14 +3201,14 @@ attach fn cpp_conv_param(this: bind&, t: u32, name: str, ty: std::string&, arg: 
     val sl = this.made_name("slice", this.view_of(elem), true);
     val h = this.handle_of(elem);
     if (h) {
-        val cls = this.local(this.c.si(h).name);
+        val cls = this.used(this.c.si(h).name);
         if (given) {
             // given to Volt: each class gives its handle up
             ty.append(fmt2("std::vector<{}> {}", copy cls, S(name)).as_str());
-            arg.append(fmt4("hold<{}, raw::{} *>({}, []({} &x) {{ return x.release(); }})", copy sl, copy cls, S(name), copy cls).as_str());
+            arg.append(fmt4("hold<{}, {}>({}, []({} &x) {{ return x.release(); }})", copy sl, this.handle_c(h, true), S(name), copy cls).as_str());
         } else {
             ty.append(fmt2("std::vector<{}> &{}", copy cls, S(name)).as_str());
-            arg.append(fmt4("hold<{}, raw::{} *>({}, []({} &x) {{ return x.get(); }})", copy sl, copy cls, S(name), copy cls).as_str());
+            arg.append(fmt4("hold<{}, {}>({}, []({} &x) {{ return x.get(); }})", copy sl, this.handle_c(h, true), S(name), copy cls).as_str());
         }
         return true;
     }
@@ -3092,7 +3231,7 @@ attach fn cpp_conv_param(this: bind&, t: u32, name: str, ty: std::string&, arg: 
 attach fn cpp_elem(this: bind&, e: u32) -> std::string {
     match (this.shape_of(e) ?? shape::VOID) {
         .TEXT(x) => { return S("std::string"); },
-        .HANDLE(h) => { return this.local(this.c.si(h).name); },
+        .HANDLE(h) => { return this.used(this.c.si(h).name); },
         default => { return this.c_prim(e, true); },
     }
 }
@@ -3102,7 +3241,7 @@ attach fn cpp_elem(this: bind&, e: u32) -> std::string {
 attach fn cb_ty(this: bind&, t: u32) -> std::string {
     val h = this.lent_handle(t);
     if (h) {
-        val cls = this.local(this.c.si(h).name);
+        val cls = this.used(this.c.si(h).name);
         if (this.is_ref(t)) {
             return fmt("{} &", move cls);
         }
@@ -3110,7 +3249,7 @@ attach fn cb_ty(this: bind&, t: u32) -> std::string {
     }
     match (this.shape_of(t) ?? shape::VOID) {
         .TEXT(x) => { return S("std::string"); },
-        .HANDLE(s) => { return this.local(this.c.si(s).name); },
+        .HANDLE(s) => { return this.used(this.c.si(s).name); },
         .ARRAY(e, n) => { return this.cpp_array(t); },
         default => { return this.c_prim(t, true); },
     }
@@ -3147,7 +3286,7 @@ attach fn cpp_callback(this: bind&, target: std::string, ps: std::vec<u32>&, r: 
         val h = this.lent_handle(p);
         if (h) {
             // a handle Volt lends: a class that never frees it
-            pre.append(fmt3("auto b{} = {}::borrow({}); ", copy kk, this.local(this.c.si(h).name), copy a).as_str());
+            pre.append(fmt3("auto b{} = {}::borrow({}); ", copy kk, this.used(this.c.si(h).name), copy a).as_str());
             if (this.is_ref(p)) {
                 args.append(fmt("b{}", copy kk).as_str());
             } else {
@@ -3157,7 +3296,7 @@ attach fn cpp_callback(this: bind&, target: std::string, ps: std::vec<u32>&, r: 
         }
         match (this.shape_of(p) ?? shape::VOID) {
             .TEXT(x) => { args.append(fmt2("std::string((const char *){}.ptr, {}.len)", copy a, copy a).as_str()); },
-            .HANDLE(s) => { args.append(fmt2("{}({})", this.local(this.c.si(s).name), copy a).as_str()); },
+            .HANDLE(s) => { args.append(fmt2("{}({})", this.used(this.c.si(s).name), copy a).as_str()); },
             .ARRAY(e, n) => { args.append(fmt2("volt_bits<{}>({})", this.cpp_array(p), copy a).as_str()); },
             default => { args.append(a.as_str()); },
         }
@@ -3219,7 +3358,7 @@ attach fn cpp_call_in(this: bind&, call: str, self: str, ps: std::vec<u32>&, r: 
     }
     match (this.shape_of(r) ?? shape::VOID) {
         .TEXT(x) => { return fmt("return take_text({});", move c); },
-        .HANDLE(s) => { return fmt2("return {}({});", this.local(this.c.si(s).name), move c); },
+        .HANDLE(s) => { return fmt2("return {}({});", this.used(this.c.si(s).name), move c); },
         .ARRAY(e, n) => { return fmt2("return volt_bits<{}>({});", this.cpp_array(r), move c); },
         default => { return fmt("return {};", move c); },
     }
@@ -3239,7 +3378,7 @@ attach fn cpp_ret(this: bind&, t: u32) -> std::string {
         .ARRAY(e, n) => { return this.cpp_array(t); },
         .STR => { return S("std::string"); },
         .TEXT(x) => { return S("std::string"); },
-        .HANDLE(s) => { return this.local(this.c.si(s).name); },
+        .HANDLE(s) => { return this.used(this.c.si(s).name); },
         .OPT(x) => { return fmt("std::optional<{}>", this.cpp_elem(x)); },
         .LIST(x) => { return fmt("std::vector<{}>", this.cpp_elem(this.list_elem(t))); },
         .RESULT(e, x) => { return this.cpp_ret(x); },
@@ -3248,7 +3387,7 @@ attach fn cpp_ret(this: bind&, t: u32) -> std::string {
             val r = this.fn_parts(t, &ps);
             return fmt("std::function<{}>", this.cpp_sig(&ps, r));
         },
-        .TRAIT(i) => { return fmt("std::unique_ptr<{}>", this.tname(this.trait_of(t))); },
+        .TRAIT(i) => { return fmt("std::unique_ptr<{}>", this.used(this.short(this.trait_of(t)).as_str())); },
         default => { return this.c_prim(t, true); },
     }
 }
@@ -3259,11 +3398,11 @@ attach fn cpp_value(this: bind&, t: u32, r: str) -> std::string {
         .ARRAY(e, n) => { return fmt2("volt_bits<{}>({})", this.cpp_array(t), S(r)); },
         .STR => { return fmt2("std::string((const char *){}.ptr, {}.len)", S(r), S(r)); },
         .TEXT(x) => { return fmt("take_text({})", S(r)); },
-        .HANDLE(s) => { return fmt2("{}({})", this.local(this.c.si(s).name), S(r)); },
+        .HANDLE(s) => { return fmt2("{}({})", this.used(this.c.si(s).name), S(r)); },
         .OPT(x) => {
             match (this.shape_of(x) ?? shape::VOID) {
                 .TEXT(y) => { return fmt2("{}.has ? std::optional<std::string>(take_text({}.value)) : std::nullopt", S(r), S(r)); },
-                .HANDLE(h) => { return fmt4("{} ? std::optional<{}>({}({})) : std::nullopt", S(r), this.local(this.c.si(h).name), this.local(this.c.si(h).name), S(r)); },
+                .HANDLE(h) => { return fmt4("{} ? std::optional<{}>({}({})) : std::nullopt", S(r), this.used(this.c.si(h).name), this.used(this.c.si(h).name), S(r)); },
                 default => {},
             }
             return fmt3("{}.has ? std::optional<{}>({}.value) : std::nullopt", S(r), this.c_prim(x, true), S(r));
@@ -3274,7 +3413,7 @@ attach fn cpp_value(this: bind&, t: u32, r: str) -> std::string {
             val ce = this.cpp_elem(e);
             match (this.shape_of(e) ?? shape::VOID) {
                 .TEXT(y) => { return fmt("take_list<std::string>({}, [](str x) { return std::string(x.view()); })", S(r)); },
-                .HANDLE(h) => { return fmt4("take_list<{}>({}, [](raw::{} *x) {{ return {}(x); }})", copy ce, S(r), copy ce, copy ce); },
+                .HANDLE(h) => { return fmt4("take_list<{}>({}, []({}x) {{ return {}(x); }})", copy ce, S(r), this.handle_c(h, true), copy ce); },
                 default => { return fmt3("take_list<{}>({}, [](const {} &x) {{ return x; }})", copy ce, S(r), copy ce); },
             }
         },
@@ -3288,6 +3427,7 @@ attach fn cpp_value(this: bind&, t: u32, r: str) -> std::string {
         },
         .TRAIT(i) => {
             val cls = this.tname(this.trait_of(t));
+            val ct = this.used(this.short(this.trait_of(t)).as_str());
             return fmt3("std::unique_ptr<{}>(new volt_{}({}))", copy cls, copy cls, S(r));
         },
         default => { return S(r); },
@@ -3403,7 +3543,10 @@ attach fn method_word(this: bind&, f: u32, m: str, cls: str) -> std::string {
         taken = taken || this.declares(n.as_str());
     }
     if (l == "cpp") {
-        taken = taken || has_word(C_CALLED, n.as_str());
+        taken = taken || has_word(C_CALLED, n.as_str()) || has_word(CPP_OWN, n.as_str());
+    }
+    if (l == "dart") {
+        taken = taken || has_word(DART_TAKEN, n.as_str()); // (int here would hide the type int)
     }
     // (a toString giving text and Java's hashCode giving an int are the class's own, overridden)
     if (this.c.fi(f).params.len == 1 && this.class_of(f) != null) {
@@ -3483,7 +3626,7 @@ fn own_methods(lang: str) -> str[..] {
 val CPP_HANDLE: str[] = { "get", "release", "borrow" };
 val RUST_HANDLE: str[] = { "from_raw", "as_raw", "into_raw" };
 val PY_HANDLE: str[] = { "close", "staticmethod", "_h", "_own", "_busy", "_wrap", "_lent", "_lend", "_lend_to", "_give", "__*" };
-val CS_HANDLE: str[] = { "h", "Make", "Dispose", "Finalize", "Equals", "GetHashCode", "GetType", "MemberwiseClone", "ReferenceEquals", "ToString" };
+val CS_HANDLE: str[] = { "h", "Make", "Dispose", "Release", "Finalize", "Equals", "GetHashCode", "GetType", "MemberwiseClone", "ReferenceEquals", "ToString" };
 val JAVA_HANDLE: str[] = { "make", "free", "idle", "handle", "release", "close", "clone", "finalize", "getClass", "notify", "notifyAll", "wait" };
 val SWIFT_MEMBERS: str[] = { "close" };
 val KT_MEMBERS: str[] = { "close", "toString", "hashCode", "equals" };
@@ -3558,7 +3701,7 @@ attach fn cpp_text(this: bind&) -> std::string {
         out.append(fmt("        if (p_ && own_) {\n            raw::{}(p_);\n        }\n    }\n    raw::", this.free_name(*s)).as_str());
         out.append(fmt("{} *get() const {\n        return p_;\n    }\n", copy cls).as_str());
         out.append(fmt2("    // gives the handle up (to Volt, or to free it yourself)\n    raw::{} *release() {{\n        auto p = p_;\n        p_ = nullptr;\n        return p;\n    }}\n    // a handle Volt lends: never freed through this\n    static {} borrow(raw::", copy cls, copy cls).as_str());
-        out.append(fmt2("{} *p) {{\n        {} b(p);\n        b.own_ = false;\n        return b;\n    }}\n", copy cls, copy cls).as_str());
+        out.append(fmt2("{} *p) {{\n        {} b(p);\n        b.own_ = false;\n        return b;\n    }}\n", copy cls, this.used(this.c.si(*s).name)).as_str());
         for (e&) in ents.items() {
             if (e.free_of != null) {
                 continue;
@@ -3659,8 +3802,12 @@ attach fn cpp_fn_name(this: bind&, f: u32) -> std::string {
     return this.cpp_free_name(this.c.fn_decl_of(info.decl)->name);
 }
 
-// what a package's namespace has in its C++ bindings, whatever the package
-val CPP_OWN: str[] = { "std", "raw", "str", "text", "error", "error_name", "hold", "take_text", "give_text", "take_list", "volt_bits" };
+// what a package's namespace has in its C++ bindings, whatever the package (the C library's types too:
+// one of the package's would be what the functions below take)
+val CPP_OWN: str[] = { "std", "raw", "str", "text", "error", "error_name", "held", "hold", "take_text", "give_text", "take_list", "volt_bits", "cb#", "fn#", "closure#", "size_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "uintptr_t", "intptr_t", "ptrdiff_t" };
+
+// the C++ bindings' locals and members (see locals_of)
+val CPP_LOCALS: str[] = { "module", "import", "a#", "b#", "borrow", "call", "code", "drop", "get", "has", "len", "own_", "owner", "p_", "ptr", "release", "self", "user", "value", "vt" };
 
 // a wrapper's name in the C++ namespace: one the header declares itself (raw, str, hold, a type of
 // the package's), or a macro called like a function, gets a _
@@ -3687,6 +3834,7 @@ attach fn cpp_params_of(this: bind&, f: u32) -> std::string {
 attach fn cpp_trait(this: bind&, k: u32, out: std::string&) -> void {
     val t = *this.traits.at(k);
     val cls = this.tname(t);
+    val used = this.used(this.short(t).as_str());
     val fns = this.fns_of(t);
     out.append(fmt3("\n// trait {}: subclass it to hand Volt a {} (an override mustn't throw: Volt code doesn't\n// unwind); one Volt gives back is a volt_{}\nclass ", this.c.ty_name(t), copy cls, copy cls).as_str());
     out.append(fmt2("{} {{\npublic:\n    virtual ~{}() = default;\n", copy cls, copy cls).as_str());
@@ -3698,13 +3846,13 @@ attach fn cpp_trait(this: bind&, k: u32, out: std::string&) -> void {
     out.append(fmt3("\ninline const {}_vt *{}_table() {{\n    static const {}", copy cls, copy cls, copy cls).as_str());
     out.append("_vt vt = {\n");
     for (f&) in fns.items() {
-        out.append(fmt("        {},\n", this.cpp_callback(fmt2("static_cast<{} *>(self)->{}", copy cls, this.vt_member(t, f.name, true)), &f.params, f.ret)).as_str());
+        out.append(fmt("        {},\n", this.cpp_callback(fmt2("static_cast<{} *>(self)->{}", copy used, this.vt_member(t, f.name, true)), &f.params, f.ret)).as_str());
     }
     out.append("    };\n    return &vt;\n}\n");
-    out.append(fmt4("\n// lends Volt a {}: Volt never frees it\ninline {}_obj {}_lend({} &o) {{\n", copy cls, copy cls, copy cls, copy cls).as_str());
+    out.append(fmt4("\n// lends Volt a {}: Volt never frees it\ninline {}_obj {}_lend({} &o) {{\n", copy cls, copy cls, copy cls, copy used).as_str());
     out.append(fmt("    return {{{}_table(), &o, nullptr}};\n}}\n", copy cls).as_str());
-    out.append(fmt4("\n// gives Volt a {}: Volt deletes it when it's done\ninline {}_obj {}_give(std::unique_ptr<{}> o) {{\n", copy cls, copy cls, copy cls, copy cls).as_str());
-    out.append(fmt2("    return {{{}_table(), o.release(), [](void *p) {{ delete static_cast<{} *>(p); }}}};\n}}\n", copy cls, copy cls).as_str());
+    out.append(fmt4("\n// gives Volt a {}: Volt deletes it when it's done\ninline {}_obj {}_give(std::unique_ptr<{}> o) {{\n", copy cls, copy cls, copy cls, copy used).as_str());
+    out.append(fmt2("    return {{{}_table(), o.release(), [](void *p) {{ delete static_cast<{} *>(p); }}}};\n}}\n", copy cls, copy used).as_str());
     // one Volt made
     out.append(fmt4("\n// a {} Volt gave out: calls Volt's, frees it when it goes away\nclass volt_{} final : public {} {{\n    {}_obj o_;\n\npublic:\n", copy cls, copy cls, copy cls, copy cls).as_str());
     out.append(fmt4("    explicit volt_{}({}_obj o) : o_(o) {{}}\n    volt_{}(const volt_{} &) = delete;\n", copy cls, copy cls, copy cls, copy cls).as_str());
@@ -3792,6 +3940,9 @@ attach fn simple_value(this: bind&, t: u32) -> bool {
 
 // ---------- Rust ----------
 
+// the generic parameters of the Rust bindings' functions, besides T and F (see locals_of)
+val RUST_GENERICS: str[] = { "F_*" };
+
 fn rust_keyword(s: str) -> bool {
     val words: str[] = { "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "gen", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try" };
     for (w) in words {
@@ -3869,8 +4020,8 @@ attach fn rust_ty(this: bind&, t: u32) -> std::string {
             s.append(this.rust_ty(x).as_str());
             return s;
         },
-        .STRUCT(s) => { return this.local(this.c.si(s).name); },
-        .ENUM(e) => { return this.local(this.c.ei(e).name); },
+        .STRUCT(s) => { return this.used(this.c.si(s).name); },
+        .ENUM(e) => { return this.used(this.c.ei(e).name); },
         .CODE => { return S("u32"); },
         .RESULT(e, x) => { return this.result_name(t); },
         .ARRAY(elem, n) => { return fmt2("[{}; {}]", this.rust_ty(elem), unum(n)); },
@@ -3946,7 +4097,7 @@ attach fn rust_cb_ty(this: bind&, t: u32, ctx: u8) -> std::string {
     if (ctx == 0) {
         val h = this.lent_handle(t);
         if (h) {
-            return fmt("&{}", this.local(this.c.si(h).name));
+            return fmt("&{}", this.used(this.c.si(h).name));
         }
     }
     match (this.shape_of(t) ?? shape::VOID) {
@@ -3961,7 +4112,7 @@ attach fn rust_cb_ty(this: bind&, t: u32, ctx: u8) -> std::string {
             return S("&'static str");
         },
         .TEXT(x) => { return S("String"); },
-        .HANDLE(s) => { return this.local(this.c.si(s).name); },
+        .HANDLE(s) => { return this.used(this.c.si(s).name); },
         .RESULT(e, x) => { return fmt("Result<{}, Error>", this.rust_cb_ty(x, ctx)); },
         default => { return this.rust_ty(t); },
     }
@@ -3993,12 +4144,12 @@ attach fn rust_from_c(this: bind&, t: u32, a: str) -> std::string {
     val h = this.lent_handle(t);
     if (h) {
         // a handle Volt lends: a value that never frees it
-        return fmt2("&*std::mem::ManuallyDrop::new({}::from_raw({}))", this.local(this.c.si(h).name), S(a));
+        return fmt2("&*std::mem::ManuallyDrop::new({}::from_raw({}))", this.used(this.c.si(h).name), S(a));
     }
     match (this.shape_of(t) ?? shape::VOID) {
         .STR => { return fmt("unsafe {{ {}.as_str() }}", S(a)); },
         .TEXT(x) => { return fmt("unsafe {{ {}.to_string() }}", S(a)); },
-        .HANDLE(s) => { return fmt2("{}::from_raw({})", this.local(this.c.si(s).name), S(a)); },
+        .HANDLE(s) => { return fmt2("{}::from_raw({})", this.used(this.c.si(s).name), S(a)); },
         default => { return S(a); },
     }
 }
@@ -4046,7 +4197,7 @@ attach fn rust_took(this: bind&, t: u32, r: str, lend: bool) -> std::string {
             return fmt("unsafe {{ {}.to_string() }}", S(r));
         },
         .TEXT(x) => { return fmt("{}.take()", S(r)); },
-        .HANDLE(s) => { return fmt2("{}::from_raw({})", this.local(this.c.si(s).name), S(r)); },
+        .HANDLE(s) => { return fmt2("{}::from_raw({})", this.used(this.c.si(s).name), S(r)); },
         .RESULT(e, x) => {
             if (x == VOID) {
                 return fmt("{{ let r = {}; if r.error != 0 {{ Err(Error {{ code: r.error }}) }} else {{ Ok(()) }} }}", S(r));
@@ -4118,7 +4269,7 @@ attach fn rust_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std:
     val n = rust_ident(name);
     val h = this.lent_handle(t);
     if (h) {
-        ty.append(fmt2("{}: &{}", copy n, this.local(this.c.si(h).name)).as_str());
+        ty.append(fmt2("{}: &{}", copy n, this.used(this.c.si(h).name)).as_str());
         arg.append(fmt("{}.as_raw()", copy n).as_str());
         return;
     }
@@ -4134,7 +4285,7 @@ attach fn rust_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std:
         },
         .HANDLE(s) => {
             // given to Volt, which frees it
-            ty.append(fmt2("{}: {}", copy n, this.local(this.c.si(s).name)).as_str());
+            ty.append(fmt2("{}: {}", copy n, this.used(this.c.si(s).name)).as_str());
             arg.append(fmt("{}.into_raw()", copy n).as_str());
         },
         .RESULT(e, x) => {
@@ -4179,7 +4330,7 @@ attach fn rust_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std:
             match (this.shape_of(x) ?? shape::VOID) {
                 .HANDLE(h) => {
                     // given to Volt, which frees it
-                    ty.append(fmt2("{}: Option<{}>", copy n, this.local(this.c.si(h).name)).as_str());
+                    ty.append(fmt2("{}: Option<{}>", copy n, this.used(this.c.si(h).name)).as_str());
                     arg.append(fmt("{}.map_or(std::ptr::null_mut(), |x| x.into_raw())", copy n).as_str());
                 },
                 default => {
@@ -4248,7 +4399,7 @@ attach fn rust_elems(this: bind&, elem: u32, given: bool, n: str, ty: std::strin
 attach fn rust_elem(this: bind&, e: u32) -> std::string {
     match (this.shape_of(e) ?? shape::VOID) {
         .TEXT(x) => { return S("String"); },
-        .HANDLE(h) => { return this.local(this.c.si(h).name); },
+        .HANDLE(h) => { return this.used(this.c.si(h).name); },
         default => { return this.rust_ty(e); },
     }
 }
@@ -4259,7 +4410,7 @@ attach fn rust_ret(this: bind&, t: u32) -> std::string {
         .VOID => { return S("()"); },
         .STR => { return S("String"); },
         .TEXT(x) => { return S("String"); },
-        .HANDLE(s) => { return this.local(this.c.si(s).name); },
+        .HANDLE(s) => { return this.used(this.c.si(s).name); },
         .OPT(x) => { return fmt("Option<{}>", this.rust_elem(x)); },
         .LIST(x) => { return fmt("Vec<{}>", this.rust_elem(this.list_elem(t))); },
         .RESULT(e, x) => { return fmt("Result<{}, Error>", this.rust_ret(x)); },
@@ -4278,11 +4429,11 @@ attach fn rust_value(this: bind&, t: u32, r: str) -> std::string {
         .VOID => { return S("()"); },
         .STR => { return fmt("unsafe {{ {}.to_string() }}", S(r)); },
         .TEXT(x) => { return fmt("{}.take()", S(r)); },
-        .HANDLE(s) => { return fmt2("{}::from_raw({})", this.local(this.c.si(s).name), S(r)); },
+        .HANDLE(s) => { return fmt2("{}::from_raw({})", this.used(this.c.si(s).name), S(r)); },
         .OPT(x) => {
             match (this.shape_of(x) ?? shape::VOID) {
                 .TEXT(y) => { return fmt("{}.get().map(|t| t.take())", S(r)); },
-                .HANDLE(h) => { return fmt2("{{ let p = {}; if p.is_null() {{ None }} else {{ Some({}::from_raw(p)) }} }}", S(r), this.local(this.c.si(h).name)); },
+                .HANDLE(h) => { return fmt2("{{ let p = {}; if p.is_null() {{ None }} else {{ Some({}::from_raw(p)) }} }}", S(r), this.used(this.c.si(h).name)); },
                 default => {},
             }
             return fmt("{}.get()", S(r));
@@ -4291,7 +4442,7 @@ attach fn rust_value(this: bind&, t: u32, r: str) -> std::string {
             // copied into a Vec, and the list freed (each handle is the Vec's)
             match (this.shape_of(this.list_elem(t)) ?? shape::VOID) {
                 .TEXT(y) => { return fmt("{}.take(|x| unsafe { x.to_string() })", S(r)); },
-                .HANDLE(h) => { return fmt2("{}.take(|x| {}::from_raw(*x))", S(r), this.local(this.c.si(h).name)); },
+                .HANDLE(h) => { return fmt2("{}.take(|x| {}::from_raw(*x))", S(r), this.used(this.c.si(h).name)); },
                 default => { return fmt("{}.take(|x| *x)", S(r)); },
             }
         },
@@ -4428,7 +4579,7 @@ attach fn rust_text(this: bind&) -> std::string {
         match (*this.c.t.get(*et)) {
             .ENUM(e) => {
                 val info = this.c.ei(e);
-                out.append(fmt2("\n/// the codes of error set {} (0 means no error)\npub struct {};\n", S(info.name), this.local(info.name)).as_str());
+                out.append(fmt2("\n/// the codes of error set {} (0 means no error)\npub enum {} {{}}\n", S(info.name), this.local(info.name)).as_str());
                 out.append(fmt("impl {} {{\n", this.local(info.name)).as_str());
                 val ms = this.members(info, rust_ident, NO_WORDS);
                 for (i) in 0..ms.len {
@@ -4633,7 +4784,7 @@ attach fn zig_ty(this: bind&, t: u32) -> std::string {
                 return S("?*anyopaque");
             }
             match (this.shape_of(x) ?? shape::VOID) {
-                .HANDLE(s) => { return fmt("*raw.{}", this.local(this.c.si(s).name)); },
+                .HANDLE(s) => { return fmt("*raw.{}", this.zig_mark(this.c.si(s).name)); },
                 default => {},
             }
             // a T* can be null; a T& can't
@@ -4645,8 +4796,8 @@ attach fn zig_ty(this: bind&, t: u32) -> std::string {
             s.append(this.zig_ty(x).as_str());
             return s;
         },
-        .STRUCT(s) => { return this.local(this.c.si(s).name); },
-        .ENUM(e) => { return this.local(this.c.ei(e).name); },
+        .STRUCT(s) => { return this.used(this.c.si(s).name); },
+        .ENUM(e) => { return this.used(this.c.ei(e).name); },
         .CODE => { return S("u32"); },
         .RESULT(e, x) => { return this.result_name(t); },
         .ARRAY(elem, n) => { return fmt2("[{}]{}", unum(n), this.zig_ty(elem)); },
@@ -4654,12 +4805,12 @@ attach fn zig_ty(this: bind&, t: u32) -> std::string {
         .SLICE(x) => { return fmt("VoltSlice({})", this.zig_ty(x)); },
         .OPT(x) => {
             match (this.shape_of(x) ?? shape::VOID) {
-                .HANDLE(s) => { return fmt("?*raw.{}", this.local(this.c.si(s).name)); },
+                .HANDLE(s) => { return fmt("?*raw.{}", this.zig_mark(this.c.si(s).name)); },
                 default => {},
             }
             return fmt("VoltOpt({})", this.zig_ty(x));
         },
-        .HANDLE(s) => { return fmt("*raw.{}", this.local(this.c.si(s).name)); },
+        .HANDLE(s) => { return fmt("*raw.{}", this.zig_mark(this.c.si(s).name)); },
         .TEXT(x) => { return S("VoltText"); },
         .CLOSURE(i) => { return this.zig_fn_ty(t, true); },
         .TRAIT(i) => { return fmt("{}_obj", this.tname(this.trait_of(t))); },
@@ -4673,7 +4824,7 @@ attach fn zig_in(this: bind&, t: u32) -> std::string {
         .OPT(x) => {
             // an optional handle given: null is none
             match (this.shape_of(x) ?? shape::VOID) {
-                .HANDLE(h) => { return fmt("?*raw.{}", this.local(this.c.si(h).name)); },
+                .HANDLE(h) => { return fmt("?*raw.{}", this.zig_mark(this.c.si(h).name)); },
                 default => {},
             }
         },
@@ -4847,6 +4998,10 @@ attach fn zig_pnames(this: bind&, f: u32, first: usize) -> std::vec<std::string>
     return ns;
 }
 
+// the fns of the types this file declares: in them, a type of the package's by one of these names is
+// reached through the file (volt_file.call)
+val ZIG_FNS: str[] = { "bytes", "call", "deinit", "from", "get", "give", "items", "slice", "text" };
+
 // what a closure or a trait's fn takes or gives in Zig (ctx 0: a parameter; 1: what Zig gives
 // Volt back; 2: what Volt gives Zig back): text as []const u8 (Volt's, owned, a VoltText), a lent
 // handle or an owned one as its type, E!T as Error!T
@@ -4854,7 +5009,7 @@ attach fn zig_cb_ty(this: bind&, t: u32, ctx: u8) -> std::string {
     if (ctx == 0) {
         val h = this.lent_handle(t);
         if (h) {
-            return this.local(this.c.si(h).name);
+            return this.used(this.c.si(h).name);
         }
     }
     match (this.shape_of(t) ?? shape::VOID) {
@@ -4866,7 +5021,7 @@ attach fn zig_cb_ty(this: bind&, t: u32, ctx: u8) -> std::string {
             }
             return S("[]const u8");
         },
-        .HANDLE(s) => { return this.local(this.c.si(s).name); },
+        .HANDLE(s) => { return this.used(this.c.si(s).name); },
         .RESULT(e, x) => { return fmt("Error!{}", this.zig_cb_ty(x, ctx)); },
         default => { return this.zig_ty(t); },
     }
@@ -4876,12 +5031,12 @@ attach fn zig_cb_ty(this: bind&, t: u32, ctx: u8) -> std::string {
 attach fn zig_from_c(this: bind&, t: u32, a: str) -> std::string {
     val h = this.lent_handle(t);
     if (h) {
-        return fmt2("{}{{ .raw = {} }}", this.local(this.c.si(h).name), S(a));
+        return fmt2("{}{{ .raw = {} }}", this.used(this.c.si(h).name), S(a));
     }
     match (this.shape_of(t) ?? shape::VOID) {
         .STR => { return fmt("{}.slice()", S(a)); },
         .TEXT(x) => { return fmt("{}.slice()", S(a)); },
-        .HANDLE(s) => { return fmt2("{}{{ .raw = {} }}", this.local(this.c.si(s).name), S(a)); },
+        .HANDLE(s) => { return fmt2("{}{{ .raw = {} }}", this.used(this.c.si(s).name), S(a)); },
         // an array by value, out of the struct wrapping it (see add_array)
         .ARRAY(e, n) => { return fmt("{}.v", S(a)); },
         default => { return S(a); },
@@ -4926,7 +5081,7 @@ attach fn zig_pass(this: bind&, t: u32, a: str) -> std::string {
 attach fn zig_took(this: bind&, t: u32, r: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .STR => { return fmt("{}.slice()", S(r)); },
-        .HANDLE(s) => { return fmt2("{}{{ .raw = {} }}", this.local(this.c.si(s).name), S(r)); },
+        .HANDLE(s) => { return fmt2("{}{{ .raw = {} }}", this.used(this.c.si(s).name), S(r)); },
         .RESULT(e, x) => {
             if (x == VOID) {
                 return fmt("blk: {{\n            const q = {};\n            if (q.@\"error\" != 0) break :blk err_of(q.@\"error\");\n            break :blk {{}};\n        }}", S(r));
@@ -4992,7 +5147,7 @@ attach fn zig_call_out(this: bind&, call: str, self: str, ps: std::vec<u32>&, r:
 attach fn zig_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std::string&, pre: std::string&) -> void {
     val h = this.lent_handle(t);
     if (h) {
-        ty.append(fmt2("{}: {}", S(name), this.local(this.c.si(h).name)).as_str());
+        ty.append(fmt2("{}: {}", S(name), this.used(this.c.si(h).name)).as_str());
         arg.append(fmt("{}.raw", S(name)).as_str());
         return;
     }
@@ -5008,7 +5163,7 @@ attach fn zig_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std::
         },
         .HANDLE(s) => {
             // given to Volt, which frees it (don't deinit it after)
-            ty.append(fmt2("{}: {}", S(name), this.local(this.c.si(s).name)).as_str());
+            ty.append(fmt2("{}: {}", S(name), this.used(this.c.si(s).name)).as_str());
             arg.append(fmt("{}.raw", S(name)).as_str());
         },
         .RESULT(e, x) => {
@@ -5053,7 +5208,7 @@ attach fn zig_param(this: bind&, t: u32, name: str, ty: std::string&, arg: std::
             match (this.shape_of(x) ?? shape::VOID) {
                 .HANDLE(h) => {
                     // given to Volt, which frees it (don't deinit it after)
-                    ty.append(fmt2("{}: ?{}", S(name), this.local(this.c.si(h).name)).as_str());
+                    ty.append(fmt2("{}: ?{}", S(name), this.used(this.c.si(h).name)).as_str());
                     arg.append(fmt("if ({}) |h| h.raw else null", S(name)).as_str());
                 },
                 default => {
@@ -5100,7 +5255,7 @@ attach fn zig_elems(this: bind&, elem: u32, name: str, ty: std::string&, arg: st
         return true;
     }
     val hs = this.handle_of(elem) ?? return false;
-    val cls = this.local(this.c.si(hs).name);
+    val cls = this.zig_mark(this.c.si(hs).name);
     ty.append(fmt2("{}: []const {}", S(name), copy cls).as_str());
     arg.append(fmt3("VoltSlice(*raw.{}){{ .ptr = @ptrCast(@constCast({}.ptr)), .len = {}.len }}", copy cls, S(name), S(name)).as_str());
     return true;
@@ -5109,10 +5264,10 @@ attach fn zig_elems(this: bind&, elem: u32, name: str, ty: std::string&, arg: st
 attach fn zig_ret(this: bind&, t: u32) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .STR => { return S("[]const u8"); },
-        .HANDLE(s) => { return this.local(this.c.si(s).name); },
+        .HANDLE(s) => { return this.used(this.c.si(s).name); },
         .OPT(x) => {
             match (this.shape_of(x) ?? shape::VOID) {
-                .HANDLE(h) => { return fmt("?{}", this.local(this.c.si(h).name)); },
+                .HANDLE(h) => { return fmt("?{}", this.used(this.c.si(h).name)); },
                 default => {},
             }
             return fmt("?{}", this.zig_ty(x));
@@ -5120,7 +5275,7 @@ attach fn zig_ret(this: bind&, t: u32) -> std::string {
         .LIST(x) => {
             // a handle's type is laid out as its pointer: the list holds the handles
             match (this.shape_of(this.list_elem(t)) ?? shape::VOID) {
-                .HANDLE(h) => { return fmt("VoltList({})", this.local(this.c.si(h).name)); },
+                .HANDLE(h) => { return fmt("VoltList({})", this.used(this.c.si(h).name)); },
                 default => {},
             }
             return this.zig_ty(t);
@@ -5135,10 +5290,10 @@ attach fn zig_ret(this: bind&, t: u32) -> std::string {
 attach fn zig_value(this: bind&, t: u32, r: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .STR => { return fmt("{}.slice()", S(r)); },
-        .HANDLE(s) => { return fmt2("{}{{ .raw = {} }}", this.local(this.c.si(s).name), S(r)); },
+        .HANDLE(s) => { return fmt2("{}{{ .raw = {} }}", this.used(this.c.si(s).name), S(r)); },
         .OPT(x) => {
             match (this.shape_of(x) ?? shape::VOID) {
-                .HANDLE(h) => { return fmt2("if ({}) |p| {}{{ .raw = p }} else null", S(r), this.local(this.c.si(h).name)); },
+                .HANDLE(h) => { return fmt2("if ({}) |p| {}{{ .raw = p }} else null", S(r), this.used(this.c.si(h).name)); },
                 default => {},
             }
             return fmt("{}.get()", S(r));
@@ -5227,11 +5382,117 @@ attach fn zig_trait(this: bind&, k: u32, out: std::string&) -> void {
     out.append(fmt("\n    pub fn deinit(self: *volt_{}) void {{\n        if (self.o.drop) |d| d(self.o.self);\n    }}\n}};\n", copy tr).as_str());
 }
 
+// the names of the package's types here (see local): its structs, enums and error sets
+attach fn type_names(this: bind&) -> std::vec<std::string> {
+    var types: std::vec<std::string> = {};
+    for (s&) in this.structs.items() {
+        put(&types, this.local(this.c.si(*s).name));
+    }
+    for (s&) in this.handles.items() {
+        put(&types, this.local(this.c.si(*s).name));
+    }
+    for (e&) in this.enums.items() {
+        put(&types, this.local(this.c.ei(*e).name));
+    }
+    for (et&) in this.codes.items() {
+        match (*this.c.t.get(*et)) {
+            .ENUM(e) => { put(&types, this.local(this.c.ei(e).name)); },
+            default => {},
+        }
+    }
+    return types;
+}
+
+// a type's name (see local) in the Zig code, for zig_locals to tell it from a local's
+attach fn zig_mark(this: bind&, name: str) -> std::string {
+    return fmt("\x01{}", this.local(name));
+}
+
+// Zig lets no local or parameter have a name the file declares, which any of the package's types and
+// fns can be (r, code, self, f_context): the generated code's own that do get volt_ before it. In
+// out, a type's name has \x01 before it (see zig_mark), which goes; what's after a dot, a fn's name,
+// a field and a member stay
+attach fn zig_locals(this: bind&, out: str) -> std::string {
+    var names = this.type_names();
+    for (f&) in this.exports().items() {
+        if (this.class_of(*f) == null) {
+            put(&names, this.zig_fn_name(this.c.fi(*f).c_name));
+        }
+    }
+    var text: std::string = {};
+    var i: usize = 0;
+    while (i < out.len) {
+        var end = i;
+        while (end < out.len && out[end] != '\n') {
+            end += 1;
+        }
+        val line = out[i..end];
+        i = end + 1;
+        val words = line.trim();
+        if (starts_with(words, "//") || starts_with(words, "pub const Error = error{")) {
+            text.append(line);
+            text.push('\n');
+            continue;
+        }
+        var k: usize = 0;
+        var fn_name = false;
+        while (k < line.len) {
+            val c = line[k];
+            if (c == '"') {
+                // a string, or a name in quotes: as it is
+                val from = k;
+                k += 1;
+                while (k < line.len && line[k] != '"') {
+                    if (line[k] == '\\') {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                k += 1;
+                text.append(line[from..k]);
+                continue;
+            }
+            if (!is_word_char(c)) {
+                if (c != '\x01') {
+                    text.push(c);
+                }
+                k += 1;
+                continue;
+            }
+            val from = k;
+            while (k < line.len && is_word_char(line[k])) {
+                k += 1;
+            }
+            val w = line[from..k];
+            // (a field or an enum's member begins its line, which ends with a comma)
+            val member = line[0..from].trim().len == 0 && ends_with(line, ",");
+            if (!fn_name && !member && (from == 0 || (line[from - 1] != '.' && line[from - 1] != '@' && line[from - 1] != '\x01'))) {
+                for (t&) in names.items() {
+                    if (t.as_str() == w) {
+                        text.append("volt_");
+                        break;
+                    }
+                }
+            }
+            text.append(w);
+            fn_name = w == "fn";
+        }
+        text.push('\n');
+    }
+    return text;
+}
+
 attach fn zig_text(this: bind&) -> std::string {
     val ents = this.entries();
     var out: std::string = {};
     out.append(fmt("// {}: generated by voltc bindings; the Volt package for Zig. Struct raw has the C\n", S(this.pkg)).as_str());
     out.append("// functions; the functions and types here wrap them (errors come back as Error).\nconst std = @import(\"std\");\n");
+    for (w) in ZIG_FNS {
+        if (this.declares_of(w, false)) {
+            out.append("const volt_file = @This();\n");
+            break;
+        }
+    }
     if (this.uses_str || this.texts.len > 0) {
         out.append("\n/// a Volt str: bytes and a length (no terminator)\npub const VoltStr = extern struct {\n    ptr: [*]const u8,\n    len: usize,\n    pub fn from(s: []const u8) VoltStr {\n        return .{ .ptr = s.ptr, .len = s.len };\n    }\n    pub fn slice(self: VoltStr) []const u8 {\n        return self.ptr[0..self.len];\n    }\n};\n");
     }
@@ -5253,7 +5514,7 @@ attach fn zig_text(this: bind&) -> std::string {
     }
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
-        out.append(fmt2("\npub const {} = enum({}) {{\n", this.local(info.name), S(info.tag.name())).as_str());
+        out.append(fmt2("\npub const {} = enum({}) {{\n", this.zig_mark(info.name), S(info.tag.name())).as_str());
         for (i) in 0..info.names.len {
             out.append(fmt2("    {} = {},\n", zig_field(*info.names.at(i)), num(*info.values.at(i))).as_str());
         }
@@ -5263,7 +5524,7 @@ attach fn zig_text(this: bind&) -> std::string {
         match (*this.c.t.get(*et)) {
             .ENUM(e) => {
                 val info = this.c.ei(e);
-                out.append(fmt2("\n/// the codes of error set {} (0 means no error)\npub const {} = struct {{\n", S(info.name), this.local(info.name)).as_str());
+                out.append(fmt2("\n/// the codes of error set {} (0 means no error)\npub const {} = struct {{\n", S(info.name), this.zig_mark(info.name)).as_str());
                 for (i) in 0..info.names.len {
                     out.append(fmt2("    pub const {}: u32 = {};\n", zig_field(*info.names.at(i)), num(*info.values.at(i))).as_str());
                 }
@@ -5297,7 +5558,7 @@ attach fn zig_text(this: bind&) -> std::string {
     }
     for (s&) in this.structs.items() {
         val info = this.c.si(*s);
-        out.append(fmt("\npub const {} = extern struct {{\n", this.local(info.name)).as_str());
+        out.append(fmt("\npub const {} = extern struct {{\n", this.zig_mark(info.name)).as_str());
         for (f&) in info.fields.items() {
             out.append(fmt2("    {}: {},\n", zig_field(f.name), this.zig_ty(f.ty)).as_str());
         }
@@ -5357,13 +5618,13 @@ attach fn zig_text(this: bind&) -> std::string {
     }
     out.append("\n/// the C functions (the wrappers below are easier to use)\npub const raw = struct {\n");
     for (s&) in this.handles.items() {
-        out.append(fmt("    pub const {} = opaque {{}};\n", this.local(this.c.si(*s).name)).as_str());
+        out.append(fmt("    pub const {} = opaque {{}};\n", this.zig_mark(this.c.si(*s).name)).as_str());
     }
     for (e&) in ents.items() {
         var args: std::string = {};
         val s = e.free_of;
         if (s) {
-            out.append(fmt2("    pub extern fn {}(it: *raw.{}) void;\n", copy e.name, this.local(this.c.si(s).name)).as_str());
+            out.append(fmt2("    pub extern fn {}(it: *raw.{}) void;\n", copy e.name, this.zig_mark(this.c.si(s).name)).as_str());
             continue;
         }
         val f = this.c.fi(e.f);
@@ -5383,8 +5644,8 @@ attach fn zig_text(this: bind&) -> std::string {
     }
     out.append("};\n");
     for (s&) in this.handles.items() {
-        val cls = this.local(this.c.si(*s).name);
-        out.append(fmt4("\n/// export struct {}: owns a handle; deinit() frees it (one Volt lends, or one given to Volt,\n/// isn't yours to deinit)\npub const {} = extern struct {{\n    raw: *raw.{},\n\n    pub fn deinit(self: {}) void {{\n", S(this.c.si(*s).name), copy cls, copy cls, copy cls).as_str());
+        val cls = this.zig_mark(this.c.si(*s).name);
+        out.append(fmt4("\n/// export struct {}: owns a handle; deinit() frees it (one Volt lends, or one given to Volt,\n/// isn't yours to deinit)\npub const {} = extern struct {{\n    raw: *raw.{},\n\n    pub fn deinit(self: {}) void {{\n", S(this.c.si(*s).name), copy cls, copy cls, this.used(this.c.si(*s).name)).as_str());
         out.append(fmt("        raw.{}(self.raw);\n    }\n", this.free_name(*s)).as_str());
         for (e&) in ents.items() {
             if (e.free_of != null) {
@@ -5398,7 +5659,7 @@ attach fn zig_text(this: bind&) -> std::string {
             var first: usize = 0;
             if (info.params.len > 0 && this.lends(info.params.at(0).ty, *s)) {
                 first = 1;
-                ps.append(fmt("self: {}", copy cls).as_str());
+                ps.append(fmt("self: {}", this.used(this.c.si(*s).name)).as_str());
                 args.append("self.raw");
             }
             val ns = this.zig_pnames(e.f, first);
@@ -7488,7 +7749,7 @@ attach fn cs_arg_of(this: bind&, t: u32, name0: str, a: cs_arg&) -> void {
                             // its C copy (the text lent for the call), and what Volt changed comes back
                             a.open = fmt5("var {}_k = new VoltKeep();\ntry {{\nvar {}_c = {}.ToC({}_k);\n{}", S(name0), S(name0), S(name), S(name0), S(""));
                             a.pass = fmt("&{}_c", S(name0));
-                            a.close = fmt4("{} = {}.FromC({}_c);\n}}\nfinally {{\n    {}_k.Free();\n}}\n", S(name), this.local(this.c.si(s).name), S(name0), S(name0));
+                            a.close = fmt4("{} = {}.FromC({}_c);\n}}\nfinally {{\n    {}_k.Free();\n}}\n", S(name), this.used(this.c.si(s).name), S(name0), S(name0));
                             return;
                         }
                         a.open = fmt3("fixed ({}* {}_p = &{}) {{\n", this.local(this.c.si(s).name), S(name0), S(name));
@@ -7544,7 +7805,7 @@ attach fn cs_arg_of(this: bind&, t: u32, name0: str, a: cs_arg&) -> void {
                 // its text lent for the call
                 val k = fmt("{}_k", S(name0));
                 a.open = fmt("var {} = new VoltKeep();\ntry {{\n", copy k);
-                a.pass = this.cs_opt_text(x, name, k.as_str());
+                a.pass = this.cs_opt_text(x, name, name0);
                 a.close = fmt("}}\nfinally {{\n    {}.Free();\n}}\n", copy k);
                 return;
             }
@@ -7657,13 +7918,14 @@ attach fn cs_array(this: bind&, t: u32, done: std::vec<u32>&, out: std::string&)
     }
 }
 
-// optional v (text, or a struct x with text) as C's optional, its text in what keep holds
-attach fn cs_opt_text(this: bind&, x: u32, v: str, keep: str) -> std::string {
-    val on = this.made_name("opt", x, true);
+// optional v (text, or a struct x with text) as C's optional, its text in what n_k holds (n_o is a
+// local of its own)
+attach fn cs_opt_text(this: bind&, x: u32, v: str, n: str) -> std::string {
+    var one = fmt2("{}_o.ToC({}_k)", S(n), S(n));
     if (x == STR) {
-        return fmt4("({} != null ? new {} {{ value = {}.Str({}), has = 1 }} : default)", S(v), copy on, S(keep), S(v));
+        one = fmt2("{}_k.Str({}_o)", S(n), S(n));
     }
-    return fmt4("({}.HasValue ? new {} {{ value = {}.Value.ToC({}), has = 1 }} : default)", S(v), copy on, S(v), S(keep));
+    return fmt4("({} is {{ }} {}_o ? new {} {{ value = {}, has = 1 }} : default)", S(v), S(n), this.made_name("opt", x, true), move one);
 }
 
 // a slice of text or handles, or a list, as C# passes it (true when t is one): from any IEnumerable,
@@ -7702,7 +7964,7 @@ attach fn cs_elems(this: bind&, t: u32, name0: str, name: str, a: cs_arg&) -> bo
                 if (many) {
                     src = fmt("{}_a", S(name0));
                 }
-                one = this.cs_opt_text(this.in_ty(y), fmt("{}[i]", copy src).as_str(), k.as_str());
+                one = this.cs_opt_text(this.in_ty(y), fmt("{}[i]", copy src).as_str(), name0);
             }
         },
         default => {},
@@ -7793,7 +8055,7 @@ attach fn cs_value(this: bind&, t: u32, r: str) -> std::string {
         .SLICE(x) => { return fmt3("VoltSlice.Copy({}.ptr, {}.len, x => {})", S(r), S(r), this.cs_value(this.slice_elem(t), "x")); },
         .STRUCT(s) => {
             if (this.holds_str(t)) {
-                return fmt2("{}.FromC({})", this.local(this.c.si(s).name), S(r));
+                return fmt2("{}.FromC({})", this.used(this.c.si(s).name), S(r));
             }
             return S(r);
         },
@@ -8009,6 +8271,9 @@ attach fn cs_args(this: bind&, f: u32, first: usize) -> std::vec<cs_arg> {
     return out;
 }
 
+// the C# bindings' locals and lambda parameters (see locals_of)
+val CS_LOCALS: str[] = { "a#", "b", "bs", "c", "cb#", "e", "h", "i", "made", "o_", "p", "r", "result", "s", "self_ref", "user", "v", "x" };
+
 // export fn f's parameter names (from first) in its C# wrapper, before cs_ident (see escape_params):
 // C# lets no local or lambda parameter in it have a parameter's name (words: the wrappers' own); a
 // parameter's locals are its name, _ and more
@@ -8018,9 +8283,8 @@ attach fn cs_pnames(this: bind&, f: u32, first: usize) -> std::vec<std::string> 
     for (k) in first..info.params.len {
         put(&ns, S(info.params.at(k).name));
     }
-    val words: str[] = { "r", "result", "made", "b", "bs", "c", "e", "h", "i", "o_", "p", "s", "v", "x", "self_ref", "a#" };
     val derived: str[] = { "_" };
-    this.escape_params(&ns, words, derived);
+    this.escape_params(&ns, CS_LOCALS, derived);
     return ns;
 }
 
@@ -8376,7 +8640,7 @@ attach fn cs_text(this: bind&) -> std::string {
         out.append(fmt("    public override bool IsInvalid => handle == IntPtr.Zero;\n\n    protected override bool ReleaseHandle()\n    {\n        Native.{}(handle);\n        return true;\n    }\n}\n", cs_ident(this.free_name(*s).as_str())).as_str());
         out.append(fmt3("\n/// <summary>export struct {}</summary>\npublic sealed unsafe class {} : IDisposable\n{{\n    internal readonly {}Handle h;\n\n", S(this.c.si(*s).name), copy cls, copy cls).as_str());
         out.append(fmt3("    public {}({}Handle h) => this.h = h;\n\n    public void Dispose()\n    {{\n        h.Idle(nameof({}));\n        h.Dispose();\n    }}\n", copy cls, copy cls, copy cls).as_str());
-        out.append(fmt2("\n    /// <summary>gives the handle up (to Volt, or to free it yourself): this no longer frees it</summary>\n    public IntPtr Release()\n    {{\n        if (h.IsClosed || h.IsInvalid)\n        {{\n            throw new ObjectDisposedException(nameof({}));\n        }}\n        h.Idle(nameof({}));\n        var p = h.DangerousGetHandle();\n        h.SetHandleAsInvalid();\n        return p;\n    }}\n", copy cls, copy cls).as_str());
+        out.append(fmt2("\n    /// <summary>gives the handle up (to Volt, or to free it yourself): this no longer frees it</summary>\n    public IntPtr Release()\n    {{\n        if (h.IsClosed || h.IsInvalid)\n        {{\n            throw new ObjectDisposedException(nameof({}));\n        }}\n        h.Idle(nameof({}));\n        var it_ = h.DangerousGetHandle();\n        h.SetHandleAsInvalid();\n        return it_;\n    }}\n", copy cls, copy cls).as_str());
         for (e&) in ents.items() {
             if (e.free_of != null) {
                 continue;
@@ -8767,12 +9031,12 @@ attach fn java_read(this: bind&, t: u32, seg: str, off: u64) -> std::string {
             }
             return fmt3("{}.get({}, {})", S(seg), this.java_vl(t), unum(off));
         },
-        .STRUCT(s) => { return fmt3("{}.read({}.asSlice({}))", this.local(this.c.si(s).name), S(seg), unum(off)); },
-        .STR => { return fmt2("text({}.asSlice({}, L_STR))", S(seg), unum(off)); },
-        .TEXT(x) => { return fmt2("take({}.asSlice({}, L_TEXT))", S(seg), unum(off)); },
+        .STRUCT(s) => { return fmt3("{}.read({}.asSlice({}))", this.used(this.c.si(s).name), S(seg), unum(off)); },
+        .STR => { return fmt2("text$({}.asSlice({}, L_STR))", S(seg), unum(off)); },
+        .TEXT(x) => { return fmt2("take$({}.asSlice({}, L_TEXT))", S(seg), unum(off)); },
         .HANDLE(h) => { return fmt3("new {}({}.get(ADDRESS, {}))", this.local(this.c.si(h).name), S(seg), unum(off)); },
         .OPT(x) => { return fmt3("({}.get(JAVA_BOOLEAN, {}) ? {} : null)", S(seg), unum(off + this.csize(x).size), this.java_read(x, seg, off)); },
-        .ENUM(e) => { return fmt4("{}.of({}.get({}, {}))", this.local(this.c.ei(e).name), S(seg), this.java_vl(t), unum(off)); },
+        .ENUM(e) => { return fmt4("{}.of({}.get({}, {}))", this.used(this.c.ei(e).name), S(seg), this.java_vl(t), unum(off)); },
         default => { return fmt3("{}.get({}, {})", S(seg), this.java_vl(t), unum(off)); },
     }
 }
@@ -8787,7 +9051,7 @@ attach fn java_write(this: bind&, t: u32, seg: str, off: u64, v: str) -> std::st
             return fmt3("{}.write({}.asSlice({}));", S(v), S(seg), unum(off));
         },
         // (the source's offset is 0L: replace_off moves only the destination's)
-        .STR => { return fmt4("MemorySegment.copy(str(arena, {}), 0L, {}, {}, 16);", S(v), S(seg), unum(off), S("")); },
+        .STR => { return fmt4("MemorySegment.copy(str$(arena, {}), 0L, {}, {}, 16);", S(v), S(seg), unum(off), S("")); },
         .ARRAY(e, n) => {
             if (this.java_num(e)) {
                 var w = fmt4("if ({}.length != {}) {{\n    throw new IllegalArgumentException(\"expected {} elements, not \" + {}.length);\n}}\n", S(v), unum(n), unum(n), S(v));
@@ -8919,13 +9183,13 @@ attach fn java_arg_of(this: bind&, t: u32, name: str, a: java_arg&) -> void {
     match (this.shape_of(t) ?? shape::VOID) {
         .STR => {
             a.decl = fmt("String {}", S(name));
-            a.before = fmt2("MemorySegment {}_s = str(arena, {});\n", S(name), S(name));
+            a.before = fmt2("MemorySegment {}_s = str$(arena, {});\n", S(name), S(name));
             a.pass = fmt("{}_s", S(name));
         },
         .TEXT(x) => {
             // owned text in: Volt copies it
             a.decl = fmt("String {}", S(name));
-            a.before = fmt2("MemorySegment {}_s = str(arena, {});\n", S(name), S(name));
+            a.before = fmt2("MemorySegment {}_s = str$(arena, {});\n", S(name), S(name));
             a.pass = fmt("{}_s", S(name));
         },
         .HANDLE(h) => {
@@ -8944,7 +9208,7 @@ attach fn java_arg_of(this: bind&, t: u32, name: str, a: java_arg&) -> void {
             a.before = fmt4("MemorySegment {}_o = {}_obj(arena, {}, {});\n", S(name), copy tr, S(name), move given);
             a.pass = fmt("{}_o", S(name));
             if (this.is_ref(t)) {
-                a.after = fmt2("forget({}_o);\njava.lang.ref.Reference.reachabilityFence({});\n", S(name), S(name));
+                a.after = fmt2("forget$({}_o);\njava.lang.ref.Reference.reachabilityFence({});\n", S(name), S(name));
             }
         },
         .LIST(x) => {
@@ -9047,7 +9311,7 @@ attach fn java_arg_of(this: bind&, t: u32, name: str, a: java_arg&) -> void {
                 // str? or an optional text (Volt copies it)
                 a.decl = fmt("String {}", S(name));
                 a.before = fmt2("MemorySegment {}_s = arena.allocate({});\n", S(name), this.java_layout(this.in_ty(t)));
-                a.before.append(fmt4("if ({} != null) {{\n    MemorySegment.copy(str(arena, {}), 0, {}_s, 0, 16);\n    {}_s.set(JAVA_BOOLEAN, 16, true);\n}}\n", S(name), S(name), S(name), S(name)).as_str());
+                a.before.append(fmt4("if ({} != null) {{\n    MemorySegment.copy(str$(arena, {}), 0, {}_s, 0, 16);\n    {}_s.set(JAVA_BOOLEAN, 16, true);\n}}\n", S(name), S(name), S(name), S(name)).as_str());
                 a.pass = fmt("{}_s", S(name));
                 return;
             }
@@ -9063,7 +9327,7 @@ attach fn java_arg_of(this: bind&, t: u32, name: str, a: java_arg&) -> void {
             a.before = fmt3("Throwable[] {}_err = new Throwable[1];\nMemorySegment {}_up = upcall{}(", S(name), S(name), unum(@cast<u64>(i)));
             a.before.append(fmt3("arena, {}, {}_err);\n", S(name), S(name), S("")).as_str());
             a.pass = fmt("{}_up, MemorySegment.NULL", S(name));
-            a.after = fmt("rethrow({}_err[0]);\n", S(name));
+            a.after = fmt("rethrow$({}_err[0]);\n", S(name));
         },
         .ARRAY(e, n) => {
             a.decl = fmt2("{} {}", this.java_ty(t, false), S(name));
@@ -9086,7 +9350,7 @@ attach fn java_elems(this: bind&, x: u32, given: bool, name: str, a: java_arg&) 
     var decl = S("");
     if (e == STR) {
         decl = S("String");
-        put = fmt3("MemorySegment.copy(str(arena, {}[i]), 0, {}_e, i * 16L, 16);", S(name), S(name), S(""));
+        put = fmt3("MemorySegment.copy(str$(arena, {}[i]), 0, {}_e, i * 16L, 16);", S(name), S(name), S(""));
     } else if (h) {
         decl = this.local(this.c.si(h).name);
         var how = S("handle");
@@ -9273,11 +9537,11 @@ attach fn java_carrier(this: bind&, t: u32) -> std::string {
 // the Java value of downcall result r (of type t)
 attach fn java_value(this: bind&, t: u32, r: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
-        .STR => { return fmt("text({})", S(r)); },
+        .STR => { return fmt("text$({})", S(r)); },
         .CSTR => { return fmt3("({}.equals(MemorySegment.NULL) ? null : {}.reinterpret(Long.MAX_VALUE).getString(0))", S(r), S(r), S("")); },
-        .TEXT(x) => { return fmt("take({})", S(r)); },
-        .ENUM(e) => { return fmt2("{}.of({})", this.local(this.c.ei(e).name), S(r)); },
-        .STRUCT(s) => { return fmt2("{}.read({})", this.local(this.c.si(s).name), S(r)); },
+        .TEXT(x) => { return fmt("take$({})", S(r)); },
+        .ENUM(e) => { return fmt2("{}.of({})", this.used(this.c.ei(e).name), S(r)); },
+        .STRUCT(s) => { return fmt2("{}.read({})", this.used(this.c.si(s).name), S(r)); },
         .HANDLE(s) => { return fmt2("new {}({})", this.local(this.c.si(s).name), S(r)); },
         .OPT(x) => {
             val h = this.handle_of(x);
@@ -9377,7 +9641,7 @@ attach fn java_call(this: bind&, ret: u32, callee: str, args: std::vec<java_arg>
     // what follows the call runs even when it gives an error: lent objects forgotten, slices'
     // elements read back, what a callback or a trait fn threw rethrown
     if (this.traits.len > 0) {
-        after.append("thrown();\n");
+        after.append("thrown$();\n");
     }
     if (sp) {
         after.append("java.lang.ref.Reference.reachabilityFence(this);\n");
@@ -9405,10 +9669,10 @@ attach fn java_from_c(this: bind&, t: u32, a: str) -> std::string {
         return fmt2("new {}({}, false)", this.local(this.c.si(h).name), S(a));
     }
     match (this.shape_of(t) ?? shape::VOID) {
-        .ENUM(e) => { return fmt2("{}.of({})", this.local(this.c.ei(e).name), S(a)); },
-        .STR => { return fmt("text({}.reinterpret(L_STR.byteSize()))", S(a)); },
-        .TEXT(x) => { return fmt("text({}.reinterpret(L_STR.byteSize()))", S(a)); },
-        .STRUCT(s) => { return fmt2("{}.read({})", this.local(this.c.si(s).name), S(a)); },
+        .ENUM(e) => { return fmt2("{}.of({})", this.used(this.c.ei(e).name), S(a)); },
+        .STR => { return fmt("text$({}.reinterpret(L_STR.byteSize()))", S(a)); },
+        .TEXT(x) => { return fmt("text$({}.reinterpret(L_STR.byteSize()))", S(a)); },
+        .STRUCT(s) => { return fmt2("{}.read({})", this.used(this.c.si(s).name), S(a)); },
         .HANDLE(s) => { return fmt2("new {}({})", this.local(this.c.si(s).name), S(a)); },
         // an array by value, out of the struct wrapping it (see add_array)
         .ARRAY(e, n) => { return fmt2("{}({})", this.made_name("array", t, true), S(a)); },
@@ -9420,7 +9684,7 @@ attach fn java_from_c(this: bind&, t: u32, a: str) -> std::string {
 // it), a handle given up
 attach fn java_put(this: bind&, t: u32, seg: str, off: u64, v: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
-        .TEXT(x) => { return fmt4("MemorySegment.copy(give({}), 0, {}, {}, 32);", S(v), S(seg), unum(off), S("")); },
+        .TEXT(x) => { return fmt4("MemorySegment.copy(give$({}), 0, {}, {}, 32);", S(v), S(seg), unum(off), S("")); },
         .HANDLE(h) => { return fmt3("{}.set(ADDRESS, {}, {}.release());", S(seg), unum(off), S(v)); },
         .STRUCT(s) => {
             if (this.holds_str(t)) {
@@ -9442,8 +9706,8 @@ attach fn java_to_c(this: bind&, r: u32, call: str) -> std::string {
     }
     match (this.shape_of(r) ?? shape::VOID) {
         .ENUM(e) => { return fmt("return {};\n", this.java_tag(e, call)); },
-        .STR => { return fmt("return keep(str(Arena.ofAuto(), {}));\n", S(call)); },
-        .TEXT(x) => { return fmt("return give({});\n", S(call)); },
+        .STR => { return fmt("return keep$(str$(Arena.ofAuto(), {}));\n", S(call)); },
+        .TEXT(x) => { return fmt("return give$({});\n", S(call)); },
         .HANDLE(s) => { return fmt("return {}.release();\n", S(call)); },
         .STRUCT(s) => {
             if (this.holds_str(r)) {
@@ -9468,7 +9732,7 @@ attach fn java_to_c(this: bind&, r: u32, call: str) -> std::string {
             // its elements in an arena of their own, kept with the slice until the next one (see keep)
             var a: java_arg = {};
             this.java_arg_of(r, "v", &a);
-            return fmt2("var v = {};\nArena arena = Arena.ofAuto();\n{}return keep(v_s);\n", S(call), copy a.before);
+            return fmt2("var v = {};\nArena arena = Arena.ofAuto();\n{}return keep$(v_s);\n", S(call), copy a.before);
         },
         default => { return fmt("return {};\n", S(call)); },
     }
@@ -9478,7 +9742,7 @@ attach fn java_to_c(this: bind&, r: u32, call: str) -> std::string {
 attach fn java_zero(this: bind&, r: u32) -> std::string {
     match (this.shape_of(r) ?? shape::VOID) {
         .BOOL => { return S("false"); },
-        .TEXT(x) => { return S("give(\"\")"); },
+        .TEXT(x) => { return S("give$(\"\")"); },
         default => {},
     }
     if (this.java_is_struct(r)) {
@@ -9577,7 +9841,7 @@ attach fn java_trait(this: bind&, k: u32, out: std::string&) -> void {
     out.append("            MemorySegment.copy(w.o, 0, o, 0, 24);\n            if (given) {\n                w.live[0] = false;\n            } else {\n                o.set(ADDRESS, 16, MemorySegment.NULL);\n            }\n            return o;\n        }\n        long id = NEXT.incrementAndGet();\n        OBJECTS.put(id, v);\n");
     out.append(fmt("        o.set(ADDRESS, 0, VT_{});\n        o.set(ADDRESS, 8, MemorySegment.ofAddress(id));\n        o.set(ADDRESS, 16, given ? DROP_OBJ : MemorySegment.NULL);\n        return o;\n    }\n", copy tr).as_str());
     out.append(fmt4("\n    /** trait {}'s value Volt made: close() frees it (or it's freed once unreachable) */\n    public static final class volt_{} implements {}, AutoCloseable {{\n        final MemorySegment o;\n        final boolean[] live;\n        private final Cleaner.Cleanable cleanable;\n\n        volt_{}(MemorySegment r) {{\n", this.c.ty_name(t), copy tr, copy tr, copy tr).as_str());
-    out.append(fmt("            o = Arena.ofAuto().allocate(L_OBJ);\n            MemorySegment.copy(r, 0, o, 0, 24);\n            MemorySegment self = o.get(ADDRESS, 8);\n            MemorySegment drop = o.get(ADDRESS, 16);\n            boolean[] l = {true};\n            live = l;\n            cleanable = CLEANER.register(this, () -> {\n                if (l[0]) {\n                    l[0] = false;\n                    {}.drop(drop, self);\n                }\n            });\n        }\n", S(cls)).as_str());
+    out.append(fmt("            o = Arena.ofAuto().allocate(L_OBJ);\n            MemorySegment.copy(r, 0, o, 0, 24);\n            MemorySegment self = o.get(ADDRESS, 8);\n            MemorySegment drop = o.get(ADDRESS, 16);\n            boolean[] l = {true};\n            live = l;\n            cleanable = CLEANER.register(this, () -> {\n                if (l[0]) {\n                    l[0] = false;\n                    {}.drop$(drop, self);\n                }\n            });\n        }\n", S(cls)).as_str());
     out.append(calls.as_str());
     out.append("\n        public void close() {\n            cleanable.clean();\n        }\n    }\n");
 }
@@ -9594,6 +9858,9 @@ attach fn java_args(this: bind&, f: u32, first: usize) -> std::vec<java_arg> {
     return out;
 }
 
+// the Java bindings' locals, lambda parameters and fields (see locals_of)
+val JAVA_LOCALS: str[] = { "ADDRESS", "JAVA_*", "a#", "arena", "busy", "bytes", "c", "cleanable", "closed", "code", "drop", "e", "err", "error", "h", "i", "i#", "id", "l", "len", "live", "n", "o", "out", "r", "s", "self", "self_h", "t", "user", "v", "value", "vt", "x" };
+
 // export fn f's parameter names (from first) in its Java wrapper (see escape_params): Java lets no
 // local or lambda parameter in it have a parameter's name, and a method sees its class's fields (h,
 // busy...); a parameter's locals are its name, _ and more
@@ -9603,9 +9870,8 @@ attach fn java_pnames(this: bind&, f: u32, first: usize) -> std::vec<std::string
     for (k) in first..info.params.len {
         put(&ns, java_ident(info.params.at(k).name));
     }
-    val words: str[] = { "arena", "r", "e", "i", "i#", "c", "x", "h", "l", "o", "s", "n", "v", "t", "a#", "self", "self_h", "drop", "code", "len", "bytes", "id", "value", "vt", "live", "closed", "busy", "cleanable" };
     val derived: str[] = { "_" };
-    this.escape_params(&ns, words, derived);
+    this.escape_params(&ns, JAVA_LOCALS, derived);
     return ns;
 }
 
@@ -9676,13 +9942,13 @@ attach fn java_text(this: bind&) -> std::string {
     out.append("    static final StructLayout L_OBJ = MemoryLayout.structLayout(ADDRESS.withName(\"vt\"), ADDRESS.withName(\"self\"), ADDRESS.withName(\"drop\"));\n");
     out.append("    private static final MethodHandle CALL_DROP = LINKER.downcallHandle(FunctionDescriptor.ofVoid(ADDRESS));\n");
     out.append("    // Java objects Volt holds (by id: lent for a call, or given until Volt drops them), and the\n    // memory of text given to Volt (freed when Volt drops it)\n    private static final ConcurrentHashMap<Long, Object> OBJECTS = new ConcurrentHashMap<>();\n    private static final ConcurrentHashMap<Long, Arena> GIVEN = new ConcurrentHashMap<>();\n    private static final AtomicLong NEXT = new AtomicLong();\n");
-    out.append(fmt2("    private static final MemorySegment DROP_OBJ = up(\"dropObj\");\n    private static final MemorySegment DROP_TEXT = up(\"dropText\");\n\n    private static MemorySegment up(String name) {{\n        try {{\n            var h = MethodHandles.lookup().findStatic({}.class, name, MethodType.methodType(void.class, MemorySegment.class));\n            return LINKER.upcallStub(h, FunctionDescriptor.ofVoid(ADDRESS), Arena.global());\n        }} catch (ReflectiveOperationException e) {{\n            throw new RuntimeException(e);\n        }}\n    }}\n\n", S(cls), S("")).as_str());
-    out.append("    // Volt drops a Java object it was given: forgotten, and closed when it's AutoCloseable\n    private static void dropObj(MemorySegment self) {\n        Object v = OBJECTS.remove(self.address());\n        if (v instanceof AutoCloseable c) {\n            try {\n                c.close();\n            } catch (Exception e) {\n                throw new RuntimeException(e);\n            }\n        }\n    }\n\n    private static void dropText(MemorySegment owner) {\n        Arena a = GIVEN.remove(owner.address());\n        if (a != null) {\n            a.close();\n        }\n    }\n\n    // a lent Java object, forgotten after the call\n    static void forget(MemorySegment o) {\n        OBJECTS.remove(o.get(ADDRESS, 8).address());\n    }\n\n    // what a trait fn's Java code threw while Volt called it: rethrown after the call\n    private static final ThreadLocal<Throwable> THROWN = new ThreadLocal<>();\n\n    static void thrown() {\n        Throwable t = THROWN.get();\n        if (t != null) {\n            THROWN.remove();\n            rethrow(t);\n        }\n    }\n\n    // a str a callback gives Volt: kept until the next one on this thread\n    // ponytail: Volt reads it before the callback runs again; hold more if a fn keeps two\n    private static final ThreadLocal<MemorySegment> KEPT = new ThreadLocal<>();\n\n    static MemorySegment keep(MemorySegment s) {\n        KEPT.set(s);\n        return s;\n    }\n\n    // owned text for Volt (a callback's or a trait fn's result): freed when Volt drops it\n    static MemorySegment give(String s) {\n        Arena a = Arena.ofShared();\n        long id = NEXT.incrementAndGet();\n        GIVEN.put(id, a);\n        byte[] b = s.getBytes(StandardCharsets.UTF_8);\n        MemorySegment bytes = a.allocate(Math.max(1, b.length));\n        MemorySegment.copy(b, 0, bytes, JAVA_BYTE, 0, b.length);\n        MemorySegment t = a.allocate(L_TEXT);\n        t.set(ADDRESS, 0, bytes);\n        t.set(JAVA_LONG, 8, b.length);\n        t.set(ADDRESS, 16, MemorySegment.ofAddress(id));\n        t.set(ADDRESS, 24, DROP_TEXT);\n        return t;\n    }\n\n    // calls what frees what Volt gave out (owner, through its drop)\n    static void drop(MemorySegment drop, MemorySegment owner) {\n        if (!drop.equals(MemorySegment.NULL)) {\n            try {\n                CALL_DROP.invokeExact(drop, owner);\n            } catch (Throwable e) {\n                throw new RuntimeException(e);\n            }\n        }\n    }\n\n");
-    out.append("    // a String as a Volt str (UTF-8 in arena)\n    static MemorySegment str(Arena arena, String s) {\n        byte[] b = s.getBytes(StandardCharsets.UTF_8);\n        MemorySegment bytes = arena.allocate(Math.max(1, b.length));\n        MemorySegment.copy(b, 0, bytes, JAVA_BYTE, 0, b.length);\n        MemorySegment v = arena.allocate(L_STR);\n        v.set(ADDRESS, 0, bytes);\n        v.set(JAVA_LONG, 8, b.length);\n        return v;\n    }\n\n");
-    out.append("    // a Volt str's text\n    static String text(MemorySegment v) {\n        long len = v.get(JAVA_LONG, 8);\n        byte[] b = v.get(ADDRESS, 0).reinterpret(len).toArray(JAVA_BYTE);\n        return new String(b, StandardCharsets.UTF_8);\n    }\n\n");
-    out.append("    // owned text: copied out, then freed\n    static String take(MemorySegment t) {\n        String s = text(t);\n        MemorySegment drop = t.get(ADDRESS, 24);\n        if (!drop.equals(MemorySegment.NULL)) {\n            try {\n                CALL_DROP.invokeExact(drop, t.get(ADDRESS, 16));\n            } catch (Throwable e) {\n                throw new RuntimeException(e);\n            }\n        }\n        return s;\n    }\n\n");
-    out.append("    static void rethrow(Throwable t) {\n        if (t instanceof RuntimeException e) {\n            throw e;\n        }\n        if (t instanceof Error e) {\n            throw e;\n        }\n        if (t != null) {\n            throw new RuntimeException(t);\n        }\n    }\n\n");
-    out.append("    static MethodHandle find(String name, FunctionDescriptor d) {\n        return LINKER.downcallHandle(LIB.find(name).orElseThrow(() -> new UnsatisfiedLinkError(name)), d);\n    }\n");
+    out.append(fmt2("    private static final MemorySegment DROP_OBJ = up$(\"dropObj$\");\n    private static final MemorySegment DROP_TEXT = up$(\"dropText$\");\n\n    private static MemorySegment up$(String name) {{\n        try {{\n            var h = MethodHandles.lookup().findStatic({}.class, name, MethodType.methodType(void.class, MemorySegment.class));\n            return LINKER.upcallStub(h, FunctionDescriptor.ofVoid(ADDRESS), Arena.global());\n        }} catch (ReflectiveOperationException e) {{\n            throw new RuntimeException(e);\n        }}\n    }}\n\n", S(cls), S("")).as_str());
+    out.append("    // Volt drops a Java object it was given: forgotten, and closed when it's AutoCloseable\n    private static void dropObj$(MemorySegment self) {\n        Object v = OBJECTS.remove(self.address());\n        if (v instanceof AutoCloseable c) {\n            try {\n                c.close();\n            } catch (Exception e) {\n                throw new RuntimeException(e);\n            }\n        }\n    }\n\n    private static void dropText$(MemorySegment owner) {\n        Arena a = GIVEN.remove(owner.address());\n        if (a != null) {\n            a.close();\n        }\n    }\n\n    // a lent Java object, forgotten after the call\n    static void forget$(MemorySegment o) {\n        OBJECTS.remove(o.get(ADDRESS, 8).address());\n    }\n\n    // what a trait fn's Java code threw while Volt called it: rethrown after the call\n    private static final ThreadLocal<Throwable> THROWN = new ThreadLocal<>();\n\n    static void thrown$() {\n        Throwable t = THROWN.get();\n        if (t != null) {\n            THROWN.remove();\n            rethrow$(t);\n        }\n    }\n\n    // a str a callback gives Volt: kept until the next one on this thread\n    // ponytail: Volt reads it before the callback runs again; hold more if a fn keeps two\n    private static final ThreadLocal<MemorySegment> KEPT = new ThreadLocal<>();\n\n    static MemorySegment keep$(MemorySegment s) {\n        KEPT.set(s);\n        return s;\n    }\n\n    // owned text for Volt (a callback's or a trait fn's result): freed when Volt drops it\n    static MemorySegment give$(String s) {\n        Arena a = Arena.ofShared();\n        long id = NEXT.incrementAndGet();\n        GIVEN.put(id, a);\n        byte[] b = s.getBytes(StandardCharsets.UTF_8);\n        MemorySegment bytes = a.allocate(Math.max(1, b.length));\n        MemorySegment.copy(b, 0, bytes, JAVA_BYTE, 0, b.length);\n        MemorySegment t = a.allocate(L_TEXT);\n        t.set(ADDRESS, 0, bytes);\n        t.set(JAVA_LONG, 8, b.length);\n        t.set(ADDRESS, 16, MemorySegment.ofAddress(id));\n        t.set(ADDRESS, 24, DROP_TEXT);\n        return t;\n    }\n\n    // calls what frees what Volt gave out (owner, through its drop)\n    static void drop$(MemorySegment drop, MemorySegment owner) {\n        if (!drop.equals(MemorySegment.NULL)) {\n            try {\n                CALL_DROP.invokeExact(drop, owner);\n            } catch (Throwable e) {\n                throw new RuntimeException(e);\n            }\n        }\n    }\n\n");
+    out.append("    // a String as a Volt str (UTF-8 in arena)\n    static MemorySegment str$(Arena arena, String s) {\n        byte[] b = s.getBytes(StandardCharsets.UTF_8);\n        MemorySegment bytes = arena.allocate(Math.max(1, b.length));\n        MemorySegment.copy(b, 0, bytes, JAVA_BYTE, 0, b.length);\n        MemorySegment v = arena.allocate(L_STR);\n        v.set(ADDRESS, 0, bytes);\n        v.set(JAVA_LONG, 8, b.length);\n        return v;\n    }\n\n");
+    out.append("    // a Volt str's text\n    static String text$(MemorySegment v) {\n        long len = v.get(JAVA_LONG, 8);\n        byte[] b = v.get(ADDRESS, 0).reinterpret(len).toArray(JAVA_BYTE);\n        return new String(b, StandardCharsets.UTF_8);\n    }\n\n");
+    out.append("    // owned text: copied out, then freed\n    static String take$(MemorySegment t) {\n        String s = text$(t);\n        MemorySegment drop = t.get(ADDRESS, 24);\n        if (!drop.equals(MemorySegment.NULL)) {\n            try {\n                CALL_DROP.invokeExact(drop, t.get(ADDRESS, 16));\n            } catch (Throwable e) {\n                throw new RuntimeException(e);\n            }\n        }\n        return s;\n    }\n\n");
+    out.append("    static void rethrow$(Throwable t) {\n        if (t instanceof RuntimeException e) {\n            throw e;\n        }\n        if (t instanceof Error e) {\n            throw e;\n        }\n        if (t != null) {\n            throw new RuntimeException(t);\n        }\n    }\n\n");
+    out.append("    static MethodHandle find$(String name, FunctionDescriptor d) {\n        return LINKER.downcallHandle(LIB.find(name).orElseThrow(() -> new UnsatisfiedLinkError(name)), d);\n    }\n");
     // errors
     out.append("\n    /** an error a Volt function returned: its code and name */\n    public static class VoltException extends RuntimeException {\n        private static final long serialVersionUID = 1L;\n        public final int code;\n        public final String name;\n\n        public VoltException(int code, String name) {\n            super(name);\n            this.code = code;\n            this.name = name;\n        }\n\n        /** the exception of an error code (a callback throws one to give Volt that error) */\n        public static VoltException of(int code) {\n            switch (code) {\n");
     for (c&) in this.all_codes().items() {
@@ -9869,7 +10135,7 @@ attach fn java_text(this: bind&) -> std::string {
             put(&args, move ja);
         }
         out.append(fmt4("\n    /** {}, given out by Volt: call(...) calls it; close() frees it (or it's freed once unreachable) */\n    public static final class Closure{} implements Callback{}, AutoCloseable {{\n        private static final FunctionDescriptor DESC = {};\n", this.c.ty_name(ct), copy ii, copy ii, move desc).as_str());
-        out.append(fmt2("        private final MemorySegment self;\n        private final MethodHandle h;\n        private final Cleaner.Cleanable cleanable;\n\n        Closure{}(MemorySegment c) {\n            MemorySegment self = c.get(ADDRESS, 8);\n            MemorySegment drop = c.get(ADDRESS, 16);\n            this.self = self;\n            this.h = LINKER.downcallHandle(c.get(ADDRESS, 0), DESC);\n            this.cleanable = CLEANER.register(this, () -> {}.drop(drop, self));\n        }}\n\n", copy ii, S(cls)).as_str());
+        out.append(fmt2("        private final MemorySegment self;\n        private final MethodHandle h;\n        private final Cleaner.Cleanable cleanable;\n\n        Closure{}(MemorySegment c) {\n            MemorySegment self = c.get(ADDRESS, 8);\n            MemorySegment drop = c.get(ADDRESS, 16);\n            this.self = self;\n            this.h = LINKER.downcallHandle(c.get(ADDRESS, 0), DESC);\n            this.cleanable = CLEANER.register(this, () -> {}.drop$(drop, self));\n        }}\n\n", copy ii, S(cls)).as_str());
         out.append(fmt2("        public {} call({}) {{\n", this.java_ty(r, false), move params).as_str());
         out.append(indent(indent(indent(this.java_call(r, "h", &args, "self").as_str()).as_str()).as_str()).as_str());
         out.append("        }\n\n        public void close() {\n            cleanable.clean();\n        }\n    }\n");
@@ -9899,17 +10165,17 @@ attach fn java_text(this: bind&) -> std::string {
         val z = this.csize(this.view_of(e)).size;
         out.append(fmt3("\n    static {}[] list_{}(MemorySegment v) {{\n        long n = v.get(JAVA_LONG, 8);\n        MemorySegment e = v.get(ADDRESS, 0).reinterpret(n * {}L);\n", copy et, unum(@cast<u64>(k)), unum(z)).as_str());
         out.append(fmt3("        {}[] out = new {}[(int) n];\n        for (int i = 0; i < n; i++) {{\n            out[i] = {};\n        }}\n", copy et, copy et, this.java_read(v, fmt("e.asSlice(i * {}L)", unum(z)).as_str(), 0)).as_str());
-        out.append("        drop(v.get(ADDRESS, 24), v.get(ADDRESS, 16));\n        return out;\n    }\n");
+        out.append("        drop$(v.get(ADDRESS, 24), v.get(ADDRESS, 16));\n        return out;\n    }\n");
     }
     // the downcalls
     out.append("\n");
     for (e&) in ents.items() {
         val s = e.free_of;
         if (s) {
-            out.append(fmt2("    static final MethodHandle H_{} = find(\"{}\", FunctionDescriptor.ofVoid(ADDRESS));\n", copy e.name, copy e.name).as_str());
+            out.append(fmt2("    static final MethodHandle H_{} = find$(\"{}\", FunctionDescriptor.ofVoid(ADDRESS));\n", copy e.name, copy e.name).as_str());
             continue;
         }
-        out.append(fmt3("    static final MethodHandle H_{} = find(\"{}\", {});\n", copy e.name, copy e.name, this.java_desc(e.f)).as_str());
+        out.append(fmt3("    static final MethodHandle H_{} = find$(\"{}\", {});\n", copy e.name, copy e.name, this.java_desc(e.f)).as_str());
     }
     // classes
     for (s&) in this.handles.items() {
@@ -10015,7 +10281,7 @@ fn go_int(k0: int_ty) -> std::string {
 attach fn go_tname(this: bind&, name: str) -> std::string {
     val n = this.plain(name);
     var out = go_name(n.as_str());
-    if (has_type("go", n.as_str())) {
+    if (has_type("go", n.as_str()) || is_named(&this.twins, n.as_str())) {
         out.push('_');
     }
     return out;
@@ -12788,8 +13054,6 @@ attach fn ts_params(this: bind&, f: u32, first: usize) -> std::string {
             .OPT(x) => {
                 if (k >= last) {
                     opt = "?";
-                } else {
-                    ty.append(" | undefined");
                 }
             },
             // the value, or the error (voltError(name))
@@ -14363,7 +14627,7 @@ attach fn dart_native(this: bind&, t: u32) -> std::string {
             if (this.holds_str(t)) {
                 return fmt("{}_c", this.local(this.c.si(s).name));
             }
-            return this.local(this.c.si(s).name);
+            return this.used(this.c.si(s).name);
         },
         .ENUM(e) => { return S(dart_int(this.c.ei(e).tag)); },
         .CODE => { return S("Uint32"); },
@@ -14440,7 +14704,7 @@ attach fn dart_sig(this: bind&, t: u32, native: bool) -> std::string {
 attach fn dart_ty(this: bind&, t: u32) -> std::string {
     val h = this.lent_handle(t);
     if (h) {
-        var n = this.local(this.c.si(h).name);
+        var n = this.used(this.c.si(h).name);
         if (this.nullable_ptr(t)) {
             n.push('?');
         }
@@ -14450,9 +14714,9 @@ attach fn dart_ty(this: bind&, t: u32) -> std::string {
         .CSTR => { return S("String?"); },
         .STR => { return S("String"); },
         .TEXT(x) => { return S("String"); },
-        .ENUM(e) => { return this.local(this.c.ei(e).name); },
-        .HANDLE(s) => { return this.local(this.c.si(s).name); },
-        .STRUCT(s) => { return this.local(this.c.si(s).name); },
+        .ENUM(e) => { return this.used(this.c.ei(e).name); },
+        .HANDLE(s) => { return this.used(this.c.si(s).name); },
+        .STRUCT(s) => { return this.used(this.c.si(s).name); },
         .SLICE(x) => { return fmt("List<{}>", this.dart_ty(this.slice_elem(t))); },
         .LIST(x) => { return fmt("List<{}>", this.dart_ty(this.list_elem(t))); },
         .ARRAY(e, n) => { return fmt("List<{}>", this.dart_ty(e)); },
@@ -14510,21 +14774,21 @@ attach fn dart_read(this: bind&, t: u32, a: str) -> std::string {
     val h = this.lent_handle(t);
     if (h) {
         if (this.nullable_ptr(t)) {
-            return fmt3("{} == nullptr ? null : {}._lent({})", S(a), this.local(this.c.si(h).name), S(a));
+            return fmt3("{} == nullptr ? null : {}._lent({})", S(a), this.used(this.c.si(h).name), S(a));
         }
-        return fmt2("{}._lent({})", this.local(this.c.si(h).name), S(a));
+        return fmt2("{}._lent({})", this.used(this.c.si(h).name), S(a));
     }
     match (this.shape_of(t) ?? shape::VOID) {
         .STR => { return fmt("_text({})", S(a)); },
         .TEXT(x) => { return fmt("_text({})", S(a)); },
         .CSTR => { return fmt("_fromCstr({})", S(a)); },
-        .ENUM(e) => { return fmt2("{}.of({})", this.local(this.c.ei(e).name), S(a)); },
-        .HANDLE(s) => { return fmt2("{}._({})", this.local(this.c.si(s).name), S(a)); },
+        .ENUM(e) => { return fmt2("{}.of({})", this.used(this.c.ei(e).name), S(a)); },
+        .HANDLE(s) => { return fmt2("{}._({})", this.used(this.c.si(s).name), S(a)); },
         .STRUCT(s) => {
             if (this.holds_str(t)) {
-                return fmt2("{}._from({})", this.local(this.c.si(s).name), S(a));
+                return fmt2("{}._from({})", this.used(this.c.si(s).name), S(a));
             }
-            return fmt2("(Struct.create<{}>()..copyFrom({}))", this.local(this.c.si(s).name), S(a));
+            return fmt2("(Struct.create<{}>()..copyFrom({}))", this.used(this.c.si(s).name), S(a));
         },
         .OPT(x) => { return fmt2("({}.has ? {} : null)", S(a), this.dart_read(x, fmt("{}.value", S(a)).as_str())); },
         .SLICE(x) => {
@@ -14758,6 +15022,9 @@ struct dart_arg {
 // Volt... classes and _ helpers
 val DART_TAKEN: str[] = { "Native", "Pointer", "Void", "Function", "String", "List", "Struct", "Union", "Array", "Opaque", "Handle", "NativeCallable", "NativeFunction", "NativeType", "StateError", "ArgumentError", "RangeError", "Error", "Exception", "StackTrace", "Object", "Never", "Set", "Map", "int", "double", "bool", "num", "dynamic", "print", "Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64", "Float", "Double", "Bool", "Char", "Size", "IntPtr", "utf8", "sizeOf", "nullptr", "identity", "stderr", "exit", "calloc", "malloc", "Volt*", "_*" };
 
+// the members of the Dart bindings' own classes, and a callback's parameters (see locals_of)
+val DART_LOCALS: str[] = { "a#", "code", "copyFrom", "drop", "error", "has", "len", "name", "owner", "ptr", "self", "value", "values", "vt" };
+
 // a name a Dart binding gives what it declares (Native's fields, the wrappers, struct fields): a
 // keyword or one the file uses itself (int, Int32, _lib) gets a _, and so does one of the
 // package's types when types is set
@@ -14815,17 +15082,18 @@ attach fn dart_arg_of(this: bind&, t: u32, name0: str, a: dart_arg&) -> compile_
     val rs = this.ref_struct(t);
     if (rs) {
         // a copy goes in, and what Volt changed comes back
-        val sn = this.local(this.c.si(rs).name);
+        val sn = this.used(this.c.si(rs).name);
+        val sc = fmt("{}_c", this.local(this.c.si(rs).name));
         if (this.holds_str(this.c.t.intern(tyk::STRUCT(rs)))) {
             // (its C copy, the text in the call's memory)
             if (this.nullable_ptr(t)) {
                 a.decl = fmt2("{}? {}", copy sn, S(n));
-                a.pre = fmt4("final ${} = {} == null ? nullptr : call$.alloc<{}_c>(sizeOf<{}_c>());\n", S(n), S(n), copy sn, copy sn);
+                a.pre = fmt4("final ${} = {} == null ? nullptr : call$.alloc<{}>(sizeOf<{}>());\n", S(n), S(n), copy sc, copy sc);
                 a.pre.append(fmt3("if ({} != null) {{\n  ${}.ref = {}._c(call$.str);\n}}\n", S(n), S(n), S(n)).as_str());
                 a.after = fmt3("if ({} != null) {{\n  {}._load(${}.ref);\n}}\n", S(n), S(n), S(n));
             } else {
                 a.decl = fmt2("{} {}", copy sn, S(n));
-                a.pre = fmt3("final ${} = call$.alloc<{}_c>(sizeOf<{}_c>());\n", S(n), copy sn, copy sn);
+                a.pre = fmt3("final ${} = call$.alloc<{}>(sizeOf<{}>());\n", S(n), copy sc, copy sc);
                 a.pre.append(fmt2("${}.ref = {}._c(call$.str);\n", S(n), S(n)).as_str());
                 a.after = fmt2("{}._load(${}.ref);\n", S(n), S(n));
             }
@@ -15076,7 +15344,7 @@ attach fn dart_elems(this: bind&, e: u32, given: bool, n: str, a: dart_arg&) -> 
                     // their text in the call's memory; what Volt wrote comes back (a slice's)
                     fill = fmt2("(${}$p + i$).ref = {}[i$]._c(call$.str);\n", S(n), S(n));
                     if (!given) {
-                        a.after = fmt4("for (var i$ = 0; i$ < {}.length; i$++) {{\n  {}[i$] = {}._from((${}$p + i$).ref);\n}}\n", S(n), S(n), this.local(this.c.si(s).name), S(n));
+                        a.after = fmt4("for (var i$ = 0; i$ < {}.length; i$++) {{\n  {}[i$] = {}._from((${}$p + i$).ref);\n}}\n", S(n), S(n), this.used(this.c.si(s).name), S(n));
                     }
                 } else if (!given) {
                     // what Volt wrote into them
@@ -15124,7 +15392,7 @@ attach fn dart_result(this: bind&, t: u32, r: str) -> compile_error!std::string 
         .OPT(x) => {
             val h = this.handle_of(x);
             if (h) {
-                return fmt3("final v$ = {} == nullptr ? null : {}._({});\n", S(r), this.local(this.c.si(h).name), S(r));
+                return fmt3("final v$ = {} == nullptr ? null : {}._({});\n", S(r), this.used(this.c.si(h).name), S(r));
             }
             if (x != STR && this.in_ty(x) == STR) {
                 // owned text
@@ -15136,7 +15404,7 @@ attach fn dart_result(this: bind&, t: u32, r: str) -> compile_error!std::string 
             val e = this.list_elem(t);
             var el = this.dart_read(this.view_of(e), fmt("{}.ptr[i]", S(r)).as_str());
             match (this.shape_of(e) ?? shape::VOID) {
-                .HANDLE(s) => { el = fmt2("{}._({}.ptr[i])", this.local(this.c.si(s).name), S(r)); },
+                .HANDLE(s) => { el = fmt2("{}._({}.ptr[i])", this.used(this.c.si(s).name), S(r)); },
                 default => {},
             }
             return fmt4("final v$ = _list({}.len, {}.owner, {}.drop, (i) => {});\n", S(r), S(r), S(r), move el);
@@ -15161,11 +15429,11 @@ attach fn dart_result(this: bind&, t: u32, r: str) -> compile_error!std::string 
 attach fn dart_drop(this: bind&, t: u32, r: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .TEXT(x) => { return fmt("_take({});\n", S(r)); },
-        .HANDLE(s) => { return fmt2("Native.{}({});\n", this.free_name(s), S(r)); },
+        .HANDLE(s) => { return fmt2("Native.{}({});\n", this.dart_name(this.free_name(s).as_str(), false), S(r)); },
         .OPT(x) => {
             val h = this.handle_of(x);
             if (h) {
-                return fmt2("Native.{}({});\n", this.free_name(h), S(r));
+                return fmt2("Native.{}({});\n", this.dart_name(this.free_name(h).as_str(), false), S(r));
             }
             if (x != STR && this.in_ty(x) == STR) {
                 return fmt2("if ({}.has) {{\n  _take({}.value);\n}}\n", S(r), S(r));
@@ -15174,7 +15442,7 @@ attach fn dart_drop(this: bind&, t: u32, r: str) -> std::string {
         .LIST(x) => {
             var out: std::string = {};
             match (this.shape_of(this.list_elem(t)) ?? shape::VOID) {
-                .HANDLE(s) => { out = fmt3("for (var i$ = 0; i$ < {}.len; i$++) {{\n  Native.{}({}.ptr[i$]);\n}}\n", S(r), this.free_name(s), S(r)); },
+                .HANDLE(s) => { out = fmt3("for (var i$ = 0; i$ < {}.len; i$++) {{\n  Native.{}({}.ptr[i$]);\n}}\n", S(r), this.dart_name(this.free_name(s).as_str(), false), S(r)); },
                 default => {},
             }
             out.append(fmt2("_dropWith({}.drop, {}.owner);\n", S(r), S(r)).as_str());
@@ -15536,6 +15804,13 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
         out.append("\n/// owned text a Volt function gave out (the wrappers copy it into a String and free it)\nfinal class VoltText extends Struct {\n  external Pointer<Uint8> ptr;\n  @Size()\n  external int len;\n  external Pointer<Void> owner;\n  external Pointer<NativeFunction<Void Function(Pointer<Void>)>> drop;\n}\n");
         out.append("\nString _take(VoltText t) {\n  try {\n    return t.len == 0 ? '' : utf8.decode(t.ptr.asTypedList(t.len));\n  } finally {\n    _dropWith(t.drop, t.owner);\n  }\n}\n");
     }
+    // names no member of the classes below has, for the package's types that one could hide (see used)
+    for (n&) in this.type_names().items() {
+        val u = this.used(n.as_str());
+        if (u != *n) {
+            out.append(fmt2("\ntypedef {} = {};\n", move u, copy *n).as_str());
+        }
+    }
     // errors: VoltError, and a subclass per error set holding its codes
     out.append("\n/// an error a Volt function returned: its code and name (a callback throws one to give Volt its\n/// error)\nclass VoltError implements Exception {\n  final int code;\n  final String name;\n\n  VoltError(this.code, this.name);\n\n  static VoltError of(int code) {\n    switch (code) {\n");
     for (c&) in this.all_codes().items() {
@@ -15571,7 +15846,7 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
             }
             out.append(fmt3("  {}({}){}\n", copy *ms.at(i), num(wrap_64(*info.values.at(i))), S(sep)).as_str());
         }
-        out.append(fmt2("\n  const {}(this.value);\n  final int value;\n\n  static {} of(int v) => values.firstWhere((e) => e.value == v);\n}}\n", copy n, copy n).as_str());
+        out.append(fmt2("\n  const {}(this.value);\n  final int value;\n\n  static {} of(int v) => values.firstWhere((e) => e.value == v);\n}}\n", copy n, this.used(info.name)).as_str());
     }
     for (s&) in this.structs.items() {
         val info = this.c.si(*s);
@@ -19927,6 +20202,7 @@ attach fn bindings(this: checker&, pkg: str, lang: str) -> compile_error!std::st
         this.fi(*i).ret = b.lanes_array(this.fi(*i).ret);
     }
     try b.check_all();
+    b.find_twins();
     if (lang == "c") {
         return b.c_text();
     }
@@ -19937,7 +20213,7 @@ attach fn bindings(this: checker&, pkg: str, lang: str) -> compile_error!std::st
         return b.rust_text();
     }
     if (lang == "zig") {
-        return b.zig_text();
+        return b.zig_locals(b.zig_text().as_str());
     }
     if (lang == "python") {
         try b.py_check();

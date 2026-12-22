@@ -39,6 +39,18 @@ public error Exception { lost, None, init, self, name, test, Unknown }
 public enum constant: i32 { HUGE = 1, NAN, INFINITY, OVERFLOW, DOMAIN, EOF, NULL, SEEK_SET, ENOENT, SIGINT, M_PI, stdin, errno, unix, linux, WIN32, major, minor }
 public error Domain { DOMAIN, EDOM, HUGE, isnan }
 public struct stdout { errno: i32; HUGE: i32; major: i32; INT_MAX: i32; }
+// and like the locals and members of the code generated (each goes through names_X and names_X_each)
+public struct user { n: i32; }
+public struct err { n: i32; }
+public struct value { n: i32; }
+public struct ptr { n: i32; }
+public struct code { n: i32; }
+public struct call { n: i32; }
+public struct r { n: i32; }
+public struct result { name: str; n: i32; }
+public struct arena { name: str; n: i32; }
+public enum e: i32 { none, some }
+export struct owner { n: i32; }
 // a field named like its struct, or like another
 public struct size { size: u64; range: range; }
 
@@ -105,11 +117,13 @@ export fn session_get(s: session&) -> i32 { return s.count + 16; }
 export fn session_errno(s: session&) -> i32 { return s.count + 17; }
 export fn session_major(s: session&) -> i32 { return s.count + 18; }
 
-// (a method beside one that has the name it gets)
+// (a method beside one that has the name it gets, and methods named like Python's types)
 export fn client_close(c: client&) -> i32 { return 1; }
 export fn client_close_(c: client&) -> i32 { return 2; }
 export fn client_from(c: client&) -> i32 { return 3; }
 export fn client_from_(c: client&) -> i32 { return 4; }
+export fn client_int(c: client&, x: i32) -> i32 { return x; }
+export fn client_str(c: client&, x: str) -> std::string { return std::string::from(x); }
 
 // a comment that ends one, or starts one: */ /* and "quotes" """three""" 'one' \u0041 \users {@code}
 // <b> & ${x} #{y} %d ]] --[[ on two lines, naïve
@@ -194,6 +208,32 @@ export fn names_maybe(r: record?, e: event?) -> record? {
     return r;
 }
 export fn names_maybes(rs: record?[..], es: event?[..]) -> usize { return rs.len + es.len; }
+
+export fn names_user(x: user, xs: user[..], y: user?) -> user? { return y ?? x; }
+export fn names_user_each(f: fn(user) -> user, x: user) -> Exception!user { return f(x); }
+export fn names_err(x: err, xs: err[..], y: err?) -> err? { return y ?? x; }
+export fn names_err_each(f: fn(err) -> err, x: err) -> Exception!err { return f(x); }
+export fn names_value(x: value, xs: value[..], y: value?) -> value? { return y ?? x; }
+export fn names_value_each(f: fn(value) -> value, x: value) -> Exception!value { return f(x); }
+export fn names_ptr(x: ptr, xs: ptr[..], y: ptr?) -> ptr? { return y ?? x; }
+export fn names_ptr_each(f: fn(ptr) -> ptr, x: ptr) -> Exception!ptr { return f(x); }
+export fn names_code(x: code, xs: code[..], y: code?) -> code? { return y ?? x; }
+export fn names_code_each(f: fn(code) -> code, x: code) -> Exception!code { return f(x); }
+export fn names_call(x: call, xs: call[..], y: call?) -> call? { return y ?? x; }
+export fn names_call_each(f: fn(call) -> call, x: call) -> Exception!call { return f(x); }
+export fn names_r(x: r, xs: r[..], y: r?) -> r? { return y ?? x; }
+export fn names_r_each(f: fn(r) -> r, x: r) -> Exception!r { return f(x); }
+export fn names_result(x: result, xs: result[..], y: result?) -> result? { return y ?? x; }
+export fn names_result_each(f: fn(result) -> result, x: result) -> Exception!result { return f(x); }
+export fn names_arena(x: arena, xs: arena[..], y: arena?) -> arena? { return y ?? x; }
+export fn names_arena_each(f: fn(arena) -> arena, x: arena) -> Exception!arena { return f(x); }
+export fn names_e(x: e, xs: e[..], y: e?) -> e? { return y ?? x; }
+export fn names_e_each(f: fn(e) -> e, x: e) -> Exception!e { return f(x); }
+export fn owner_new(n: i32) -> owner { return { n: n }; }
+export fn owner_same(o: owner&, x: owner&) -> bool { return o.n == x.n; }
+export fn owner_maybe(o: owner&) -> owner? { return { n: o.n }; }
+export fn owner_each(o: owner&, f: fn(owner&) -> i32) -> i32 { return f(o); }
+
 // parameters and types of one name, and functions named like what the wrappers call
 export fn names_params(range: range, event: event, size: size, lambda: lambda, record: record, session: session&) -> range {
     if (lambda == lambda::on && record.id == 1 && session.count == 0 && event.at == 0) {
