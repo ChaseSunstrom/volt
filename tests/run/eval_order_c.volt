@@ -25,6 +25,14 @@ fn change(p: pair&) -> i32 {
     return 1;
 }
 
+fn both(a: i32, t: (i32, i32)) -> i32 {
+    return a * 100 + t.0 * 10 + t.1;
+}
+
+fn sign(a: i32, up: bool) -> i32 {
+    return if (up) a else -a;
+}
+
 fn from(ys: i32[3]&, x: i32&) -> i32* {
     *x = 1;
     return &ys[0];
@@ -72,6 +80,10 @@ fn main() -> void {
     std::println("{} {} {}", x, f, ys);
     x = 0;
     std::println("{}", *(bump(&x) + from(&ys, &x)));
+    // a tuple or a comparison of two calls runs them where it's written
+    x = 1;
+    std::println("{}", both(x, (bump(&x), bump(&x))));
+    std::println("{} {}", sign(x, bump(&x) == bump(&x)), x);
 }
 // expect: 102 2
 // expect: false true
@@ -86,4 +98,6 @@ fn main() -> void {
 // expect: 47 true
 // expect: 3 4.5 { -10, 20, 30 }
 // expect: 20
+// expect: 123
+// expect: -3 5
 // flags: --backend c

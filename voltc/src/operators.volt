@@ -527,8 +527,9 @@ attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, sp
         },
         default => { return fail(span, fmt2("can't use {} on {}", S(binop_text(op)), this.ty_name(t))); },
     }
+    val pure = pre.len == 0 && av.pure && bv.pure && this.opts.release;
     var r = vnew(t, this.wrap_pre(move pre, c, t));
-    r.pure = av.pure && bv.pure && this.opts.release;
+    r.pure = pure;
     return r;
 }
 
@@ -614,8 +615,9 @@ attach fn vector_binary(this: checker&, op: binop, a: tval, b: tval, span: span)
     put(&pair, b);
     val pre = this.seq_vals(&pair);
     val t = a.ty;
+    val pure = pre.len == 0 && pair.at(0).pure && pair.at(1).pure;
     var r = vnew(t, this.wrap_pre(move pre, this.ir.binary(oo, pair.at(0).c, pair.at(1).c, t), t));
-    r.pure = pair.at(0).pure && pair.at(1).pure;
+    r.pure = pure;
     return r;
 }
 
@@ -977,8 +979,9 @@ attach fn compare(this: checker&, op: binop, a: tval, b: tval, span: span) -> co
         default => {},
     }
     val code = c ?? return fail(span, fmt3("can't compare {} with {}{}", this.ty_name(av.ty), S(sym), this.op_hint(av.ty, "==")));
+    val pure = pre.len == 0 && av.pure && bv.pure;
     var r = vnew(BOOL, this.wrap_pre(move pre, code, BOOL));
-    r.pure = av.pure && bv.pure;
+    r.pure = pure;
     return r;
 }
 

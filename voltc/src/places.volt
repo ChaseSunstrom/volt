@@ -671,7 +671,7 @@ attach fn tuple_of(this: checker&, elems: std::vec<expr*>&, want0: u32?, span: s
     }
     val pre = this.seq_vals(&vals);
     var inits: std::vec<field_init> = {};
-    var pure = true;
+    var pure = pre.len == 0; // (what goes first has side effects)
     for (i) in 0..vals.len {
         put(&inits, { field: @cast<u32>(i), value: vals.at(i).c });
         pure = pure && vals.at(i).pure;
@@ -873,7 +873,7 @@ attach fn literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, spa
             }
             val pre = this.seq_vals(&vals);
             var inits: std::vec<field_init> = {};
-            var pure = true;
+            var pure = pre.len == 0;
             val fs3 = try this.struct_fields(sid, span);
             for (k) in 0..vals.len {
                 val fi = *kept.at(k);
@@ -904,7 +904,7 @@ attach fn literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, spa
             }
             val pre = this.seq_vals(&vals);
             var cs: std::vec<u32> = {};
-            var pure = true;
+            var pure = pre.len == 0;
             for (v&) in vals.items() {
                 put(&cs, v.c);
                 pure = pure && v.pure;
