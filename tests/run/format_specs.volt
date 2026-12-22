@@ -21,6 +21,8 @@ fn main() -> void {
     std::println("{{{:>3}}} {} {}", 1, 2.5, -0.5);
     // {:c} of something that isn't a character (a surrogate, past U+10FFFF) is U+FFFD
     std::println("{:c}{:c}", 0xD800, 0x110000);
+    val wide: i64 = 0x100000041; // 'A' in its low 32 bits
+    std::println("{:c}{:c}", wide, wide - 0x200000000);
 }
 // expect: [   42] [42   ] [   ab] [ ab  ] [**mid**]
 // expect: +7 -7 00042 -0042 ff FF 0xff 101 0b101 10 0o10 00000101
@@ -28,4 +30,5 @@ fn main() -> void {
 // expect: 3.14    2.500 1.3     | +2.0 -0003.50 1.5e3 1.23e3 1.2E-4 3
 // expect: [vol] [true  ] [ false] [é   ] hi☺
 // expect: {  1} 2.5 -0.5
+// expect: ��
 // expect: ��
