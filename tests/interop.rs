@@ -537,7 +537,7 @@ fn bindings_names() {
     let want = "1 1 1\ntrue 4 é\n3 3 7\n0\n";
     bindings("python", "names.py");
     bindings("pyi", "names.pyi");
-    write("use.py", "import names\nwith names.session('é') as s:\n    print(names.names_live(), s.close_(), s.token().close() or names.names_live())\n    print(str(s.in_(1)).lower(), s.self(), s.toString())\nprint(names.len_('one'), names.print(2), names.enumerate_(5))\nassert names.names_say('len') == 'len' and names.names_list([1, 2]) == [1, 2]\nassert names.names_event(names.event(at=5, kind=names.lambda_.on)).at == 5\nprint(names.names_live())\n");
+    write("use.py", "import names\nwith names.session('é') as s:\n    print(names.names_live(), s.close_(), s.token().close() or names.names_live())\n    print(str(s.in_(1)).lower(), s.self(), s.toString())\nprint(names.len_('one'), names.print(2), names.enumerate_(5))\nassert names.names_say('len') == 'len' and names.names_list([1, 2]) == [1, 2]\nassert names.names_event(names.event(at=5, kind=names.lambda_.on)).at == 5\nassert names.names_huge(names.huge.most) == names.huge.most and names.names_huge(None) is None\nprint(names.names_live())\n");
     assert_eq!(at("", Path::new("python3"), &["-W", "error", "use.py"]), want, "Python");
     at("", Path::new("python3"), &["-c", "import ast; ast.parse(open('names.pyi', encoding='utf-8').read())"]);
     match node_include() {
@@ -546,7 +546,7 @@ fn bindings_names() {
             bindings("js", "names.js");
             bindings("ts", "names.d.ts");
             ok(run(Command::new("cc").args(["-shared", "-fPIC", "-Wall", "-Werror", "-I", &inc]).args(MODULE_FLAGS).arg(e.dir.join("names_node.c")).args(["-L", &dir, "-lnames", &format!("-Wl,-rpath,{dir}"), "-o"]).arg(e.dir.join("names.node"))), "cc names_node.c");
-            write("use.js", "const n = require('./names.js');\nconst s = new n.session('é');\nconsole.log(n.names_live(), s.close_(), (s.token().close(), n.names_live()));\nconsole.log(s.in(1), s.self(), s.toString());\nconsole.log(Number(n.len('one')), n.print(2), n.enumerate(5));\ns.close();\nconsole.log(n.names_live());\n");
+            write("use.js", "const n = require('./names.js');\nconst s = new n.session('é');\nconsole.log(n.names_live(), s.close_(), (s.token().close(), n.names_live()));\nconsole.log(s.in(1), s.self(), s.toString());\nconsole.log(Number(n.len('one')), n.print(2), n.enumerate(5));\nif (n.names_level(n.level.low, n.mode.write) !== n.level.high || n.names_huge(null) !== null) throw 1;\nif (n.names_huge(n.huge.most) !== n.huge.most || n.names_least(n.least.min) !== n.least.min || n.names_small(n.small.below) !== -1) throw 2;\ns.close();\nconsole.log(n.names_live());\n");
             assert_eq!(at("", Path::new("node"), &["use.js"]), want, "JavaScript");
             if let Some(tsc) = tool("tsc", "--version") {
                 at("", &tsc, &["--noEmit", "--strict", "--target", "esnext", "--module", "nodenext", "--types", "", "names.d.ts"]);
@@ -558,7 +558,7 @@ fn bindings_names() {
         Some(inc) => {
             bindings("lua", "lua/names_lua.c");
             ok(run(Command::new("cc").args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-I", inc]).args(MODULE_FLAGS).arg(e.dir.join("lua/names_lua.c")).args(["-L", &dir, "-lnames", &format!("-Wl,-rpath,{dir}"), "-o"]).arg(e.dir.join("lua/names.so"))), "cc names_lua.c");
-            write("lua/use.lua", "package.cpath = './?.so'\nlocal n = require 'names'\nlocal s = n.session.new('é')\nprint(n.names_live() .. ' ' .. s:close_() .. ' ' .. (s:token():close() or n.names_live()))\nprint(tostring(s['in'](s, 1)) .. ' ' .. s:self() .. ' ' .. s:toString())\nprint(n.len('one') .. ' ' .. n.print(2) .. ' ' .. n.enumerate(5))\ns:close()\nprint(n.names_live())\n");
+            write("lua/use.lua", "package.cpath = './?.so'\nlocal n = require 'names'\nlocal s = n.session.new('é')\nprint(n.names_live() .. ' ' .. s:close_() .. ' ' .. (s:token():close() or n.names_live()))\nprint(tostring(s['in'](s, 1)) .. ' ' .. s:self() .. ' ' .. s:toString())\nprint(n.len('one') .. ' ' .. n.print(2) .. ' ' .. n.enumerate(5))\nassert(n.names_huge(n.huge.most) == n.huge.most and n.names_huge(nil) == nil)\ns:close()\nprint(n.names_live())\n");
             assert_eq!(at("lua", Path::new("lua"), &["use.lua"]), want, "Lua");
         }
         None => eprintln!("lua (with its headers) isn't installed: skipping its bindings of names"),
@@ -572,7 +572,7 @@ fn bindings_names() {
                 if h.starts_with('-') { cc.arg(h) } else { cc.arg("-I").arg(h) };
             }
             ok(run(cc.arg(e.dir.join("ruby/names_ruby.c")).args(["-L", &dir, "-lnames", &format!("-Wl,-rpath,{dir}"), "-o"]).arg(e.dir.join("ruby").join(ruby_module("names")))), "cc names_ruby.c");
-            write("ruby/use.rb", "require './names'\ns = Names::Session.new('é')\nputs \"#{Names.names_live} #{s.close_} #{s.token.close || Names.names_live}\"\nputs \"#{s.in(1)} #{s.self} #{s.toString}\"\nputs \"#{Names.len('one')} #{Names.print(2)} #{Names.enumerate(5)}\"\ns.close\nputs Names.names_live\n");
+            write("ruby/use.rb", "require './names'\ns = Names::Session.new('é')\nputs \"#{Names.names_live} #{s.close_} #{s.token.close || Names.names_live}\"\nputs \"#{s.in(1)} #{s.self} #{s.toString}\"\nputs \"#{Names.len('one')} #{Names.print(2)} #{Names.enumerate(5)}\"\nraise 'huge' unless Names.names_huge(Names::Huge::Most) == Names::Huge::Most && Names.names_huge(nil).nil?\ns.close\nputs Names.names_live\n");
             let o = Command::new(&ruby).arg("use.rb").current_dir(e.dir.join("ruby")).env("RUBY_DLL_PATH", &dir).output().unwrap();
             assert_eq!(ok(o, "ruby use.rb"), want, "Ruby");
         }

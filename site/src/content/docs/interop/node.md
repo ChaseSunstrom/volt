@@ -129,7 +129,8 @@ Here is how values convert:
 
 - Numbers and `bool` convert directly. A number that doesn't fit the parameter's type throws a
   `RangeError`, and a fraction, NaN or infinity given for an integer throws a `TypeError`. 64-bit
-  integers also take a `BigInt`. They come back as numbers, which are exact up to 2^53.
+  integers also take a `BigInt`. They come back as numbers, which are exact up to 2^53; an enum's
+  value past that is a `BigInt`.
 - A struct is a plain object. Passed as `T&` or `T*` (`null` for a null `T*`), what Volt changes in
   it comes back to the object. Its fields can be text (a string, kept until the call is back),
   arrays (an array of exactly their length), structs, and pointers (an External from another call,

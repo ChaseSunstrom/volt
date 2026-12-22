@@ -1919,7 +1919,8 @@ attach fn relay_shim(this: bind&, k: u32, out: std::string&) -> void {
 // (has_type) gets a _
 attach fn local(this: bind&, name: str) -> std::string {
     var n = this.plain(name);
-    if (has_type(this.lang, n.as_str())) {
+    // (Java's types are inside a class of the package's name, which none of them can have)
+    if (has_type(this.lang, n.as_str()) || (this.lang == "java" && n.as_str() == this.pkg)) {
         n.push('_');
     }
     return n;
@@ -2452,6 +2453,26 @@ attach fn unhide_types(this: bind&, s: u32, ns: std::vec<std::string>&) -> void 
     }
 }
 
+// an enum's value v as a C constant: a decimal one past an int64_t's largest is a warning in C (and an
+// error in Swift's import of the header), and so is the smallest, which C reads as - and one too large
+fn c_const(v: i128) -> std::string {
+    if (v > 9223372036854775807) {
+        return fmt("{}ULL", num(v));
+    }
+    if (v == -9223372036854775808) {
+        return S("(-9223372036854775807LL - 1)");
+    }
+    return num(v);
+}
+
+// v as Java and Dart write the 64 bits of an unsigned number their integers don't reach
+fn wrap_64(v: i128) -> i128 {
+    if (v > 9223372036854775807) {
+        return v - 18446744073709551616;
+    }
+    return v;
+}
+
 // n with a _ (or more) while used has it, and then used has it too: in Go, whose names here begin
 // with a capital, an export fn's can be another's (run_all, runAll) or a type's (make_list, MakeList)
 fn fresh(used: std::vec<std::string>&, n: std::string) -> std::string {
@@ -2614,13 +2635,13 @@ attach fn c_types(this: bind&, cpp: bool, out: std::string&) -> void {
             val ms = this.members(info, cpp_enumerator, NO_WORDS);
             out.append(fmt2("\nenum class {} : {} {{\n", copy n, S(int_c(info.tag))).as_str());
             for (i) in 0..ms.len {
-                out.append(fmt2("    {} = {},\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
+                out.append(fmt2("    {} = {},\n", copy *ms.at(i), c_const(*info.values.at(i))).as_str());
             }
             out.append("};\n");
         } else {
             out.append(fmt2("\ntypedef {} {};\nenum {{\n", S(int_c(info.tag)), copy n).as_str());
             for (i) in 0..info.names.len {
-                out.append(fmt3("    {}_{} = {},\n", this.c_prefix(info.name), S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+                out.append(fmt3("    {}_{} = {},\n", this.c_prefix(info.name), S(*info.names.at(i)), c_const(*info.values.at(i))).as_str());
             }
             out.append("};\n");
         }
@@ -5166,7 +5187,7 @@ attach fn zig_text(this: bind&) -> std::string {
         out.append("\n/// an array by value as C passes and returns it: a struct wrapping it\npub fn VoltArray(comptime T: type, comptime n: usize) type {\n    return extern struct {\n        v: [n]T,\n    };\n}\n");
     }
     if (this.opts.len > 0) {
-        out.append("\n/// a Volt optional: has says whether value is there\npub fn VoltOpt(comptime T: type) type {\n    return extern struct {\n        value: T,\n        has: bool,\n        pub fn from(o: ?T) @This() {\n            return if (o) |v| .{ .value = v, .has = true } else .{ .value = std.mem.zeroes(T), .has = false };\n        }\n        pub fn get(self: @This()) ?T {\n            return if (self.has) self.value else null;\n        }\n    };\n}\n");
+        out.append("\n/// a Volt optional: has says whether value is there\npub fn VoltOpt(comptime T: type) type {\n    return extern struct {\n        value: T,\n        has: bool,\n        pub fn from(o: ?T) @This() {\n            // (none is all zero bytes: an enum's value needn't have a member that's 0)\n            var out: @This() = undefined;\n            @memset(std.mem.asBytes(&out), 0);\n            if (o) |v| {\n                out.value = v;\n                out.has = true;\n            }\n            return out;\n        }\n        pub fn get(self: @This()) ?T {\n            return if (self.has) self.value else null;\n        }\n    };\n}\n");
     }
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
@@ -8685,7 +8706,7 @@ attach fn java_write(this: bind&, t: u32, seg: str, off: u64, v: str) -> std::st
             w.append(fmt(".set(JAVA_BOOLEAN, {}, true);\n}", unum(off + this.csize(x).size)).as_str());
             return w;
         },
-        .ENUM(e) => { return fmt5("{}.set({}, {}, ({}) {}.value);", S(seg), this.java_vl(t), unum(off), this.java_carrier(t), S(v)); },
+        .ENUM(e) => { return fmt4("{}.set({}, {}, {});", S(seg), this.java_vl(t), unum(off), this.java_tag(e, v)); },
         default => { return fmt4("{}.set({}, {}, {});", S(seg), this.java_vl(t), unum(off), S(v)); },
     }
 }
@@ -8833,7 +8854,7 @@ attach fn java_arg_of(this: bind&, t: u32, name: str, a: java_arg&) -> void {
         },
         .ENUM(e) => {
             a.decl = fmt2("{} {}", this.local(this.c.ei(e).name), S(name));
-            a.pass = fmt2("({}) {}.value", this.java_ty(int_id(this.c.ei(e).tag), false), S(name));
+            a.pass = this.java_tag(e, name);
         },
         .STRUCT(s) => {
             a.decl = fmt2("{} {}", this.local(this.c.si(s).name), S(name));
@@ -9093,6 +9114,25 @@ attach fn java_desc(this: bind&, f: u32) -> std::string {
     return fmt("FunctionDescriptor.of({})", this.java_val_layout(info.ret));
 }
 
+// the type of enum e's value in Java: an int, or a long when an int can't hold one of them
+attach fn java_value(this: bind&, e: u32) -> str {
+    for (v&) in this.c.ei(e).values.items() {
+        if (*v < -2147483648 || *v > 2147483647) {
+            return "long";
+        }
+    }
+    return "int";
+}
+
+// the C integer of v, a value of enum e, in Java (javac's lint warns of a cast to the type it has)
+attach fn java_tag(this: bind&, e: u32, v: str) -> std::string {
+    val raw = this.java_carrier(int_id(this.c.ei(e).tag));
+    if (raw.as_str() == this.java_value(e)) {
+        return fmt("{}.value", S(v));
+    }
+    return fmt2("({}) {}.value", move raw, S(v));
+}
+
 // the Java cast for invokeExact's result
 attach fn java_carrier(this: bind&, t: u32) -> std::string {
     if (this.java_is_struct(t)) {
@@ -9296,7 +9336,7 @@ attach fn java_to_c(this: bind&, r: u32, call: str) -> std::string {
         return fmt("{};\n", S(call));
     }
     match (this.shape_of(r) ?? shape::VOID) {
-        .ENUM(e) => { return fmt2("return ({}) {}.value;\n", this.java_carrier(r), S(call)); },
+        .ENUM(e) => { return fmt("return {};\n", this.java_tag(e, call)); },
         .STR => { return fmt("return keep(str(Arena.ofAuto(), {}));\n", S(call)); },
         .TEXT(x) => { return fmt("return give({});\n", S(call)); },
         .HANDLE(s) => { return fmt("return {}.release();\n", S(call)); },
@@ -9568,14 +9608,10 @@ attach fn java_text(this: bind&) -> std::string {
     for (e&) in this.enums.items() {
         val info = this.c.ei(*e);
         val n = this.local(info.name);
-        // the value is an int, or a long when an int can't hold one of them
-        var ty = "int";
+        val ty = this.java_value(*e);
         var suffix = "";
-        for (v&) in info.values.items() {
-            if (*v < -2147483648 || *v > 2147483647) {
-                ty = "long";
-                suffix = "L";
-            }
+        if (ty == "long") {
+            suffix = "L";
         }
         out.append(fmt("\n    public enum {} {{\n", copy n).as_str());
         val own: str[] = { "value", "$VALUES" };
@@ -9585,12 +9621,12 @@ attach fn java_text(this: bind&) -> std::string {
             if (i + 1 == ms.len) {
                 sep = ";";
             }
-            out.append(fmt4("        {}({}{}){}\n", copy *ms.at(i), num(*info.values.at(i)), S(suffix), S(sep)).as_str());
+            out.append(fmt4("        {}({}{}){}\n", copy *ms.at(i), num(wrap_64(*info.values.at(i))), S(suffix), S(sep)).as_str());
         }
         // (of takes C's integer, whose sign differs from the value's when the tag is unsigned)
         val raw = this.java_carrier(int_id(info.tag));
         out.append(fmt3("\n        public final {} value;\n\n        {}({} value) {{\n            this.value = value;\n        }}\n", S(ty), copy n, S(ty)).as_str());
-        out.append(fmt3("\n        static {} of({} v) {{\n            for (var x : values()) {{\n                if (({}) x.value == v) {{\n                    return x;\n                }}\n            }}\n            throw new IllegalArgumentException(\"no such value: \" + v);\n        }}\n    }}\n", copy n, copy raw, copy raw).as_str());
+        out.append(fmt3("\n        static {} of({} v) {{\n            for (var x : values()) {{\n                if ({} == v) {{\n                    return x;\n                }}\n            }}\n            throw new IllegalArgumentException(\"no such value: \" + v);\n        }}\n    }}\n", copy n, copy raw, this.java_tag(*e, "x")).as_str());
     }
     // structs: mutable mirrors with their layouts
     for (s&) in this.structs.items() {
@@ -11329,19 +11365,36 @@ attach fn node_struct_strs(this: bind&) -> bool {
     return false;
 }
 
+// (node_get_simple for an integer k, whose C type is ty)
+fn node_get_int(k: int_ty, js: str, c: str, ty: std::string) -> std::string {
+    if (k.signed()) {
+        return fmt4("{{ int64_t v_; if (!vn_i64(env, {}, &v_)) {{ goto fail; }}{} {} = ({})v_; }}", S(js), node_range(k), S(c), move ty);
+    }
+    return fmt4("{{ uint64_t v_; if (!vn_u64(env, {}, &v_)) {{ goto fail; }}{} {} = ({})v_; }}", S(js), node_range(k), S(c), move ty);
+}
+
+// is v past what a JS number holds exactly (2^53 either way)? An enum's value that is crosses as a
+// BigInt, so that what JS gives back is the same one
+fn past_double(v: i128) -> bool {
+    return v > 9007199254740992 || v < -9007199254740992;
+}
+
+// an enum's value in JS and TypeScript
+fn js_const(v: i128) -> std::string {
+    if (past_double(v)) {
+        return fmt("{}n", num(v));
+    }
+    return num(v);
+}
+
 // C statements that read JS value js into C lvalue c (of type t); they `goto fail` with a JS
 // exception thrown when js doesn't fit. Simple types only (node_simple)
 attach fn node_get_simple(this: bind&, t: u32, js: str, c: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .BOOL => { return fmt2("if (!vn_bool(env, {}, &{})) { goto fail; }", S(js), S(c)); },
         .FLOAT(b) => { return fmt3("{{ double v_; if (!vn_f64(env, {}, &v_)) { goto fail; } {} = ({})v_; }}", S(js), S(c), this.c_prim(t, false)); },
-        .INT(k) => {
-            if (k.signed()) {
-                return fmt4("{{ int64_t v_; if (!vn_i64(env, {}, &v_)) {{ goto fail; }}{} {} = ({})v_; }}", S(js), node_range(k), S(c), this.c_prim(t, false));
-            }
-            return fmt4("{{ uint64_t v_; if (!vn_u64(env, {}, &v_)) {{ goto fail; }}{} {} = ({})v_; }}", S(js), node_range(k), S(c), this.c_prim(t, false));
-        },
-        .ENUM(e) => { return fmt4("{{ uint64_t v_; if (!vn_u64(env, {}, &v_)) {{ goto fail; }}{} {} = ({})v_; }}", S(js), node_range(this.c.ei(e).tag), S(c), this.c_prim(t, false)); },
+        .INT(k) => { return node_get_int(k, js, c, this.c_prim(t, false)); },
+        .ENUM(e) => { return node_get_int(this.c.ei(e).tag, js, c, this.c_prim(t, false)); },
         .CODE => { return fmt3("{{ uint64_t v_; if (!vn_u64(env, {}, &v_)) {{ goto fail; }}{} {} = (uint32_t)v_; }}", S(js), node_range(int_ty::U32), S(c)); },
         .STRUCT(s) => { return fmt3("if (!vn_get_{}(env, {}, &{})) { goto fail; }", this.node_sname(s), S(js), S(c)); },
         default => { return S("goto fail;"); },
@@ -11377,11 +11430,29 @@ fn node_range(k0: int_ty) -> std::string {
     return fmt(" if (v_ > {}) { vn_throw_range(env); goto fail; }", S(hi));
 }
 
+// a C expression making the JS value of integer c, of an enum with that tag: a number, or a BigInt when
+// a number can't hold it
+fn node_big(tag: int_ty, c: str) -> std::string {
+    if (tag.signed()) {
+        return fmt("vn_big(env, (int64_t)({}))", S(c));
+    }
+    return fmt("vn_ubig(env, (uint64_t)({}))", S(c));
+}
+
 // a C expression making the JS value of simple C value c (of type t)
 attach fn node_put_simple(this: bind&, t: u32, c: str) -> std::string {
     match (this.shape_of(t) ?? shape::VOID) {
         .BOOL => { return fmt("vn_from_bool(env, {})", S(c)); },
         .STRUCT(s) => { return fmt2("vn_new_{}(env, &{})", this.node_sname(s), S(c)); },
+        .ENUM(e) => {
+            val info = this.c.ei(e);
+            for (v&) in info.values.items() {
+                if (past_double(*v)) {
+                    return node_big(info.tag, c);
+                }
+            }
+            return fmt("vn_num(env, (double)({}))", S(c));
+        },
         default => { return fmt("vn_num(env, (double)({}))", S(c)); },
     }
 }
@@ -12169,7 +12240,7 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
     out.append("static inline int vn_function(napi_env env, napi_value v) {\n    napi_valuetype t = napi_undefined;\n    napi_typeof(env, v, &t);\n    return t == napi_function || vn_throw(env, \"expected a function\");\n}\n\n");
     out.append("static inline int vn_external(napi_env env, napi_value v, void **out) {\n    if (vn_is_nullish(env, v)) {\n        *out = NULL;\n        return 1;\n    }\n    return napi_get_value_external(env, v, out) == napi_ok || vn_throw(env, \"expected a pointer from this library\");\n}\n\n");
     out.append("// what the calls that are running hold lent (handles, Volt's trait values, its closures being called):\n// closing one, or giving it to Volt, has to wait until the call is back. Each call drops what it\n// added when it returns\nstatic _Thread_local void **vn_busy;\nstatic _Thread_local size_t vn_nbusy, vn_cap_busy;\n\nstatic inline int vn_busy_add(napi_env env, void *p) {\n    if (vn_nbusy == vn_cap_busy) {\n        size_t cap = vn_cap_busy ? vn_cap_busy * 2 : 8;\n        void **b = realloc(vn_busy, cap * sizeof *b);\n        if (!b) {\n            return vn_throw(env, \"out of memory\");\n        }\n        vn_busy = b;\n        vn_cap_busy = cap;\n    }\n    vn_busy[vn_nbusy++] = p;\n    return 1;\n}\n\n// 1 when p isn't lent to a call that's running; else it throws\nstatic inline int vn_busy_check(napi_env env, void *p, const char *what) {\n    char msg[160];\n    for (size_t i = 0; i < vn_nbusy; i++) {\n        if (vn_busy[i] == p) {\n            snprintf(msg, sizeof msg, \"this %s is lent to a call that hasn't returned\", what);\n            return vn_throw(env, msg);\n        }\n    }\n    return 1;\n}\n\n// a class instance's handle (after a check that it is one: own asks for one JavaScript owns, which\n// it can give up, not one lent to a callback or to a call that's running), or an error once it's\n// closed; one that isn't given is lent until the call is back\nstatic inline int vn_unwrap(napi_env env, napi_value v, const napi_type_tag *tags, int own, void **out, const char *what) {\n    bool is = false, lent = false;\n    char msg[160];\n    napi_check_object_type_tag(env, v, &tags[0], &is);\n    if (!is) {\n        napi_check_object_type_tag(env, v, &tags[1], &lent);\n    }\n    if (!is && !lent) {\n        snprintf(msg, sizeof msg, \"expected a %s\", what);\n        return vn_throw(env, msg);\n    }\n    if (lent && own) {\n        snprintf(msg, sizeof msg, \"this %s is lent to a callback, which can't give it away\", what);\n        return vn_throw(env, msg);\n    }\n    if (napi_unwrap(env, v, out) != napi_ok || !*out) {\n        snprintf(msg, sizeof msg, \"this %s is closed\", what);\n        return vn_throw(env, msg);\n    }\n    return own ? vn_busy_check(env, *out, what) : vn_busy_add(env, *out);\n}\n\n// an instance lets go of its handle (given up, or lent no longer)\nstatic inline void vn_detach(napi_env env, napi_value v) {\n    void *h = NULL;\n    napi_remove_wrap(env, v, &h);\n}\n\n");
-    out.append("static inline napi_value vn_num(napi_env env, double d) {\n    napi_value v = NULL;\n    napi_create_double(env, d, &v);\n    return v;\n}\n\nstatic inline napi_value vn_from_bool(napi_env env, bool b) {\n    napi_value v = NULL;\n    napi_get_boolean(env, b, &v);\n    return v;\n}\n\nstatic inline napi_value vn_from_str(napi_env env, const uint8_t *p, size_t n) {\n    napi_value v = NULL;\n    napi_create_string_utf8(env, (const char *)p, n, &v);\n    return v;\n}\n\nstatic inline napi_value vn_from_cstr(napi_env env, const char *s) {\n    napi_value v = NULL;\n    if (s) {\n        napi_create_string_utf8(env, s, NAPI_AUTO_LENGTH, &v);\n    } else {\n        napi_get_null(env, &v);\n    }\n    return v;\n}\n\nstatic inline napi_value vn_from_external(napi_env env, void *p) {\n    napi_value v = NULL;\n    if (p) {\n        napi_create_external(env, p, NULL, NULL, &v);\n    } else {\n        napi_get_null(env, &v);\n    }\n    return v;\n}\n\n");
+    out.append("static inline napi_value vn_num(napi_env env, double d) {\n    napi_value v = NULL;\n    napi_create_double(env, d, &v);\n    return v;\n}\n\n// a number, or a BigInt past what a number holds exactly (2^53)\nstatic inline napi_value vn_big(napi_env env, int64_t n) {\n    if (n >= -9007199254740992 && n <= 9007199254740992) {\n        return vn_num(env, (double)n);\n    }\n    napi_value v = NULL;\n    napi_create_bigint_int64(env, n, &v);\n    return v;\n}\n\nstatic inline napi_value vn_ubig(napi_env env, uint64_t n) {\n    if (n <= 9007199254740992) {\n        return vn_num(env, (double)n);\n    }\n    napi_value v = NULL;\n    napi_create_bigint_uint64(env, n, &v);\n    return v;\n}\n\nstatic inline napi_value vn_from_bool(napi_env env, bool b) {\n    napi_value v = NULL;\n    napi_get_boolean(env, b, &v);\n    return v;\n}\n\nstatic inline napi_value vn_from_str(napi_env env, const uint8_t *p, size_t n) {\n    napi_value v = NULL;\n    napi_create_string_utf8(env, (const char *)p, n, &v);\n    return v;\n}\n\nstatic inline napi_value vn_from_cstr(napi_env env, const char *s) {\n    napi_value v = NULL;\n    if (s) {\n        napi_create_string_utf8(env, s, NAPI_AUTO_LENGTH, &v);\n    } else {\n        napi_get_null(env, &v);\n    }\n    return v;\n}\n\nstatic inline napi_value vn_from_external(napi_env env, void *p) {\n    napi_value v = NULL;\n    if (p) {\n        napi_create_external(env, p, NULL, NULL, &v);\n    } else {\n        napi_get_null(env, &v);\n    }\n    return v;\n}\n\n");
     // errors: an Error whose code is the error's name
     out.append("static inline const char *vn_error_name(uint32_t code) {\n    switch (code) {\n");
     for (c&) in this.all_codes().items() {
@@ -12377,7 +12448,12 @@ attach fn node_text(this: bind&) -> compile_error!std::string {
         val info = this.c.ei(*en);
         out.append("    {\n        napi_value o = NULL;\n        napi_create_object(env, &o);\n");
         for (i) in 0..info.names.len {
-            out.append(fmt2("        vn_num_prop(env, o, \"{}\", {});\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+            val v = *info.values.at(i);
+            if (past_double(v)) {
+                out.append(fmt2("        napi_set_named_property(env, o, \"{}\", {});\n", S(*info.names.at(i)), node_big(info.tag, c_const(v).as_str())).as_str());
+            } else {
+                out.append(fmt2("        vn_num_prop(env, o, \"{}\", {});\n", S(*info.names.at(i)), num(v)).as_str());
+            }
         }
         out.append(fmt("        napi_set_named_property(env, exports, \"{}\", o);\n    }\n", this.local(info.name)).as_str());
     }
@@ -12664,11 +12740,11 @@ attach fn ts_text(this: bind&) -> std::string {
         out.append(fmt("\nexport declare const {}: {{\n", copy n).as_str());
         var union: std::string = {};
         for (i) in 0..info.names.len {
-            out.append(fmt2("    readonly {}: {};\n", S(*info.names.at(i)), num(*info.values.at(i))).as_str());
+            out.append(fmt2("    readonly {}: {};\n", S(*info.names.at(i)), js_const(*info.values.at(i))).as_str());
             if (i > 0) {
                 union.append(" | ");
             }
-            union.append(num(*info.values.at(i)).as_str());
+            union.append(js_const(*info.values.at(i)).as_str());
         }
         out.append(fmt2("}};\nexport type {} = {};\n", copy n, copy union).as_str());
     }
@@ -12793,7 +12869,16 @@ attach fn lua_get(this: bind&, t: u32, idx: str, c: str, what: str) -> std::stri
         .BOOL => { return fmt3("{} = vl_bool(L, {}, {});", S(c), S(idx), S(what)); },
         .FLOAT(b) => { return fmt4("{} = ({})vl_num(L, {}, {});", S(c), this.c_prim(t, false), S(idx), S(what)); },
         .INT(k) => { return fmt4("{} = ({})vl_int(L, {}, {});", S(c), this.c_prim(t, false), S(idx), fmt2("{}, {}", lua_limits(k), S(what))); },
-        .ENUM(e) => { return fmt4("{} = ({})vl_int(L, {}, {});", S(c), this.c_prim(t, false), S(idx), fmt2("{}, {}", lua_limits(this.c.ei(e).tag), S(what))); },
+        .ENUM(e) => {
+            var limits = lua_limits(this.c.ei(e).tag);
+            for (v&) in this.c.ei(e).values.items() {
+                if (*v > 9223372036854775807) {
+                    // (a member Lua has as the negative integer of the same 64 bits)
+                    limits = lua_limits(int_ty::I64);
+                }
+            }
+            return fmt4("{} = ({})vl_int(L, {}, {});", S(c), this.c_prim(t, false), S(idx), fmt2("{}, {}", limits, S(what)));
+        },
         .CODE => { return fmt3("{} = (uint32_t)vl_int(L, {}, 0, UINT32_MAX, {});", S(c), S(idx), S(what)); },
         .STRUCT(s) => { return fmt4("vl_get_{}(L, {}, &{}, {});", this.node_sname(s), S(idx), S(c), S(what)); },
         .STR => { return fmt4("{}.ptr = (const uint8_t *)vl_str(L, {}, &{}.len, {});", S(c), S(idx), S(c), S(what)); },
@@ -14020,7 +14105,7 @@ attach fn lua_text(this: bind&) -> compile_error!std::string {
         val info = this.c.ei(*en);
         out.append("    lua_newtable(L);\n");
         for (i) in 0..info.names.len {
-            out.append(fmt2("    lua_pushinteger(L, {});\n    lua_setfield(L, -2, \"{}\");\n", num(*info.values.at(i)), S(*info.names.at(i))).as_str());
+            out.append(fmt2("    lua_pushinteger(L, {});\n    lua_setfield(L, -2, \"{}\");\n", c_const(*info.values.at(i)), S(*info.names.at(i))).as_str());
         }
         out.append(fmt("    lua_setfield(L, -2, \"{}\");\n", this.local(info.name)).as_str());
     }
@@ -15337,7 +15422,7 @@ attach fn dart_text(this: bind&) -> compile_error!std::string {
             if (i + 1 == info.names.len) {
                 sep = ";";
             }
-            out.append(fmt3("  {}({}){}\n", copy *ms.at(i), num(*info.values.at(i)), S(sep)).as_str());
+            out.append(fmt3("  {}({}){}\n", copy *ms.at(i), num(wrap_64(*info.values.at(i))), S(sep)).as_str());
         }
         out.append(fmt2("\n  const {}(this.value);\n  final int value;\n\n  static {} of(int v) => values.firstWhere((e) => e.value == v);\n}}\n", copy n, copy n).as_str());
     }
@@ -17127,6 +17212,25 @@ fn kt_int(k0: int_ty) -> str {
     }
 }
 
+// v, of an enum with that tag, in Kotlin, whose 64-bit literals need their L or UL past an Int
+fn kt_const(v: i128, tag: int_ty) -> std::string {
+    val k = kt_int(tag);
+    if (k == "ULong") {
+        return fmt("{}UL", num(v));
+    }
+    if (k == "Long") {
+        if (v == -9223372036854775808) {
+            return S("Long.MIN_VALUE");
+        }
+        return fmt("{}L", num(v));
+    }
+    // (-5.toByte() is -(5.toByte()), an Int)
+    if (v < 0) {
+        return fmt2("({}).to{}()", num(v), S(k));
+    }
+    return fmt2("{}.to{}()", num(v), S(k));
+}
+
 // the package cinterop puts the C declarations in
 attach fn kt_cpkg(this: bind&) -> std::string {
     return fmt("c{}", S(this.pkg));
@@ -17683,7 +17787,7 @@ attach fn kt_stand_in(this: bind&, r: u32) -> std::string {
             if (info.values.len > 0) {
                 first = *info.values.at(0);
             }
-            return fmt2("{}.to{}()", num(first), S(kt_int(info.tag)));
+            return kt_const(first, info.tag);
         },
         .CODE => { return S("0u"); },
         .RESULT(e, x) => { return fmt2("cValue<{}> {{ error = {} }}", this.c_prim(r, false), this.lua_first_code(e)); },
@@ -18101,7 +18205,7 @@ attach fn kt_text(this: bind&) -> std::string {
             if (i + 1 == ms.len) {
                 sep = ";";
             }
-            out.append(fmt4("    {}({}.to{}()){}\n", copy *ms.at(i), num(*info.values.at(i)), copy tag, S(sep)).as_str());
+            out.append(fmt3("    {}({}){}\n", copy *ms.at(i), kt_const(*info.values.at(i), info.tag), S(sep)).as_str());
         }
         out.append(fmt2("\n    companion object {{\n        fun of(v: {}): {} = entries.first {{ it.value == v }}\n    }}\n}}\n", copy tag, copy n).as_str());
     }
@@ -18303,6 +18407,14 @@ fn rb_const(s: str) -> std::string {
     return out;
 }
 
+// a Ruby Integer of C value c, of an enum with that tag
+fn rb_num(tag: int_ty, c: str) -> std::string {
+    if (!tag.signed()) {
+        return fmt("ULL2NUM({})", S(c));
+    }
+    return fmt("LL2NUM({})", S(c));
+}
+
 // the Ruby class of name in the package's module (Shapelib::Account)
 attach fn rb_class(this: bind&, name: str) -> std::string {
     return fmt2("{}::{}", rb_const(this.pkg), rb_const(name));
@@ -18364,7 +18476,7 @@ attach fn rb_put(this: bind&, t: u32, c: str) -> std::string {
             }
             return fmt("ULL2NUM((unsigned long long)({}))", S(c));
         },
-        .ENUM(e) => { return fmt("LL2NUM((long long)({}))", S(c)); },
+        .ENUM(e) => { return rb_num(this.c.ei(e).tag, fmt("({})", S(c)).as_str()); },
         .STR => { return fmt2("rb_utf8_str_new((const char *)({}).ptr, (long)({}).len)", S(c), S(c)); },
         .CSTR => { return fmt2("(({}) ? rb_utf8_str_new_cstr({}) : Qnil)", S(c), S(c)); },
         .PTR(x) => { return fmt2("(({}) ? vr_from_pointer((void *)({})) : Qnil)", S(c), S(c)); },
@@ -19556,7 +19668,7 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
         out.append(fmt("    {\n        VALUE m = rb_define_module_under(vr_module, \"{}\");\n", rb_const(this.local(info.name).as_str())).as_str());
         val ms = this.members(info, rb_member, NO_WORDS);
         for (i) in 0..ms.len {
-            out.append(fmt2("        rb_define_const(m, \"{}\", LL2NUM({}));\n", copy *ms.at(i), num(*info.values.at(i))).as_str());
+            out.append(fmt2("        rb_define_const(m, \"{}\", {});\n", copy *ms.at(i), rb_num(info.tag, c_const(*info.values.at(i)).as_str())).as_str());
         }
         out.append("    }\n");
     }
