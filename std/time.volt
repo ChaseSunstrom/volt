@@ -97,15 +97,17 @@ namespace time {
             return;
         }
         comptime if (@cfg("os", "windows")) {
-            // whole milliseconds, rounded up; Sleep's limit (0xffffffff is INFINITE) a piece at a time
-            var ms = (d.ns + 999999) / 1000000;
-            while (ms > 0) {
-                var piece: i64 = ms;
+            // whole milliseconds, rounded up; Sleep's limit (0xffffffff is INFINITE) a piece at a time. It
+            // counts in clock ticks and can come back up to one early: sleep again for what's left
+            val start = monotonic();
+            var left = d.ns;
+            while (left > 0) {
+                var piece = (left - 1) / 1000000 + 1;
                 if (piece > 0x7fffffff) {
                     piece = 0x7fffffff;
                 }
                 win::Sleep(@cast<u32>(piece));
-                ms -= piece;
+                left = d.ns - (monotonic() - start);
             }
         } else {
             var want: timespec = { sec: d.ns / 1000000000, nsec: d.ns % 1000000000 };
