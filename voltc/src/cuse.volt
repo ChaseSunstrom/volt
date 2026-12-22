@@ -301,10 +301,12 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
     var callees: std::vec<str> = {};
     put(&callees, callee);
     val own = c_redefined(&x.d, &callees);
-    for (n) in 0..4 {
-        val alt = n >= 2;
-        val redefined = n % 2 == 0;
-        if (redefined && own.len() == 0) {
+    var again = false; // the last try failed for being outside a function
+    for (n) in 0..8 {
+        val alt = n >= 4;
+        val redefined = n / 2 % 2 == 0;
+        val inside = n % 2 == 1;
+        if ((redefined && own.len() == 0) || (inside && !again)) {
             continue;
         }
         cts = {};
@@ -341,19 +343,37 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         }
         call.push(')');
         shown.push(')');
-        text.append(fmt("static __typeof__({}) *volt_r;\n", move call).as_str());
-        tu = clang_parse(main, text.as_str(), &copts);
+        if (inside) {
+            text.append(fmt("static void volt_in(void) {{ __typeof__({}) *volt_r; }}\n", move call).as_str());
+            tu = clang_parse_opts(main, text.as_str(), &copts, 0);
+        } else {
+            text.append(fmt("static __typeof__({}) *volt_r;\n", move call).as_str());
+            tu = clang_parse(main, text.as_str(), &copts);
+        }
         val errs = tu.errors_text(main) ?? S("");
-        if (errs.len() > 0) {
-            if (redefined || (!alt && retry)) {
+        var bad = errs.len() > 0;
+        if (inside && bad) {
+            // (clang reads the headers' function bodies too, and an error there, such as a builtin only
+            // gcc has, isn't the call's)
+            bad = false;
+            for (l) in tu.error_lines(main).items() {
+                bad = bad || l > line_count(x.src.as_str());
+            }
+        }
+        if (bad) {
+            again = !inside && needs_function(errs.as_str());
+            if (again || redefined || (!alt && retry)) {
                 continue;
             }
             return fail(span, fmt2("C can't make this call, {}:\n{}", copy shown, copy errs));
         }
         for (ch&) in children(clang::clang_getTranslationUnitCursor(tu.tu)).items() {
-            if (clang::clang_getCursorKind(*ch) == clang::CXCursor_VarDecl && cursor_name(*ch).as_str() == "volt_r") {
-                rt = clang::clang_getPointeeType(clang::clang_getCursorType(*ch));
-                dies = c_dies(*ch, false);
+            val name = cursor_name(*ch);
+            if (name.as_str() == "volt_r" || name.as_str() == "volt_in") {
+                for (v&) in vars_in(*ch).items() {
+                    rt = clang::clang_getPointeeType(clang::clang_getCursorType(*v));
+                    dies = c_dies(*v, false, false);
+                }
             }
         }
         break;
@@ -427,7 +447,7 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         },
         .COMPLEX(e) => {
             ret = fmt("volt_{}", S(complex_name(e)));
-            body = fmt3("{} _Complex volt_z = {}; {} volt_o; volt_o.re = __real__ volt_z; volt_o.im = __imag__ volt_z; return volt_o;", S(e), copy call, copy ret);
+            body = fmt3("{} _Complex volt_z = {}; {} volt_o; volt_o.volt_re = __real__ volt_z; volt_o.volt_im = __imag__ volt_z; return volt_o;", S(e), copy call, copy ret);
         },
         default => {
             ret = m.c_text(&rc, &x.c_names) ?? return fail(span, fmt2("{} gives a {}, which Volt has no type for", copy shown, type_spelling(clang::clang_getCanonicalType(r))));
@@ -543,10 +563,19 @@ attach fn c_declare(this: checker&, k: usize, it: item, span: span) -> compile_e
 }
 
 // a C macro read as a global: a call of a C function reading it, made at its first use. get is how it
-// reads (cread's) and the macro's name, r:stdout; l:errno, a place, by its address
+// reads (cread's) and the macro's name, r:stdout; l:errno, a place, by its address; r:NAME:TYPE for one
+// whose C type is written out (cread's inner)
 attach fn c_macro_read(this: checker&, d: u32, get: str, span: span) -> compile_error!tval {
     val how = get[0];
-    val name = get[2..get.len];
+    var name = get[2..get.len];
+    var spelled = "";
+    for (i) in 0..name.len {
+        if (name[i] == ':') {
+            spelled = name[i + 1..name.len];
+            name = name[0..i];
+            break;
+        }
+    }
     var ty: ty? = null;
     match (this.item_of(d).kind) {
         .GLOBAL(l) => { ty = copy l.ty; },
@@ -576,6 +605,10 @@ attach fn c_macro_read(this: checker&, d: u32, get: str, span: span) -> compile_
             ret = fmt("__typeof__(&*({}))", S(name));
             read = fmt2("volt_ck{}_{}", unum(@cast<u64>(k)), S(name));
             this.c_put_text(k, this.c_restored(k, fmt3("static {} {} = {};", copy ret, copy read, S(name))));
+        }
+        if (spelled.len > 0) {
+            ret = S(spelled);
+            ret.append(if (how == 'l') " *" else "");
         }
         this.c_put_text(k, this.c_restored(k, fmt3("static __inline__ {} {}(void) {{ return {}; }}", move ret, S(cn), move read)));
         var rt = t;

@@ -102,9 +102,10 @@ A `#define` comes in as what its text is in C:
   `str`: adjacent literals joined, escapes decoded.
 - the function, variable or type it names (macOS's `#define stderr __stderrp`, Windows'
   `#define MessageBox MessageBoxA`).
-- anything else with a value (`errno`, `stdout`, `NULL`, a call, a pointer) is read by C each time
-  it's used, and one that's a place in C can be assigned (`c::errno = 0`), unless it's a struct. So
-  are a header's own `static` variables; a `const` one of a constant value is a constant.
+- anything else with a value (`errno`, `stdout`, `NULL`, a call, a pointer, a GNU statement
+  expression `({ ... })`) is read by C each time it's used, and one that's a place in C can be
+  assigned (`c::errno = 0`), unless it's a struct. So are a header's own `static` variables; a
+  `const` one of a constant value is a constant.
 
 One that's none of these (a statement, half an expression, a list like `640, 480`, nothing at all)
 isn't there, and the error for its name says why. A macro that asks which compiler this is
@@ -258,10 +259,11 @@ only where it initializes something: give it one with a typed `val`), and one C 
 `bool`, a pointer or reference (C's pointer), a C string (`cstr`), or a struct or enum of a C
 import. A call C rejects is a compile error with C's message. A result that's an anonymous struct
 (`#define PAIR(a, b) ((struct { int x; int y; }){ a, b })`) is a struct of its fields named for the
-macro, `c::PAIR_result`; a string result (`#x`) is a `cstr`. A call whose result points to a compound
-literal in the macro, or to `alloca`'s memory, is an error, since that's gone once the call is made:
-call what the macro calls, with a buffer of your own. A `va_list` function needs a parameter
-before the `va_list` (C's `va_start` does, before C23).
+macro, `c::PAIR_result`; a string result (`#x`) is a `cstr`. A GNU statement expression
+(`#define TWICE(a) ({ int t_ = (a); t_ * 2; })`) gives its last statement's value. A call whose
+result points to a compound literal or a variable of the macro's own, or to `alloca`'s memory, is an
+error, since that's gone once the call is made: call what the macro calls, with a buffer of your
+own. A `va_list` function needs a parameter before the `va_list` (C's `va_start` does, before C23).
 
 ### C versions
 
