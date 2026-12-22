@@ -3894,3 +3894,18 @@ fn python_venv() {
         assert_eq!(ok(c.output().unwrap(), "bolt run"), format!("{name}\n"), "bolt run");
     }
 }
+
+#[test]
+fn odd_js() {
+    if !node_strips() {
+        eprintln!("node 22.13+ or JavaScriptCore isn't installed: skipping use js");
+        return;
+    }
+    odd("js", &[], &[]);
+}
+
+/// node that strips TypeScript's types, and JavaScriptCore
+fn node_strips() -> bool {
+    let strips = Command::new("node").args(["-e", "process.exit(typeof require('module').stripTypeScriptTypes === 'function' ? 0 : 1)"]).status().is_ok_and(|s| s.success());
+    strips && Command::new("pkg-config").args(["--exists", "javascriptcoregtk-4.1"]).status().is_ok_and(|s| s.success())
+}
