@@ -898,6 +898,14 @@ attach fn int_lit(this: cgen&, out: std::string&, v: i128, t: u32) -> void {
     }
     if (!is_int) {
         // a float (or bool) holding an integer value
+        if (this.is_f128(t)) {
+            quad_lit(out, std::softfloat::i128_to_f128(v));
+            return;
+        }
+        if (v <= -18446744073709551616 || v >= 18446744073709551616) {
+            this.float_lit(out, @cast<f64>(v), t); // (past what append_uint writes)
+            return;
+        }
         var num: std::string = {};
         if (v < 0) {
             num.append("(-");
@@ -906,10 +914,6 @@ attach fn int_lit(this: cgen&, out: std::string&, v: i128, t: u32) -> void {
         } else {
             num.append_uint(@cast<u64>(v));
             num.append(".0");
-        }
-        if (this.is_f128(t)) {
-            quad_lit(out, std::softfloat::i128_to_f128(v));
-            return;
         }
         out.append("((");
         out.append(this.ty(t));
@@ -1826,12 +1830,25 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         out.append("))");
         return;
     }
-    if (this.c.t.is_float(t) && op == binop_ir::REM) {
+    // a float narrower than what C computes it in goes back to its type after each operation: the
+    // fmod is a double's, and C keeps _Float16 arithmetic in float (excess precision) up to a cast
+    val fb = this.float_bits(t);
+    val rem = fb > 0 && op == binop_ir::REM;
+    val narrow = fb == 16 || (rem && fb < 64);
+    if (narrow) {
+        out.append("((");
+        out.append(this.ty(t));
+        out.push(')');
+    }
+    if (rem) {
         out.append("__builtin_fmod(");
         this.expr(out, a);
         out.append(", ");
         this.expr(out, b);
         out.push(')');
+        if (narrow) {
+            out.push(')');
+        }
         return;
     }
     // comparisons, bool logic, float arithmetic; a pointer compared with null reads as pointer
@@ -1848,6 +1865,9 @@ attach fn binary(this: cgen&, out: std::string&, op: binop_ir, a: u32, b: u32, t
         this.operand(out, b);
     }
     out.push(')');
+    if (narrow) {
+        out.push(')');
+    }
 }
 
 // a call; a direct callee (FN or RT) gets its args cast to the declared param types, a fn pointer is
