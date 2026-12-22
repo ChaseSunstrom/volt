@@ -49,7 +49,7 @@ source ─▶ lexer ─▶ parser ─▶ checker ─▶ typed IR ─┬─▶ cg
 | `ir.volt` | the typed IR |
 | `cgen.volt`, `lgen.volt` | the C and LLVM backends |
 | `target.volt` | bare metal (`--target`): the targets and voltc's start code |
-| `diag.volt`, `suggest.volt` | diagnostics and "did you mean" |
+| `diag.volt`, `suggest.volt`, `habits.volt` | diagnostics, "did you mean", and how Volt writes what other languages do |
 | `bindings.volt`, `doc.volt`, `lsp.volt`, `lsp_inline.volt` | bindings for other languages, `voltc doc`, the language server |
 | `vm.volt` | Volt embedded in another program (`voltc/embed`), run by LLVM's JIT |
 | `main.volt` | the command line |

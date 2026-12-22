@@ -30,7 +30,8 @@ error: point has no field 'z'
 
 A misspelled name gets the closest real one as a suggestion; a name that's right but not in scope
 gets the path where it is (`println` alone: did you mean 'std::io::println'?; `std::assert`: did
-you mean 'std::testing::assert'?). An error inside a generic
+you mean 'std::testing::assert'?). Code written the way of another language (`int x = 5;`,
+`for i in xs {`, `a ? b : c`, `class`, `printf`) is told how Volt writes it. An error inside a generic
 function's instance labels the call that made it (`twice<bool> is instantiated here`). Checking
 doesn't stop at the first error: an error ends the function it's in, and the other functions are
 still checked. Parsing works the same way: a syntax error ends the item it's in (a function, a
@@ -58,6 +59,9 @@ app.volt:5:19: error: point has no field 'z'
 ```json
 {"severity":"error","message":"point has no field 'z'","file":"app.volt","line":5,"column":19,"end_line":5,"end_column":22,"labels":[],"notes":["help: did you mean 'x'?"]}
 ```
+
+An error with no place in the source (a file that can't be read, a missing `main`) has no `file`,
+`line` or `column`.
 
 Each label has its own file, line, column and message. Lines and columns start at 1.
 

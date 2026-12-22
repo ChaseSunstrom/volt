@@ -246,13 +246,32 @@ attach fn unknown(this: checker&, span: span, what: str, ns: u32, p: path&, loca
             return with_fix(helped, fmt("change to '{}'", copy below), { file: span.file, lo: span.lo, hi: at.hi }, copy below);
         }
     }
+    val e = fail(span, fmt2("unknown {} '{}'", S(what), S(missing)));
+    if (p.segs.len == 1) {
+        // another language's name for it (int, printf)
+        if (what == "type") {
+            val t = foreign_type(missing);
+            if (t) {
+                val helped = with_help(move e, fmt("Volt's is {}", S(t)));
+                if (!this.opts.lsp) {
+                    return helped;
+                }
+                val at = this.lsp_word(span, missing, true) ?? span;
+                return with_fix(helped, fmt("change to '{}'", S(t)), at, S(t));
+            }
+        } else {
+            val how = foreign_name(missing);
+            if (how) {
+                return with_help(move e, S(how));
+            }
+        }
+    }
     var cands = this.path_candidates(ns, p, locals);
     if (what == "type" && p.segs.len == 1) {
         for (k) in PRIMITIVES {
             put(&cands, k);
         }
     }
-    val e = fail(span, fmt2("unknown {} '{}'", S(what), S(missing)));
     val c = closest(missing, &cands);
     if (c) {
         val helped = with_help(move e, fmt("did you mean '{}'?", S(c)));
@@ -261,6 +280,9 @@ attach fn unknown(this: checker&, span: span, what: str, ns: u32, p: path&, loca
         }
         val at = this.lsp_word(span, missing, true) ?? span;
         return with_fix(helped, fmt("change to '{}'", S(c)), at, S(c));
+    }
+    if (what == "type" && p.segs.len == 1 && missing.len == 1 && missing[0] >= 'A' && missing[0] <= 'Z') {
+        return with_help(move e, fmt("a type parameter is declared in front of the fn or struct: <{}: type> fn ...", S(missing)));
     }
     return e;
 }

@@ -4,17 +4,17 @@ error: expected an expression, found ';'
 3 │     return 1 +;
   │               ^
 
-error: expected ';' after field, found 'y'
-   ┌─ tests/diag/parse_recovery.volt:12:5
+error: expected ';' after 'i32'
+   ┌─ tests/diag/parse_recovery.volt:11:11
    │
-12 │     y: i32;
-   │     ^
+11 │     x: i32
+   │           ^
 
-error: expected ';', found '}'
-   ┌─ tests/diag/parse_recovery.volt:18:5
+error: expected ';' after 'h'
+   ┌─ tests/diag/parse_recovery.volt:17:21
    │
-18 │     }
-   │     ^
+17 │         return w * h
+   │                     ^
 
 error: expected an expression, found ';'
    ┌─ tests/diag/parse_recovery.volt:24:13

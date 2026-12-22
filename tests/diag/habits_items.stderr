@@ -1,0 +1,143 @@
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'import'
+  ┌─ tests/diag/habits_items.volt:4:1
+  │
+4 │ import std.io;
+  │ ^^^^^^
+  │
+  = help: a namespace is used with use std::io;, a C header with use { "stdio.h" } as c;
+
+error: a function starts with fn, and its return type goes after ->
+  ┌─ tests/diag/habits_items.volt:9:1
+  │
+9 │ int main() {
+  │ ^^^
+  │
+  = help: fn main() -> i32 { ... }
+
+error: a declaration is val (or var, to change it later), the name, then its type
+   ┌─ tests/diag/habits_items.volt:15:1
+   │
+15 │ static int counter = 0;
+   │ ^^^^^^^^^^^^^^^^^^
+   │
+   = help: static var counter: i32 = ...;
+
+error: Volt declares with val (or var, to change it later): val limit = ...
+   ┌─ tests/diag/habits_items.volt:20:1
+   │
+20 │ let limit = 10;
+   │ ^^^
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'func'
+   ┌─ tests/diag/habits_items.volt:25:1
+   │
+25 │ func area(w: f64) {
+   │ ^^^^
+   │
+   = help: a function is fn main() -> void { ... }
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'class'
+   ┌─ tests/diag/habits_items.volt:31:1
+   │
+31 │ class shape {
+   │ ^^^^^
+   │
+   = help: a struct holds the fields, and its methods go outside it: struct rect { w: f64; } attach fn area(this: rect&) -> f64 { ... }
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'impl'
+   ┌─ tests/diag/habits_items.volt:37:1
+   │
+37 │ impl shape {
+   │ ^^^^
+   │
+   = help: a method is attach fn area(this: rect&) -> f64 { ... }, and a trait's go in attach shape -> rect { ... }
+
+error: generic parameters go in front of the fn
+   ┌─ tests/diag/habits_items.volt:43:7
+   │
+43 │ fn max<T: type>(a: T, b: T) -> T {
+   │       ^
+   │
+   = help: <T: type> fn max...
+
+error: a parameter is its name, a ':' and its type
+   ┌─ tests/diag/habits_items.volt:50:8
+   │
+50 │ fn add(int a, int b) -> int {
+   │        ^^^^^
+   │
+   = help: a: i32
+
+error: a method's receiver is this, with its type
+   ┌─ tests/diag/habits_items.volt:56:9
+   │
+56 │ fn area(&self) -> f64 {
+   │         ^
+   │
+   = help: attach fn area(this: rect&) -> f64 { ... }
+
+error: expected '->' or '{', found 'i32'
+   ┌─ tests/diag/habits_items.volt:62:17
+   │
+62 │ fn half(x: i32) i32 {
+   │                 ^^^
+   │
+   = help: a return type has an arrow in front: -> i32
+
+error: expected '->' or '{', found ':'
+   ┌─ tests/diag/habits_items.volt:69:17
+   │
+69 │ fn twice(x: i32): i32 {
+   │                 ^
+   │
+   = help: a return type has an arrow in front: -> i32
+
+error: a field is its name, a ':' and its type
+   ┌─ tests/diag/habits_items.volt:77:5
+   │
+77 │     int x;
+   │     ^^^^^
+   │
+   = help: x: i32;
+
+error: a struct holds only its fields
+   ┌─ tests/diag/habits_items.volt:84:5
+   │
+84 │     fn name() -> str {
+   │     ^^
+   │
+   = help: a method goes outside it: attach fn area(this: rect&) -> f64 { ... }
+
+error: a declaration ends at its '}'
+   ┌─ tests/diag/habits_items.volt:93:2
+   │
+93 │ };
+   │  ^
+   │
+   = help: take this ';' out
+
+error: expected ',' or '}', found ';'
+   ┌─ tests/diag/habits_items.volt:98:17
+   │
+98 │ enum color { RED; GREEN }
+   │                 ^
+   │
+   = help: a ',' goes between them
+
+error: a statement goes in a function, and this one is outside
+    ┌─ tests/diag/habits_items.volt:103:1
+    │
+103 │ std::println("hi");
+    │ ^^^
+    │
+    = help: a program starts at fn main() -> void { ... }; if this is meant to be in one, a '}' above closes it too early
+
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found 'sturct'
+    ┌─ tests/diag/habits_items.volt:108:1
+    │
+108 │ sturct typo {
+    │ ^^^^^^
+    │
+    = help: did you mean 'struct'?
+
+error: aborting due to 18 errors

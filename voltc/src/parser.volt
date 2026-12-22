@@ -69,7 +69,6 @@ fn append_u128(s: std::string&, v: u128) -> void {
     }
 }
 
-// Names declared with a generic prefix: `<...> [modifiers] fn|struct|enum|trait|error|type NAME`.
 // whether the token is @attributes
 fn is_attributes(t: tok&) -> bool {
     match (*t) {
@@ -78,7 +77,9 @@ fn is_attributes(t: tok&) -> bool {
     }
 }
 
+// the names declared with a generic prefix: `<...> [modifiers] fn|struct|enum|trait|error|type NAME`
 fn collect_generic_names(toks: std::vec<token>&, out: std::map<str, bool>&) -> void {
+    var unclosed = false; // an attribute's '(' that runs to the end of the file: looked for once
     for (i) in 0..toks.len {
         if ((punct_of(&(toks.at(i).tok)) ?? "") != ">") {
             continue;
@@ -99,7 +100,7 @@ fn collect_generic_names(toks: std::vec<token>&, out: std::map<str, bool>&) -> v
                         default => {},
                     }
                 }
-            } else if (is_attributes(&(toks.at(j).tok))) {
+            } else if (!unclosed && is_attributes(&(toks.at(j).tok))) {
                 // @attributes([...]) between the generics and the declaration: past its parens
                 j += 1;
                 var depth = 0;
@@ -115,6 +116,7 @@ fn collect_generic_names(toks: std::vec<token>&, out: std::map<str, bool>&) -> v
                         }
                     }
                 }
+                unclosed = depth != 0;
             } else {
                 break;
             }
@@ -145,7 +147,20 @@ struct parser {
     suspect: bool = false;
     suspect_open: span = {};
     suspect_close: span = {};
+    // how deep the parse is (enter, leave), and the height of the tree it made so far in the
+    // innermost of those: a chain (a + b + c) makes a deep tree without going deep itself
+    depth: usize = 0;
+    height: usize = 0;
+    too_deep: span? = null; // where the item goes past MAX_NESTING: its error, whatever a retry (generic_arg) says
+    // where a type (generic_arg), and a list of generic arguments, didn't parse: a retry of what's
+    // around it asks again for every argument inside, which doubles the work at each level
+    not_types: std::map<usize, bool> = {};
+    not_args: std::map<usize, bool> = {};
 }
+
+// how deep a file's syntax tree may go. The checker and the backends recurse over it, so past this
+// it's an error instead of a stack overflow (main asks for the stack this needs)
+val MAX_NESTING: usize = 500;
 
 // an infix operator as `infix` sees it; `bin` gives each kind its own parse
 enum infix {
@@ -161,6 +176,43 @@ val PREC_ORELSE: u8 = 1;
 val PREC_RANGE: u8 = 2;
 // the lowest level a generic arg's expression parses at, so a `>` there closes the list
 val PREC_BITOR: u8 = 6;
+
+// ---------- depth ----------
+
+// one level deeper into the tree; leave(what this returns) goes back up. Every way the parser calls
+// itself goes through one
+attach fn enter(this: parser&) -> compile_error!usize {
+    val outer = this.height;
+    this.depth += 1;
+    this.height = 0;
+    if (this.depth > MAX_NESTING) {
+        this.leave(outer);
+        return this.deep();
+    }
+    return outer;
+}
+
+attach fn leave(this: parser&, outer: usize) -> void {
+    this.depth -= 1;
+    this.height += 1;
+    if (this.height < outer) {
+        this.height = outer;
+    }
+}
+
+// one more link of a chain (a + b, a.b, T*): what's parsed so far goes one level down
+attach fn chain(this: parser&) -> compile_error!void {
+    this.height += 1;
+    if (this.depth + this.height > MAX_NESTING) {
+        return this.deep();
+    }
+}
+
+attach fn deep(this: parser&) -> compile_error {
+    val at = this.too_deep ?? this.span();
+    this.too_deep = at;
+    return with_help(fail(at, fmt("this nests more than {} levels deep", unum(@cast<u64>(MAX_NESTING)))), S("split it: give a part a name (val), or a function of its own"));
+}
 
 // ---------- token helpers ----------
 
@@ -230,29 +282,43 @@ attach fn expect(this: parser&, p: str) -> compile_error!span {
     if (this.is(p)) {
         return this.bump();
     }
-    // a ';' missing at a line's end: said where it goes, after that line's last token
-    if (p == ";" && this.pos > 0) {
-        val prev = this.toks.at(this.pos - 1).span;
-        val gap = this.src[@cast<usize>(prev.hi)..@cast<usize>(this.span().lo)];
-        var newline = false;
-        for (k) in 0..gap.len {
-            if (gap[k] == '\n') {
-                newline = true;
-            }
-        }
-        if (newline) {
-            val after = this.source_of(prev);
-            var msg = S("expected ';' at the end of this line");
-            if (after.len <= 20) {
-                msg = fmt("expected ';' after '{}'", S(after));
-            }
-            return compile_error::AT({ span: { file: prev.file, lo: prev.hi, hi: prev.hi }, msg: move msg });
-        }
-    }
     var what = std::string::from("'");
     what.append(p);
     what.append("'");
+    if (p == ";") {
+        // missing at a line's end: said there, after that line's last token
+        val e = this.missing_at_line_end("';'") ?? return this.unexpected("';'");
+        return e;
+    }
     return this.unexpected(what.as_str());
+}
+
+// after an element of the list that `at` opened: past its ',', or at the `close` that ends it
+attach fn next_elem(this: parser&, at: span, close: str) -> compile_error!void {
+    if (this.eat(",") || this.is(close)) {
+        return;
+    }
+    val what = fmt("',' or '{}'", S(close));
+    if (this.is(";") && close == "}") {
+        return with_help(this.unexpected(what.as_str()), S("a ',' goes between them"));
+    }
+    if (this.at_eof() || this.is(";") || this.is("}") || this.is(")") || this.is("]")) {
+        return with_label(this.unexpected(what.as_str()), at, fmt("this '{}' isn't closed", S(this.source_of(at))));
+    }
+    val e = this.missing_at_line_end("','") ?? return this.unexpected(what.as_str());
+    return e;
+}
+
+// the bracket that closes the group `at` opened
+attach fn close_group(this: parser&, at: span, p: str) -> compile_error!span {
+    if (this.is(p)) {
+        return this.bump();
+    }
+    val e = this.unexpected(fmt("'{}'", S(p)).as_str());
+    if (this.at_eof() || this.is(";") || this.is("{") || this.is("}")) {
+        return with_label(e, at, fmt("this '{}' isn't closed", S(this.source_of(at))));
+    }
+    return e;
 }
 
 attach fn is_kw(this: parser&, k: str) -> bool {
@@ -281,8 +347,19 @@ attach fn expect_kw(this: parser&, k: str) -> compile_error!span {
     return this.unexpected(what.as_str());
 }
 
-// the `expected X, found Y` error at the current token
+// the `expected X, found Y` error at the current token, with how Volt writes it when the token is
+// another language's (habits.volt), else with the help given
+attach fn unexpected_help(this: parser&, what: str, help: str) -> compile_error {
+    val h = this.habit_help(what) ?? S(help);
+    return with_help(this.expected_found(what), h);
+}
+
 attach fn unexpected(this: parser&, what: str) -> compile_error {
+    val h = this.habit_help(what) ?? return this.expected_found(what);
+    return with_help(this.expected_found(what), h);
+}
+
+attach fn expected_found(this: parser&, what: str) -> compile_error {
     var msg = std::string::from("expected ");
     msg.append(what);
     msg.append(", found ");
@@ -364,16 +441,26 @@ attach fn parse_file(this: parser&) -> compile_error!std::vec<item> {
 }
 
 // items up to the end of the file, or up to `}` in a block. An item with an error is recorded and
-// skipped, so one run reports every broken item
+// skipped, so one run reports every broken item (and the `}`s the broken one leaves over, which
+// aren't errors of their own)
 attach fn items(this: parser&, in_block: bool) -> std::vec<item> {
     var items: std::vec<item> = {};
     while (!this.at_eof() && !(in_block && this.is("}"))) {
         val start = this.pos;
         this.item_col = this.line_col(start) ?? 0;
         this.suspect = false;
+        this.too_deep = null;
         val it = this.item() catch |e| {
-            put(&this.errors, err_diag(&e));
+            if (this.too_deep != null) {
+                val deep = this.deep();
+                put(&this.errors, err_diag(&deep));
+            } else {
+                put(&this.errors, err_diag(&e));
+            }
             this.resync(start);
+            while (!in_block && this.is("}")) {
+                this.bump();
+            }
             continue;
         };
         put(&items, move it);
@@ -404,13 +491,11 @@ attach fn resync(this: parser&, start: usize) -> void {
 attach fn line_col(this: parser&, i: usize) -> usize? {
     val lo = @cast<usize>(this.toks.at(i).span.lo);
     var line = lo;
-    while (line > 0 && this.src[line - 1] != '\n') {
+    while (line > 0 && (this.src[line - 1] == ' ' || this.src[line - 1] == '\t')) {
         line -= 1;
     }
-    for (k) in line..lo {
-        if (this.src[k] != ' ' && this.src[k] != '\t') {
-            return null;
-        }
+    if (line > 0 && this.src[line - 1] != '\n') {
+        return null;
     }
     return lo - line;
 }
@@ -436,6 +521,8 @@ attach fn starts_item(this: parser&) -> bool {
 // export attach extern "abi"), then the keyword that says what it is
 attach fn item(this: parser&) -> compile_error!item {
     val start = this.span();
+    val outer = try this.enter();
+    defer this.leave(outer);
     // comptime f(args); runs f for the fns it declares (comptime followed by a word that isn't a
     // keyword, or by no word)
     if (this.is_kw("comptime") && !is_keyword(ident_of(this.tok_at(1)) ?? "")) {
@@ -562,6 +649,7 @@ attach fn item(this: parser&) -> compile_error!item {
         val name = (try this.ident()).name;
         var spec: std::vec<garg>? = null;
         if (this.is("<")) {
+            try this.foreign_generics("struct");
             spec = try this.generic_args();
         }
         var fields: std::vec<field> = {};
@@ -569,6 +657,7 @@ attach fn item(this: parser&) -> compile_error!item {
             try this.expect("{");
             while (!this.eat("}")) {
                 val fstart = this.span();
+                try this.foreign_field();
                 var fattrs: std::vec<expr> = {};
                 match (*this.tok()) {
                     .BUILTIN(s) => {
@@ -591,8 +680,8 @@ attach fn item(this: parser&) -> compile_error!item {
                 if (this.eat("=")) {
                     fallback = try this.expr();
                 }
-                if (!this.eat(";") && !this.eat(",") && !this.is("}")) {
-                    return this.unexpected("';' after field");
+                if (!this.eat(",") && !this.is("}")) {
+                    try this.expect(";");
                 }
                 put(&fields, { name: fname, ty: move t, fallback: move fallback, vis: fvis, span: fstart.to(this.prev_span()), attrs: move fattrs });
             }
@@ -606,7 +695,7 @@ attach fn item(this: parser&) -> compile_error!item {
         if (!is_error && this.eat(":")) {
             backing = try this.parse_type();
         }
-        try this.expect("{");
+        val open = try this.expect("{");
         var variants: std::vec<variant> = {};
         while (!this.eat("}")) {
             val vstart = this.span();
@@ -620,9 +709,7 @@ attach fn item(this: parser&) -> compile_error!item {
                 value = try this.expr();
             }
             put(&variants, { name: vname, payload: move payload, value: move value, span: vstart.to(this.prev_span()) });
-            if (!this.eat(",") && !this.is("}")) {
-                return this.unexpected("',' or '}'");
-            }
+            try this.next_elem(open, "}");
         }
         kind = item_kind::ENUM({ name: name, backing: move backing, variants: move variants, is_error: is_error });
     } else if (this.is_kw("type") && is_ident_tok(this.tok_at(1)) && is_punct_tok(this.tok_at(2), "=")) {
@@ -664,6 +751,7 @@ attach fn item(this: parser&) -> compile_error!item {
             this.bump();
         }
         if (this.eat("{")) {
+            val open = this.prev_span();
             var headers: std::vec<std::string> = {};
             while (!this.eat("}")) {
                 var got = false;
@@ -681,9 +769,7 @@ attach fn item(this: parser&) -> compile_error!item {
                     return this.unexpected("a header name string");
                 }
                 this.bump();
-                if (!this.eat(",") && !this.is("}")) {
-                    return this.unexpected("',' or '}'");
-                }
+                try this.next_elem(open, "}");
             }
             try this.expect_kw("as");
             val alias = (try this.ident()).name;
@@ -697,14 +783,14 @@ attach fn item(this: parser&) -> compile_error!item {
                 kind = item_kind::USE_LANG(l, move headers, alias);
             }
         } else {
-            val p = try this.path(false);
+            val p = try this.use_path();
             try this.expect(";");
             kind = item_kind::USE(move p);
         }
-    } else if (this.is_kw("var") || this.is_kw("val") || this.is_kw("static")) {
+    } else if (this.is_kw("var") || this.is_kw("val") || (this.is_kw("static") && (this.is_kw_at(1, "var") || this.is_kw_at(1, "val")))) {
         kind = item_kind::GLOBAL(try this.let_stmt(is_comptime));
     } else {
-        return this.unexpected("an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val)");
+        return this.foreign_item();
     }
     if (is_export && v == vis::DEFAULT) {
         v = vis::PUBLIC; // a C symbol is anyone's
@@ -713,10 +799,12 @@ attach fn item(this: parser&) -> compile_error!item {
 }
 
 attach fn item_block(this: parser&) -> compile_error!std::vec<item> {
-    try this.expect("{");
+    val open = try this.expect("{");
+    val before = this.errors.len;
     var items = this.items(true);
-    if (!this.eat("}")) {
-        return this.unexpected("'}'");
+    // (past an error inside, the '}' may be in what was skipped)
+    if (!this.eat("}") && this.errors.len == before) {
+        return with_label(fails(open, "this '{' is never closed"), this.span(), S("the file ends here"));
     }
     return items;
 }
@@ -725,7 +813,7 @@ attach fn item_block(this: parser&) -> compile_error!std::vec<item> {
 attach fn attributes(this: parser&) -> compile_error!std::vec<expr> {
     this.bump();
     try this.expect("(");
-    try this.expect("[");
+    val open = try this.expect("[");
     var out: std::vec<expr> = {};
     while (!this.eat("]")) {
         // a builtin (@inline), or a library's attribute: a value (json::rename("id"))
@@ -739,9 +827,7 @@ attach fn attributes(this: parser&) -> compile_error!std::vec<expr> {
         } else {
             put(&out, try this.expr());
         }
-        if (!this.eat(",") && !this.is("]")) {
-            return this.unexpected("',' or ']'");
-        }
+        try this.next_elem(open, "]");
     }
     try this.expect(")");
     return out;
@@ -749,7 +835,7 @@ attach fn attributes(this: parser&) -> compile_error!std::vec<expr> {
 
 // `<T: type, N: usize = 4, Args: type...>`; `+` joins bounds, and a `...` bound makes the param a pack
 attach fn generic_params(this: parser&) -> compile_error!std::vec<generic_param> {
-    try this.expect("<");
+    val open = try this.expect("<");
     var out: std::vec<generic_param> = {};
     while (!this.is(">")) {
         val start = this.span();
@@ -773,9 +859,7 @@ attach fn generic_params(this: parser&) -> compile_error!std::vec<generic_param>
             fallback = try this.generic_arg(">");
         }
         put(&out, { name: name, bounds: move bounds, pack: pack, fallback: move fallback, span: start.to(this.prev_span()) });
-        if (!this.eat(",") && !this.is(">")) {
-            return this.unexpected("',' or '>'");
-        }
+        try this.next_elem(open, ">");
     }
     try this.expect(">");
     return out;
@@ -785,8 +869,12 @@ attach fn generic_params(this: parser&) -> compile_error!std::vec<generic_param>
 // generic args, it was a less-than (a local that shares the name: `free < cap`)
 attach fn try_generic_args(this: parser&) -> std::vec<garg>? {
     val save = this.pos;
+    if (this.not_args.get(save) != null) {
+        return null;
+    }
     val a = this.generic_args() catch |e| {
         this.pos = save;
+        this.not_args.put(save, true);
         return null;
     };
     return a;
@@ -847,13 +935,11 @@ fn is_primitive(n: str) -> bool {
 }
 
 attach fn generic_args(this: parser&) -> compile_error!std::vec<garg> {
-    try this.expect("<");
+    val open = try this.expect("<");
     var out: std::vec<garg> = {};
     while (!this.is(">")) {
         put(&out, try this.generic_arg(">"));
-        if (!this.eat(",") && !this.is(">")) {
-            return this.unexpected("',' or '>'");
-        }
+        try this.next_elem(open, ">");
     }
     try this.expect(">");
     return out;
@@ -896,8 +982,17 @@ attach fn value_garg(this: parser&, pos: usize, closer: str) -> compile_error!ga
 // a type if one parses cleanly up to `,`/closer, else an expression
 attach fn generic_arg(this: parser&, closer: str) -> compile_error!garg {
     val save = this.pos;
-    val g = this.type_garg(closer) ?? return this.value_garg(save, closer);
-    return g;
+    // (a type here ends at a ')' or at a '>', so which is part of the question)
+    val key = save * 2 + (if (closer == ">") 1 else 0);
+    if (this.not_types.get(key) != null) {
+        return this.value_garg(save, closer);
+    }
+    val g = this.type_garg(closer);
+    if (g == null) {
+        this.not_types.put(key, true);
+        return this.value_garg(save, closer);
+    }
+    return g ?? return this.value_garg(save, closer);
 }
 
 // the part after `fn`, or after `attach` for an operator (op); `item` fills in the modifiers
@@ -918,6 +1013,7 @@ attach fn fn_decl(this: parser&, op: bool) -> compile_error!fn_decl {
     }
     var spec: std::vec<garg>? = null;
     if (this.is("<") && !op) {
+        try this.foreign_generics("fn");
         spec = try this.generic_args();
     }
     var ps: std::vec<param> = {};
@@ -993,6 +1089,9 @@ attach fn fn_decl(this: parser&, op: bool) -> compile_error!fn_decl {
     }
     var body: block? = null;
     if (!this.eat(";")) {
+        if (!this.is("{")) {
+            try this.foreign_ret(ret != null);
+        }
         body = try this.block();
     }
     return {
@@ -1056,7 +1155,7 @@ val C_VARIADIC_FIXED: str = "a C variadic function needs a fixed parameter befor
 
 // `(var x: T = d, static this, ...)`: the params go into out; returns whether they end in C varargs `...`
 attach fn params(this: parser&, out: std::vec<param>&) -> compile_error!bool {
-    try this.expect("(");
+    val open = try this.expect("(");
     var c_varargs = false;
     while (!this.eat(")")) {
         if (this.eat("...")) {
@@ -1068,6 +1167,7 @@ attach fn params(this: parser&, out: std::vec<param>&) -> compile_error!bool {
             break;
         }
         val start = this.span();
+        try this.foreign_param();
         var (mutable, is_static, is_comptime) = (false, false, false);
         loop {
             if (this.eat_kw("var")) {
@@ -1099,9 +1199,7 @@ attach fn params(this: parser&, out: std::vec<param>&) -> compile_error!bool {
             fallback = try this.expr();
         }
         put(out, { name: name, ty: move t, fallback: move fallback, mutable: mutable, is_static: is_static, is_comptime: is_comptime, span: start.to(this.prev_span()) });
-        if (!this.eat(",") && !this.is(")")) {
-            return this.unexpected("',' or ')'");
-        }
+        try this.next_elem(open, ")");
     }
     return c_varargs;
 }
@@ -1137,6 +1235,8 @@ attach fn type_ext(this: parser&, stop_at_pack: bool) -> compile_error!ty {
 // the T of E!T: no suffixes of its own; E!F!T nests to the right
 attach fn err_payload(this: parser&) -> compile_error!ty {
     val start = this.span();
+    val outer = try this.enter();
+    defer this.leave(outer);
     val a = try this.type_atom();
     if (!this.eat("!")) {
         return a;
@@ -1156,6 +1256,8 @@ attach fn type_no_err(this: parser&, stop_at_pack: bool, in_cast: bool) -> compi
 // a type without suffixes: a tuple or parenthesized type, a fn type, a path, a comptime call
 attach fn type_atom(this: parser&) -> compile_error!ty {
     val start = this.span();
+    val outer = try this.enter();
+    defer this.leave(outer);
     var t: type_kind = type_kind::TUPLE({});
     if (this.eat("(")) {
         var elems: std::vec<tuple_elem> = {};
@@ -1167,10 +1269,8 @@ attach fn type_atom(this: parser&) -> compile_error!ty {
                 this.bump();
             }
             put(&elems, { name: name, ty: try this.parse_type() });
-            trailing_comma = this.eat(",");
-            if (!trailing_comma && !this.is(")")) {
-                return this.unexpected("',' or ')'");
-            }
+            trailing_comma = this.is(",");
+            try this.next_elem(start, ")");
         }
         // (T) groups; a 1-tuple is (T,)
         if (elems.len == 1 && elems.at(0).name == null && !trailing_comma) {
@@ -1183,7 +1283,7 @@ attach fn type_atom(this: parser&) -> compile_error!ty {
             this.bump(); // "C"
         }
         this.bump();
-        try this.expect("(");
+        val open = try this.expect("(");
         var params: std::vec<ty> = {};
         var c_varargs = false;
         while (!this.eat(")")) {
@@ -1196,9 +1296,7 @@ attach fn type_atom(this: parser&) -> compile_error!ty {
                 break;
             }
             put(&params, try this.parse_type());
-            if (!this.eat(",") && !this.is(")")) {
-                return this.unexpected("',' or ')'");
-            }
+            try this.next_elem(open, ")");
         }
         var ret: ty = { kind: type_kind::TUPLE({}), span: start };
         if (this.eat("->")) {
@@ -1270,12 +1368,29 @@ attach fn type_suffixes(this: parser&, first: ty, start: span, stop_at_pack: boo
         } else {
             return cur;
         }
+        try this.chain();
     }
 }
 
 attach fn is_type_name(this: parser&) -> bool {
     val s = ident_of(this.tok()) ?? return false;
     return s == "error" || !is_keyword(s);
+}
+
+// use's path, whose parts :: separates: use std::io;
+attach fn use_path(this: parser&) -> compile_error!path {
+    match (*this.tok()) {
+        .STR(s) => { return with_help(this.unexpected("a name"), S("a C header is used with use { \"stdio.h\" } as c;")); },
+        default => {},
+    }
+    val p = try this.path(false);
+    if (this.is(".") || this.is("/")) {
+        return with_help(this.unexpected("'::' or ';'"), S("the parts of a path are joined with ::, as in use std::io;"));
+    }
+    if (this.is("::")) {
+        return with_help(this.unexpected("';'"), S("use takes one namespace, and brings in all of its names: use std::io; use std::fs;"));
+    }
+    return p;
 }
 
 fn single_path(name: str, sp: span) -> path {
