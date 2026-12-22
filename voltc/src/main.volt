@@ -1115,8 +1115,9 @@ fn fresh_dir() -> std::string {
     return dir;
 }
 
-// OUT.deps: the files other than the Volt sources that out was made from (what use rust and the
-// like read), one a line, for a build tool deciding whether to remake out; none: no file
+// OUT.deps: the files other than the Volt sources that out was made from (the C and C++ headers it
+// imports, but the system's, and what use rust and the like read), one a line, for a build tool
+// deciding whether to remake out; none: no file
 fn write_deps(out: str, deps: std::vec<std::string>&) -> void {
     var f = S(out);
     f.append(".deps");

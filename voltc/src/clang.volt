@@ -474,6 +474,29 @@ attach fn included_files(this: clang_tu&) -> std::vec<std::string> {
     return out;
 }
 
+struct user_files {
+    tu: clang::CXTranslationUnitImpl*;
+    names: std::vec<std::string> = {};
+}
+
+// the visitor behind user_headers
+extern "C" fn volt_clang_user_file(f: clang::CXFile, stack: clang::CXSourceLocation*, n: u32, data: void*) -> void {
+    val out = @cast<user_files*>(data);
+    if (n > 0 && clang::clang_Location_isInSystemHeader(clang::clang_getLocationForOffset(out->tu, f, 0)) == 0) {
+        put(&out->names, cx_str(clang::clang_getFileName(f)));
+    }
+}
+
+// the program's own headers the translation unit read (not the system's or the C++ library's),
+// however deep
+attach fn user_headers(this: clang_tu&) -> std::vec<std::string> {
+    var out: user_files = { tu: this.tu };
+    if (this.tu != null) {
+        clang::clang_getInclusions(this.tu, volt_clang_user_file, @cast<void*>(&out));
+    }
+    return copy out.names;
+}
+
 // the file a cursor is in (empty for none)
 fn cursor_file(c: clang::CXCursor) -> std::string {
     var f: clang::CXFile = null;

@@ -8209,6 +8209,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         }
         var line: std::string = {};
         if (local) {
+            this.note_dep(local.as_str());
             val text = std::fs::read_file(local.as_str()) catch |e| {
                 return fail(span, fmt("can't read {}", copy local));
             };
@@ -8291,6 +8292,10 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
             said = what;
         }
         return fail(span, fmt("libclang couldn't read these C++ headers: {}", S(said)));
+    }
+    val own = tu.user_headers();
+    for (f&) in own.items() {
+        this.note_dep(f.as_str());
     }
     var g: cpp_gen = { c: this, kinds: fmt("volt_cpp_kinds_{}", unum(@cast<u64>(this.cpp_items.len))) };
     g.below17 = below_cpp17(std_name);

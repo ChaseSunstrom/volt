@@ -3186,6 +3186,7 @@ attach fn import_headers(this: checker&, headers: std::vec<std::string>&, dir: s
         put(&res.includes, move line);
     }
     val decls = try this.preprocess(src.as_str(), built.as_str(), "", span);
+    this.c_deps(decls.as_str());
     val macros = try this.preprocess(src.as_str(), built.as_str(), "-dM", span);
     // the token texts point into these, and so do the items made from them
     put(&this.c_texts, move decls);
@@ -3205,6 +3206,41 @@ attach fn import_headers(this: checker&, headers: std::vec<std::string>&, dir: s
     put(&this.c_ctxs, { ns: 0, src: move built, standard: this.c_import_std, keep: false, kept: 0, d: move d, names: copy res.names, c_names: copy res.c_names, enum_names: copy res.enum_names, enum_ints: copy res.enum_ints, complex: copy res.complex, cf32: res.cf32, cf64: res.cf64 });
     res.ctx = this.c_ctxs.len - 1;
     return res;
+}
+
+// the headers preprocessed text came from, by its line markers (# 1 "FILE" 1, a 3 after it for a
+// system's), noted for the build tool: the program's own ones, however deep
+attach fn c_deps(this: checker&, text: str) -> void {
+    for (l) in text.lines().items() {
+        if (!starts_with(l, "# ")) {
+            continue;
+        }
+        val (n, rest) = l.split_once(" \"") ?? continue;
+        var path = S("");
+        var i: usize = 0;
+        while (i < rest.len && rest[i] != '"') {
+            if (rest[i] == '\\' && i + 1 < rest.len) {
+                i += 1; // (a C string's: \\ for a Windows path's \)
+            }
+            path.push(rest[i]);
+            i += 1;
+        }
+        // (1: the file starts here; <built-in> and <stdin> are no files)
+        if (i < rest.len && contains(rest[i..rest.len], " 1") && !contains(rest[i..rest.len], " 3") && !starts_with(path.as_str(), "<")) {
+            this.note_dep(path.as_str());
+        }
+    }
+}
+
+// a file out is made from, for OUT.deps, once each
+attach fn note_dep(this: checker&, path: str) -> void {
+    var full = real_file(path) ?? return;
+    for (d&) in this.import_deps.items() {
+        if (d.as_str() == full.as_str()) {
+            return;
+        }
+    }
+    put(&this.import_deps, move full);
 }
 
 // reads C declarations (preprocessed) into d; function bodies are skipped

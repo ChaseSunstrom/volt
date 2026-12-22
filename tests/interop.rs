@@ -3308,3 +3308,27 @@ fn cpp_enum_again() {
         assert_eq!(ok(e.voltc(&["run", "cpp_enum_again.volt", "--backend", backend]), "voltc run cpp_enum_again.volt"), want, "enumerators sharing a value ({backend})");
     }
 }
+
+#[test]
+fn imported_headers_are_deps() {
+    // the program's own headers an import read, the ones they include too, are in OUT.deps, so a
+    // build tool (bolt) remakes the program when one changes; the system's aren't
+    let e = Env::new("header-deps");
+    std::fs::create_dir_all(e.dir.join("inc")).unwrap();
+    std::fs::write(e.dir.join("v.h"), "#include <stdio.h>\n#include \"inner.h\"\nstatic inline int v(void) { return INNER; }\n").unwrap();
+    std::fs::write(e.dir.join("inner.h"), "#include <from_flag.h>\n#define INNER 1\n").unwrap();
+    std::fs::write(e.dir.join("inc/from_flag.h"), "#define FLAGGED 1\n").unwrap();
+    std::fs::write(e.dir.join("w.hpp"), "#include <vector>\n#include \"deep.hpp\"\ninline int w() { return deep(); }\n").unwrap();
+    std::fs::write(e.dir.join("deep.hpp"), "#pragma once\ninline int deep() { return 2; }\n").unwrap();
+    std::fs::write(e.dir.join("main.volt"), "use std::io;\nuse { \"v.h\" } as c;\nuse cpp { \"w.hpp\" } as cpp;\nfn main() -> void { std::println(\"{} {}\", c::v(), cpp::w()); }\n").unwrap();
+    for backend in ["c", "llvm"] {
+        let exe = e.path(&format!("prog-{backend}{}", std::env::consts::EXE_SUFFIX));
+        ok(e.voltc(&["build", &e.path("main.volt"), "--backend", backend, "--cc", &format!("-I{}", e.path("inc")), "-o", &exe]), "voltc build main.volt");
+        assert_eq!(ok(Command::new(&exe).output().unwrap(), "main.volt's program"), "1 2\n");
+        let deps = std::fs::read_to_string(format!("{exe}.deps")).expect("OUT.deps");
+        let mut names: Vec<_> = deps.lines().map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["deep.hpp", "from_flag.h", "inner.h", "v.h", "w.hpp"], "{backend}: {deps}");
+        assert!(deps.lines().all(|l| Path::new(l).is_absolute()), "{deps}");
+    }
+}
