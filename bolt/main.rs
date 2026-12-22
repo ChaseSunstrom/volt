@@ -209,7 +209,8 @@ fn parse(args: Vec<String>) -> Opts {
             Some((k, v)) if arg.starts_with("--") => (k.to_string(), Some(v.to_string())),
             _ => (arg.clone(), None),
         };
-        let mut val = || inline.take().or_else(|| it.next()).unwrap_or_else(|| fail(format!("{a} needs a value")));
+        // (an empty one is what a script's unset variable leaves: --target-dir=$OUT would be here)
+        let mut val = || inline.take().or_else(|| it.next()).filter(|v| !v.is_empty() || a == "--features" || a == "-F").unwrap_or_else(|| fail(format!("{a} needs a value")));
         match a.as_str() {
             "-r" | "--release" => o.release = true,
             "--profile" => o.profile = Some(val()),
@@ -235,7 +236,7 @@ fn parse(args: Vec<String>) -> Opts {
             "--backtrace" => o.backtrace = true,
             "--frozen" => (o.locked, o.offline) = (true, true),
             "--manifest-path" => o.manifest_path = Some(val().into()),
-            "--message-format" => o.message_format = Some(val()),
+            "--message-format" => o.message_format = Some(val()).filter(|f| ["human", "short", "json"].contains(&f.as_str())).or_else(|| fail("--message-format takes human, short or json")),
             "--error-limit" => o.error_limit = Some(val()).filter(|n| n.parse::<usize>().is_ok()).or_else(|| fail("--error-limit takes a number (0: no limit)")),
             "--color" => {
                 color = val();
@@ -264,6 +265,7 @@ fn parse(args: Vec<String>) -> Opts {
             "-h" | "--help" => o.cmd = "help".into(),
             "-V" | "--version" => o.cmd = "version".into(),
             "--" => o.prog_args.extend(it.by_ref()),
+            d if d.starts_with("-D") && d.len() > 2 && !d.contains('=') => fail(format!("{d} needs a value: {d}=VALUE")),
             d if d.starts_with("-D") && d.len() > 2 => o.defines.push(d.to_string()),
             // -j4
             j if j.starts_with("-j") && j[2..].parse::<usize>().is_ok_and(|n| n > 0) => o.jobs = j[2..].parse().ok(),
