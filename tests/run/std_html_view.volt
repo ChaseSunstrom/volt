@@ -47,9 +47,13 @@ fn main() -> void {
     var again: std::string = {};
     std::html::render(page_src(), &p, &again);
     std::println("{}", again.as_str()[again.len() - 9..]);
+    var spaced: std::string = {};
+    std::html::render("{{ count }} {{{ body }}}", &p, &spaced);
+    std::println("{}", spaced);
 }
 // expect: <h1>Fish &amp; Chips</h1><b>hot</b>
 // expect: <h2>Guide of Fish &amp; Chips</h2><a href="/start/">Start</a><a href="/types/">&lt;Types&gt;</a>
 // expect: live 3 0.5
 // expect: last
 // expect: next: End
+// expect: 3 <b>hot</b>
