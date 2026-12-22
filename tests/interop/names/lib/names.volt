@@ -51,6 +51,8 @@ public struct result { name: str; n: i32; }
 public struct arena { name: str; n: i32; }
 public enum e: i32 { none, some }
 export struct owner { n: i32; }
+// and like the package
+export struct names { n: i32; }
 // a field named like its struct, or like another
 public struct size { size: u64; range: range; }
 
@@ -233,6 +235,16 @@ export fn owner_new(n: i32) -> owner { return { n: n }; }
 export fn owner_same(o: owner&, x: owner&) -> bool { return o.n == x.n; }
 export fn owner_maybe(o: owner&) -> owner? { return { n: o.n }; }
 export fn owner_each(o: owner&, f: fn(owner&) -> i32) -> i32 { return f(o); }
+export fn itself_new(n: i32) -> names { return { n: n }; }
+export fn itself_maybe(x: names&) -> names? { return { n: x.n }; }
+export fn itself_all(x: names&) -> std::vec<names> {
+    var all: std::vec<names> = {};
+    all.push({ n: x.n }) catch |e| @panic("out of memory");
+    return all;
+}
+// two types with a method of one name
+export attach fn finish(this: owner&) -> i32 { return this.n; }
+export attach fn finish(this: names&) -> i32 { return this.n + 1; }
 
 // parameters and types of one name, and functions named like what the wrappers call
 export fn names_params(range: range, event: event, size: size, lambda: lambda, record: record, session: session&) -> range {

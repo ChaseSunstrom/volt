@@ -1886,9 +1886,8 @@ fn llvm_exe(chk: checker&, out: str, c: cli&) -> bool {
     var inputs: std::vec<str> = {};
     put(&inputs, obj.as_str());
     var rt_o = S("");
-    if (!chk.c_in_own() && hdr.len == 0 && link_args_only(&c.cc_args) && cache_base().as_str() != "/tmp/volt-cache") {
+    if (!chk.c_in_own() && hdr.len == 0 && link_args_only(&c.cc_args) && user_cache() != null) {
         // the same runtime as every other program's: compiled once, then from the user's cache
-        // (not a shared /tmp one, where another user could leave an object to be linked in)
         rt_o = runtime_object(rt_text.as_str(), c, dir.as_str());
         put(&inputs, rt_o.as_str());
     } else {

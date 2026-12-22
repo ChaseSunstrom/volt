@@ -270,10 +270,10 @@ fn user_cache() -> std::string? {
     return null;
 }
 
-// Volt's cache: the user's, else a directory in /tmp. Anyone could have made that one and put files in
-// it: nothing from it is to be run or linked
+// Volt's cache, for what has asked for a user_cache: without one nothing is kept (in /tmp another user
+// could have put files there first, to be run or linked)
 fn cache_base() -> std::string {
-    return user_cache() ?? S("/tmp/volt-cache");
+    return user_cache() ?? S("");
 }
 
 // where bolt keeps one import's work: the cache's imports/LANG-ALIAS-<a hash of the importing

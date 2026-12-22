@@ -1151,12 +1151,14 @@ attach fn fn_inst(this: checker&, d: u32, args: std::vec<gval>, span: span) -> c
         return fail(it.span, fmt("'{}' is async, so it needs a body: Volt runs an async fn's frame, and a C function has none", S(f.name)));
     }
     if ((f.extern_abi != null && !(args.len > 0 && f.body != null)) || f.is_export) {
-        // C has no overloading: one symbol, one signature
+        // C has no overloading: one symbol, one signature (an exported attached fn's has its type's name:
+        // two types can each have an end)
+        val symbol = if (f.is_export) c_name else f.name;
         var sig_ps: std::vec<u32> = {};
         for (p&) in params.items() {
             put(&sig_ps, p.ty);
         }
-        val other = this.c_symbols.get(f.name);
+        val other = this.c_symbols.get(symbol);
         if (other) {
             val od = other.decl;
             var other_export = false;
@@ -1168,10 +1170,10 @@ attach fn fn_inst(this: checker&, d: u32, args: std::vec<gval>, span: span) -> c
             val header_diff = this.is_header_fn(od) || this.is_header_fn(d);
             // two externs under different C names (different packages) are two C declarations of one symbol
             if (od != d && (f.is_export || other_export || (differs && !header_diff && other.c_name == c_name))) {
-                return fail(it.span, fmt("C function '{}' is declared twice; exported and extern names can't be overloaded", S(c_name)));
+                return fail(it.span, fmt("C function '{}' is declared twice; exported and extern names can't be overloaded", S(symbol)));
             }
         }
-        this.c_symbols.put(f.name, { decl: d, params: move sig_ps, ret: ret, c_name: c_name });
+        this.c_symbols.put(symbol, { decl: d, params: move sig_ps, ret: ret, c_name: c_name });
     }
     val idx = @cast<u32>(this.fns.len);
     // its IR function, with the parameters as locals (a declaration needs their types)
