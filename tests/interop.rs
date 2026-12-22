@@ -2266,6 +2266,13 @@ fn cpp_module() {
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(!o.status.success() && err.contains(&format!("unknown name '{name}'")), "an unexported name: {err}");
     }
+    // a header the module includes, with a declaration where the module's own text has an export
+    let module = "module;\n#include \"beside.h\"\nexport module beside;\nexport {\nint one() { return 1; }\n}\n";
+    let at = module.find("export {").unwrap();
+    std::fs::write(e.dir.join("beside.cppm"), module).unwrap();
+    std::fs::write(e.dir.join("beside.h"), format!("//{}\n__asm__(\"{}\");\n", "x".repeat(at - 3), " ".repeat(400))).unwrap();
+    std::fs::write(e.dir.join("beside.volt"), "use std::io;\nuse { \"beside.cppm\" } as b;\nfn main() -> void {\n    std::println(\"{}\", b::one());\n}\n").unwrap();
+    assert_eq!(ok(e.voltc_cxx(&["run", &e.path("beside.volt")], llvm_cxx.as_deref()), "voltc run beside.volt"), "1\n");
     // Ubuntu's libc++.modules.json sits where its relative source path names nothing (GitHub's
     // runner): with a clang++ that finds only a manifest like that, import std; is an error, not a crash
     // (macOS: voltc takes libclang's own clang++, not PATH's)

@@ -7978,15 +7978,16 @@ attach fn kids(this: cpp_gen&, c: clang::CXCursor) -> std::vec<clang::CXCursor> 
     return out;
 }
 
-// the export blocks among c's declarations (a namespace's too): their extents, into from and to
-fn export_spans(c: clang::CXCursor, text: str, from: std::vec<u32>&, to: std::vec<u32>&, depth: u32) -> void {
+// the export blocks among c's declarations (a namespace's too) in the module's own file, of this text:
+// their extents, into from and to
+fn export_spans(c: clang::CXCursor, file: str, text: str, from: std::vec<u32>&, to: std::vec<u32>&, depth: u32) -> void {
     if (depth > 32) {
         return;
     }
     for (ch&) in children(c).items() {
         val k = clang::clang_getCursorKind(*ch);
         if (k == clang::CXCursor_Namespace) {
-            export_spans(*ch, text, from, to, depth + 1);
+            export_spans(*ch, file, text, from, to, depth + 1);
             continue;
         }
         if (k != clang::CXCursor_UnexposedDecl) {
@@ -7998,7 +7999,8 @@ fn export_spans(c: clang::CXCursor, text: str, from: std::vec<u32>&, to: std::ve
         clang::clang_getExpansionLocation(clang::clang_getRangeStart(r), null, null, null, &a);
         clang::clang_getExpansionLocation(clang::clang_getRangeEnd(r), null, null, null, &b);
         val at = @cast<usize>(a);
-        if (at + 6 <= text.len && text[at..at + 6] == "export") {
+        // (one an included file declares may start where text has an export)
+        if (at + 6 <= text.len && text[at..at + 6] == "export" && cursor_file(*ch).as_str() == file) {
             put(from, a);
             put(to, b);
         }
@@ -9097,7 +9099,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
         if (mbad) {
             return fail(span, fmt("libclang couldn't read this C++ module: {}", copy mbad));
         }
-        export_spans(mtu.root(), mod_text.as_str(), &exp_from, &exp_to, 0);
+        export_spans(mtu.root(), mod_path.as_str(), mod_text.as_str(), &exp_from, &exp_to, 0);
         base = module_as_header(mod_text.as_str(), &exp_from, &exp_to);
         base.append("\n#include <exception>\n");
         main = copy mod_path;
