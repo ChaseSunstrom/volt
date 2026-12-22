@@ -119,6 +119,18 @@ fn listed(name: str, list: str[..]) -> bool {
     return false;
 }
 
+// "a, b, c"
+fn list_text(list: str[..]) -> std::string {
+    var s: std::string = {};
+    for (x, i) in list {
+        if (i > 0) {
+            s.append(", ");
+        }
+        s.append(x);
+    }
+    return s;
+}
+
 // " (did you mean 'x'?)" for a name close to one of a's or b's, or nothing
 fn close_one(name: str, a: str[..], b: str[..]? = null) -> std::string {
     var all: std::vec<str> = {};
@@ -339,6 +351,9 @@ fn parse_cli() -> cli {
             } else if (a == "--lib") {
                 c.lib = v;
             } else if (a == "--lang") {
+                if (!listed(v, BINDING_LANGS)) {
+                    die(fmt3("--lang takes {} or json, not '{}'{}", list_text(BINDING_LANGS[..BINDING_LANGS.len - 1]), S(v), close_one(v, BINDING_LANGS)));
+                }
                 c.lang = v;
             } else if (a == "--cfg") {
                 if (v == "" || v[0] == '=') {

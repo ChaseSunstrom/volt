@@ -171,6 +171,37 @@ fn main() -> void {
 // expect: 2 and true
 ```
 
+On an optional, `null` matches the empty one, `_` and a name match the whole optional, and any other
+pattern matches the value in it. `null` and patterns for every value cover it without a `default`:
+
+```volt
+use std::io;
+
+enum side { LEFT, RIGHT }
+
+fn name(s: side?) -> str {
+    return match (s) {
+        .LEFT => "left",
+        .RIGHT => "right",
+        null => "neither",
+    };
+}
+
+fn digit(x: i32?) -> str {
+    return match (x) {
+        1 => "one",
+        2..=9 => "more",
+        null => "none",
+        default => "big",
+    };
+}
+
+fn main() -> void {
+    std::println("{} {} {} {} {}", name(side::RIGHT), name(null), digit(1), digit(null), digit(40));
+}
+// expect: right neither one none big
+```
+
 ### Alternatives
 
 `p1 | p2 => body` matches either pattern. Alternatives can bind a name, as long as each one binds it,
@@ -206,9 +237,10 @@ fn main() -> void {
 // expect: bracket digit or _ 2.5
 ```
 
-The alternatives sit at the top of an arm: `(0 | 1, x)` inside a tuple isn't one. Each alternative
-is its own arm with the same guard and body, so a guard runs once for each alternative that matches,
-and the body is compiled once for each: keep a long body in a function the arm calls.
+The alternatives sit at the top of an arm: `(0 | 1, x)` inside a tuple isn't one, and is written
+`(0, x) | (1, x)`. Each alternative is its own arm with the same guard and body, so a guard runs once
+for each alternative that matches, and the body is compiled once for each: keep a long body in a
+function the arm calls.
 
 ### Slice patterns
 

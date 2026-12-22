@@ -337,6 +337,7 @@ attach fn fresh_loan(this: checker&, c: u32, owner: place_at?) -> void {
 // back edges of the loops around it that it was made before. (A closure using a view is checked
 // where it's called, by called_closure.)
 attach fn read_view(this: checker&, l: local&, span: span) -> void {
+    this.read_moved(l, span);
     val ln = this.cx.loans.get(l.c) ?? return;
     if (ln->uses == null) {
         this.read_loan(l, span);
@@ -360,6 +361,41 @@ attach fn read_loan(this: checker&, l: local&, span: span) -> void {
             }
         }
     }
+}
+
+// a move takes a value's bytes from the local, and with them all a reference to it shows: `val r = &s`,
+// read where s itself couldn't be. (A view a method of s gave is fine: it looks at what s holds, which
+// moves nowhere.) Only a local declared as such a reference, and not since pointed elsewhere, is
+// followed, so what it points at is certain
+
+// the local at place c was declared with e
+attach fn note_pointing(this: checker&, c: u32, e: expr&) -> void {
+    match (e.kind) {
+        .UNARY(op, x) => {
+            // (a part in place: not one a reference or a box leads to)
+            if (op == unop::ADDR && this.local_part_ty(x) != null) {
+                val name = this.frame_root(x) ?? return;
+                val s = this.lookup_local(name) ?? return;
+                this.cx.pointing.put(c, { c: s.c, name: name });
+            }
+        },
+        default => {},
+    }
+}
+
+// a read of the local l at span: a reference to a local that was moved warns (once)
+attach fn read_moved(this: checker&, l: local&, span: span) -> void {
+    val to = *(this.cx.pointing.get(l.c) ?? return);
+    if (this.cx.dead > 0 || !this.cx.moved.has(to.c) || !this.warned_views.add(l.c)) {
+        return;
+    }
+    var msg = fmt4("'{}' points at '{}', which was moved: '{}' may read freed memory; use the value where it went, or give '{}' a new value first", S(this.local_at(l.c)), S(to.name), S(this.local_at(l.c)), S(to.name));
+    var d: diag = { span: span, msg: move msg, warning: true };
+    val at = this.cx.move_sites.get(to.c);
+    if (at) {
+        put(&d.labels, { span: *at, msg: S("moved here") });
+    }
+    put(&this.warnings, move d);
 }
 
 // a loop going around (its end, or a continue): a view read in it that's stale now is read stale on

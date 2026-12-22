@@ -259,6 +259,13 @@ struct fn_cx {
     cap_roots: std::map<u32, u32> = {};
     cap_changes: std::vec<cap_change> = {};
     ref_holders: std::map<u32, str> = {}; // a local holding a reference to one of the fn's own: that one's name
+    pointing: std::map<u32, ref_target> = {}; // a local declared as `&s` or `&s.x`: the s whose own memory it points into
+}
+
+// a local another points into: its place and name
+struct ref_target {
+    c: u32;
+    name: str;
 }
 
 // a local, or a chain of its fields: the local's place, the field path below it (".items"; "" for
@@ -538,6 +545,8 @@ struct checker {
     ct: std::vec<ct_frame> = {};
     ct_flow: flow? = null; // a return/break/continue leaving compile-time code (with a "<flow>" error)
     ct_steps: u64 = 0;
+    typeofs: u32 = 0;            // the @typeofs being worked out, one in another
+    typeof_stuck: bool = false;  // they nested too deep: they all fail, with no other way tried
     // deprecated decls already warned about (once each)
     warned: idset = {};
     warned_views: idset = {}; // views already warned about as stale

@@ -19774,6 +19774,9 @@ attach fn rb_text(this: bind&) -> compile_error!std::string {
 
 // ---------- the command ----------
 
+// what --lang takes
+val BINDING_LANGS: str[] = { "c", "cpp", "rust", "zig", "python", "pyi", "csharp", "java", "go", "lua", "dart", "swift", "kotlin", "ruby", "node", "js", "ts", "json" };
+
 // the bindings of package pkg in lang (see the top of the file; node, js and ts are a Node-API
 // addon, its loader and its types; json is the model itself)
 attach fn bindings(this: checker&, pkg: str, lang: str) -> compile_error!std::string {
@@ -19846,5 +19849,5 @@ attach fn bindings(this: checker&, pkg: str, lang: str) -> compile_error!std::st
     if (lang == "ts") {
         return b.ts_text();
     }
-    return fail(NO_SPAN, fmt("--lang takes c, cpp, rust, zig, python, pyi, csharp, java, go, lua, dart, swift, kotlin, ruby, node, js, ts or json, not '{}'", S(lang)));
+    return fail(NO_SPAN, fmt("no bindings for '{}'", S(lang))); // (parse_cli takes only BINDING_LANGS)
 }

@@ -151,6 +151,21 @@ What isn't followed: the same container reached through another name (`val r = &
 r.push(1)`), and a closure stored in a field, returned, passed to a function or captured by another
 closure that calls it.
 
+### A moved value, read through a reference
+
+After `val r = &s` and a move of `s`, naming `s` is an error, and reading `r` warns: what it points at
+is what the move left behind, which the value's new owner may have freed.
+
+```volt ignore
+val r = &s;
+eat(move s);
+std::println(r.len());   // warning: 'r' points at 's', which was moved
+```
+
+A new value for `s` makes `r` good again. It's the local declared with the `&` itself (`&s`, or a part
+in place, `&s.name`) that is followed, not one given a `&` later, a struct holding one, or a view: what
+`s.as_str()` gave looks at the text, which stays where it is when `s` moves.
+
 ### A reference to a local, returned in a value
 
 Returning `&n` itself, or a literal holding it, is an error. Returning a local that holds a reference

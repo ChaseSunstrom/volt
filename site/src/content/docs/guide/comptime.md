@@ -123,7 +123,8 @@ fn main() -> void {
   written right in a type alias, `type point3 = struct { x: f64; y: f64; z: f64 = 1.0; };`, takes
   the alias's name.
 - Field types and enum values are worked out when the type is built, so they can use the loop
-  variables; so can defaults that are numbers, bools or strings.
+  variables; so can defaults that are numbers, bools or strings. `@field_default(T, f.name)` is a
+  default whatever its type: the field gets the one it has in `T`.
 - A computed name has to be an identifier and can't repeat. `str + str` joins strings at compile time:
   `(prefix + "_count"): i32;`.
 - `voltc expand` shows each built type's members where it's built.
@@ -296,7 +297,9 @@ same way: `<F: extern "C" fn(i32) -> i32> fn once(x: i32) -> i32`, called as `on
 ## Reflection: @typeinfo and @typeof
 
 `@typeof(x)` is the type of any expression, and works wherever a type goes (`std::vec<@typeof(fr)>`,
-for a type with no name). The expression is checked and never run: `@typeof(next())` calls nothing.
+for a type with no name): a local's, a parameter's, a struct field's, with a global or its field in it
+too (`last: @typeof(origin.x);`). The expression is checked and never run: `@typeof(next())` calls
+nothing.
 
 `@typeinfo(T)` describes a type at compile time. Its parts:
 

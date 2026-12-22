@@ -1808,10 +1808,11 @@ attach fn fold_global(this: checker&, e: expr&, want: u32?) -> compile_error!(tv
 
 // literals, names and operators over them, with no calls: a global's initializer that's worked out at
 // compile time even when it isn't a { } literal
-// is this compile-time error one of arithmetic (what running the expression would panic on too)?
+// is this compile-time error one of arithmetic (what running the expression would panic on too), or a
+// NaN no constant can be?
 fn arith_error(e: compile_error&) -> bool {
     val m = err_msg(e);
-    return contains(m, "overflow") || contains(m, "division by zero") || contains(m, "doesn't fit in");
+    return contains(m, "overflow") || contains(m, "division by zero") || contains(m, "doesn't fit in") || m == NAN_BITS;
 }
 
 fn foldable(e: expr&) -> bool {
@@ -1830,9 +1831,9 @@ fn foldable(e: expr&) -> bool {
         .BINARY(op, a, b) => { return foldable(a) && foldable(b); },
         .INDEX(a, b) => { return foldable(a) && foldable(b); },
         .BUILTIN(n, g, a&) => {
-            // @cast<T>(x) over a constant
+            // @cast<T>(x) or @bitcast<T>(x) over a constant
             val ap = ptr_of(a);
-            if (n != "cast" || ap == null || ap->len != 1) {
+            if ((n != "cast" && n != "bitcast") || ap == null || ap->len != 1) {
                 return false;
             }
             match (*ap->at(0)) {
