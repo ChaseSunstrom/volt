@@ -105,6 +105,12 @@ export fn session_get(s: session&) -> i32 { return s.count + 16; }
 export fn session_errno(s: session&) -> i32 { return s.count + 17; }
 export fn session_major(s: session&) -> i32 { return s.count + 18; }
 
+// (a method beside one that has the name it gets)
+export fn client_close(c: client&) -> i32 { return 1; }
+export fn client_close_(c: client&) -> i32 { return 2; }
+export fn client_from(c: client&) -> i32 { return 3; }
+export fn client_from_(c: client&) -> i32 { return 4; }
+
 // a comment that ends one, or starts one: */ /* and "quotes" """three""" 'one' \u0041 \users {@code}
 // <b> & ${x} #{y} %d ]] --[[ on two lines, naïve
 export fn names_event(e: event) -> event { return e; }

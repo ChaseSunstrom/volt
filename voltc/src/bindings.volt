@@ -3363,9 +3363,30 @@ attach fn makes(this: bind&, f: u32) -> u32? {
 }
 
 // what method m (see member_of) of an export struct, export fn f, is called in class cls of the
-// language being written: m, with a _ after it when that's a word the language keeps, or what the
-// class has already (close, which frees it: one of the package's by that name would hide it)
+// language being written: m, or its method_word, with a _ more while another method of the class has
+// that name (close beside close_, which keeps its own)
 attach fn method_name(this: bind&, f: u32, m: str, cls: str) -> std::string {
+    var n = this.method_word(f, m, cls);
+    val s = this.class_of(f) ?? return n;
+    if (n.as_str() == m || this.lang == "go") { // (Go's are all spelled its way, see fresh)
+        return n;
+    }
+    loop {
+        var dup = false;
+        for (g&) in this.exports().items() {
+            dup = dup || (*g != f && (this.member_of(*g, s) ?? "") == n.as_str());
+        }
+        if (!dup) {
+            return n;
+        }
+        n.push('_');
+    }
+}
+
+// method m of export fn f as class cls can have it: with a _ after it when m is a word the language
+// keeps, or what the class has already (close, which frees it: one of the package's by that name
+// would hide it)
+attach fn method_word(this: bind&, f: u32, m: str, cls: str) -> std::string {
     val l = this.lang;
     if (l == "zig") {
         return this.zig_method(m);
@@ -5390,7 +5411,7 @@ attach fn zig_text(this: bind&) -> std::string {
                 }
                 this.zig_param(info.params.at(k).ty, ns.at(k - first).as_str(), &ps, &args, &pre);
             }
-            out.append(fmt3("\n    pub fn {}({}) {} {{\n", this.zig_method(m), move ps, this.zig_ret(info.ret)).as_str());
+            out.append(fmt3("\n    pub fn {}({}) {} {{\n", this.method_name(e.f, m, ""), move ps, this.zig_ret(info.ret)).as_str());
             var body = this.zig_body(e.f, move args, move pre);
             out.append(indent(body.as_str()).as_str());
             out.append("    }\n");
