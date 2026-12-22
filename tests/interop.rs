@@ -3272,3 +3272,39 @@ fn c_libs() {
         }
     }
 }
+
+#[test]
+fn cpp_std_alone() {
+    // <charconv>, <ios> and <locale>, each imported by itself: every generated wrapper compiles, and
+    // to_chars writes into a char array a cstr would hide the constness of
+    let e = Env::new("cpp-std-alone");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_std_alone.volt", "--backend", backend]), "voltc run cpp_std_alone.volt"), "4 1234\nC\ntrue\n", "C++ headers alone ({backend})");
+    }
+}
+
+#[test]
+fn cpp_header_changed() {
+    // an import's probes read its headers precompiled once (kept in Volt's cache): a header that
+    // changes is read again, by the same program
+    let e = Env::new("cpp-changed");
+    let cache = e.path("cache");
+    std::fs::write(e.dir.join("p.volt"), "use std::io;\nuse cpp { \"p.hpp\" } as p;\nfn main() -> void {\n    val b = p::pick::Box<i32>::new(4);\n    std::println(\"{}\", b.twice());\n}\n").unwrap();
+    for k in [2, 3] {
+        std::fs::write(e.dir.join("p.hpp"), format!("#include <vector>\nnamespace pick {{ template <class T> class Box {{ T v; public: Box(T x) : v(x) {{}} T twice() const {{ return v * {k}; }} }}; }}\n")).unwrap();
+        let mut c = Command::new(&e.voltc);
+        c.arg("run").arg(e.path("p.volt")).arg("--std").arg(Path::new(ROOT).join("std")).env("VOLT_CACHE", &cache);
+        assert_eq!(ok(c.output().unwrap(), "voltc run p.volt"), format!("{}\n", 4 * k), "times {k}");
+    }
+}
+
+#[test]
+fn cpp_enum_again() {
+    // enumerators with a value an earlier one has (color::first = red): constants of that one, so
+    // the enum has a variant per value and a match over it is whole
+    let e = Env::new("cpp-enum-again");
+    let want = "red true blue\nred of 3\n4 true\nblue ON\n7 large\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_enum_again.volt", "--backend", backend]), "voltc run cpp_enum_again.volt"), want, "enumerators sharing a value ({backend})");
+    }
+}

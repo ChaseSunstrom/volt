@@ -1526,7 +1526,19 @@ attach fn blanket_positions(this: checker&, d: u32) -> i32 {
 // scores, the one with fewer blanket positions (more specific) wins.
 attach fn resolve_call(this: checker&, name: str, cands: std::vec<u32>&, rv: tval?, static_ty: u32?, explicit: std::vec<garg>&, args: std::vec<expr>&, want: u32?, span: span) -> compile_error!tval {
     // a C++ name Volt couldn't declare ahead (use cpp's @cpp_call), of this receiver's or type's
-    // class: clang works out this call
+    // class: clang works out this call. Not one the import's own Volt makes: that's of the overload
+    // it declared (a try_ form's)
+    if (cands.len > 1 && starts_with(this.files.at(@cast<usize>(span.file)).name, "<use cpp as ")) {
+        var declared: std::vec<u32> = {};
+        for (d&) in cands.items() {
+            if (this.cpp_call_attr(*d) == null) {
+                put(&declared, *d);
+            }
+        }
+        if (declared.len > 0 && declared.len < cands.len) {
+            return this.resolve_call(name, &declared, rv, static_ty, explicit, args, want, span);
+        }
+    }
     for (d&) in cands.items() {
         if (this.cpp_call_attr(*d) != null && this.cpp_dyn_fits(*d, rv, static_ty)) {
             return this.cpp_dyn_call(*d, name, rv, static_ty, explicit, args, want, span);
