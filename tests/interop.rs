@@ -3828,6 +3828,13 @@ fn cpp_unnamed() {
 }
 
 #[test]
+fn cpp_template_tag() {
+    // a template's instance with an argument its Volt generic has no place for is a type of its own
+    let e = Env::new("cpp-template-tag");
+    assert_eq!(ok(e.voltc(&["run", "cpp_template_tag.volt"]), "voltc run cpp_template_tag.volt"), "5 6\n5\n2 0 3 0\n");
+}
+
+#[test]
 fn cpp_twice() {
     // a class's swap beside a free one, two classes' statics of one name, and an overload worked out
     // per use beside a declared one aren't a fn written twice ("already here with the same parameters")

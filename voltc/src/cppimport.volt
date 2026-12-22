@@ -574,6 +574,9 @@ attach fn record_form(this: cpp_gen&, t: clang::CXType, tparams: std::vec<str>&)
             count = @cast<u32>(tps.len);
         }
     }
+    if (tparams.len == 0 && this.templates.get(tq.as_str()) != null && !this.rest_defaults(t, count)) {
+        return null; // (an instance handle's: Volt's generic has no place for the argument)
+    }
     var out = S(*base);
     out.push('<');
     for (i) in 0..count {
@@ -718,8 +721,15 @@ attach fn instance(this: cpp_gen&, qt: clang::CXType) -> str? {
         // is for its own reason (a type of no form). One with a value parameter (fixed<int, 3>) is:
         // record_form spells type arguments only
         val tc = clang::clang_getSpecializedCursorTemplate(decl);
-        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null && this.template_params(this.named_decl(tc), false) != null) {
-            return null;
+        if (clang::clang_Cursor_isNull(tc) == 0 && this.templates.get(cpp_qual(tc).as_str()) != null) {
+            // (nor one with an argument past the generic's that isn't the default: val<int, 5> of
+            // template <class T, int Tag = 0>)
+            val tps = this.template_params(this.named_decl(tc), false);
+            if (tps) {
+                if (this.rest_defaults(ct, @cast<u32>(tps.len))) {
+                    return null;
+                }
+            }
         }
     }
     val access = clang::clang_getCXXAccessSpecifier(decl);
@@ -1299,6 +1309,61 @@ attach fn foreign_instance(this: cpp_gen&, t: clang::CXType) -> bool {
     }
     val known = this.defaulted.get(key.as_str()) ?? return false;
     return *known == full.as_str();
+}
+
+// are class t's template arguments past the first `count`, which Volt's generic has no place for, the
+// ones C++ fills in: the header wrote only the leading ones (t as written), or clang says the type
+// written so is t
+attach fn rest_defaults(this: cpp_gen&, t: clang::CXType, count: u32) -> bool {
+    val ct = clang::clang_getUnqualifiedType(clang::clang_getCanonicalType(t));
+    if (clang::clang_Type_getNumTemplateArguments(ct) <= @cast<i32>(count) || clang::clang_Type_getNumTemplateArguments(t) <= @cast<i32>(count)) {
+        return true;
+    }
+    var said = cpp_qual(clang::clang_getSpecializedCursorTemplate(clang::clang_getTypeDeclaration(ct)));
+    said.push('<');
+    for (i) in 0..count {
+        if (i > 0) {
+            said.append(", ");
+        }
+        said.append(type_spelling(clang::clang_getCanonicalType(clang::clang_Type_getTemplateArgumentAsType(ct, i))).as_str());
+    }
+    val same = fmt2("__is_same({} >, {})", move said, type_spelling(ct));
+    val have = this.specials.get(same.as_str());
+    if (have) {
+        return *have;
+    }
+    val yes = this.clang_says(same.as_str());
+    this.specials.put(this.c.intern(copy same), yes);
+    return yes;
+}
+
+// what C++ condition cond is, with the import's headers read
+attach fn clang_says(this: cpp_gen&, cond: str) -> bool {
+    this.probe_head();
+    var text = copy this.inst_src;
+    text.append(CPP_PROBE_HEAD);
+    text.append(fmt("\nnamespace volt_spec {{\nstatic const bool yes = {};\n}}\n", S(cond)).as_str());
+    val main = "volt_cpp_spec.cpp";
+    if (this.spec_tu.tu == null || !this.spec_tu.reparse(main, text.as_str())) {
+        this.spec_tu = clang_parse_opts(main, text.as_str(), &this.inst_args, this.inst_opts);
+    }
+    if (this.spec_tu.tu == null) {
+        return false;
+    }
+    for (ns&) in children(this.spec_tu.root()).items() {
+        if (clang::clang_getCursorKind(*ns) != clang::CXCursor_Namespace || cursor_name(*ns).as_str() != "volt_spec") {
+            continue;
+        }
+        for (v&) in children(*ns).items() {
+            val ev = clang::clang_Cursor_Evaluate(*v);
+            if (ev != null) {
+                val yes = clang::clang_EvalResult_getKind(ev) == clang::CXEval_Int && clang::clang_EvalResult_getAsInt(ev) != 0;
+                clang::clang_EvalResult_dispose(ev);
+                return yes;
+            }
+        }
+    }
+    return false;
 }
 
 // t, a type as a call has it (box<double>), says what the arguments it leaves out are, when it's an
