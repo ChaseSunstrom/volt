@@ -198,21 +198,6 @@ attach fn program(this: checker&) -> compile_error!void {
             put(&this.errors, err_diag(&e));
         };
     }
-    // an enum that holds itself by value (a struct was checked when its fields were resolved)
-    for (i) in 0..this.t.list.len {
-        match (*this.t.get(@cast<u32>(i))) {
-            .ENUM(e) => {
-                if (this.ei(e).has_payloads) {
-                    var path: std::vec<u32> = {};
-                    val at = this.name_span(this.item_of(this.ei(e).decl).span, this.ei(e).name);
-                    this.sized(@cast<u32>(i), at, 0, &path) catch |err| {
-                        put(&this.errors, err_diag(&err));
-                    };
-                }
-            },
-            default => {},
-        }
-    }
     // what can't change, lent to fns that write through it (lends.volt)
     this.check_lends();
     this.warn_var_params();

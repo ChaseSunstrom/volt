@@ -720,8 +720,8 @@ attach fn resolve_fields(this: checker&, sid: u32, held: usize) -> compile_error
     match (this.item_of(decl).kind) {
         .STRUCT(s) => {
             for (i) in 0..s.fields.len {
-                var path: std::vec<u32> = {};
-                try this.sized(this.si(sid).fields.at(i).ty, s.fields.at(i).ty.span, held + 1, &path);
+                var enums: std::map<u32, bool> = {};
+                try this.sized(this.si(sid).fields.at(i).ty, s.fields.at(i).ty.span, held + 1, &enums);
             }
         },
         default => {},
@@ -733,16 +733,17 @@ attach fn resolve_fields(this: checker&, sid: u32, held: usize) -> compile_error
 }
 
 // fails if a value of t (written at `at`) holds, by value, a struct whose fields are being resolved or
-// an enum of `path`: one with itself inside has no size
-attach fn sized(this: checker&, t: u32, at: span, held: usize, path: std::vec<u32>&) -> compile_error!void {
+// an enum it's inside of: one with itself inside has no size. enums are the ones met so far: true while
+// inside it, false once it's through
+attach fn sized(this: checker&, t: u32, at: span, held: usize, enums: std::map<u32, bool>&) -> compile_error!void {
     match (*this.t.get(t)) {
-        .OPT(x) => { return this.sized(x, at, held, path); },
-        .ERR_UNION(e, x) => { return this.sized(x, at, held, path); },
-        .ARRAY(x, n) => { return this.sized(x, at, held, path); },
+        .OPT(x) => { return this.sized(x, at, held, enums); },
+        .ERR_UNION(e, x) => { return this.sized(x, at, held, enums); },
+        .ARRAY(x, n) => { return this.sized(x, at, held, enums); },
         .TUPLE(ts, names) => {
             val parts = copy ts;
             for (x) in parts.items() {
-                try this.sized(x, at, held, path);
+                try this.sized(x, at, held, enums);
             }
         },
         .STRUCT(s) => {
@@ -750,27 +751,39 @@ attach fn sized(this: checker&, t: u32, at: span, held: usize, path: std::vec<u3
             if (this.si(s).has_fields && this.si(s).resolving) {
                 return holds_itself("struct", this.si(s).name, at);
             }
-            try this.struct_fields_in(s, at, held + path.len);
+            try this.struct_fields_in(s, at, held);
         },
         .ENUM(e) => {
-            for (x&) in path.items() {
-                if (*x == e) {
-                    return holds_itself("enum", this.ei(e).name, at);
-                }
-            }
-            if (held + path.len > MAX_HELD) {
+            if (held > MAX_HELD) {
                 return holds_itself("enum", before_args(this.ei(e).name), at);
             }
-            put(path, e);
-            val payloads = copy *(try this.enum_payloads(e, at));
-            for (x) in payloads.items() {
-                if (x) {
-                    try this.sized(x, at, held, path);
+            val met = enums.get(e);
+            if (met) {
+                if (*met) {
+                    return holds_itself("enum", this.ei(e).name, at);
                 }
+                return;
             }
-            path.pop();
+            enums.put(e, true);
+            try this.sized_payloads(e, at, held, enums);
+            enums.put(e, false);
         },
         default => {},
+    }
+}
+
+// sized, for what enum e's variants hold. If it fails, e's payloads are asked for anew by its next use,
+// which then fails too
+attach fn sized_payloads(this: checker&, e: u32, at: span, held: usize, enums: std::map<u32, bool>&) -> compile_error!void {
+    val payloads = copy *(try this.payload_types(e, at));
+    for (x) in payloads.items() {
+        if (x) {
+            this.sized(x, at, held + 1, enums) catch |err| {
+                this.ei(e).payloads = {};
+                this.ei(e).has_payloads = false;
+                return err;
+            };
+        }
     }
 }
 

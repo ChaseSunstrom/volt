@@ -231,8 +231,20 @@ fn insert_at(v: std::vec<T>&, at: usize, x: T) -> void {
     }
 }
 
-// each variant's payload type (null = no payload, including a void one), resolved once and cached
+// each variant's payload type (null = no payload, including a void one), resolved once and cached;
+// fails if the enum holds itself by value
 attach fn enum_payloads(this: checker&, eid: u32, span: span) -> compile_error!(std::vec<u32?>&) {
+    if (!this.ei(eid).has_payloads) {
+        try this.payload_types(eid, span);
+        val at = this.name_span(this.item_of(this.ei(eid).decl).span, before_args(this.ei(eid).name));
+        var enums: std::map<u32, bool> = {};
+        try this.sized(this.t.intern(tyk::ENUM(eid)), at, 0, &enums);
+    }
+    return &this.ei(eid).payloads;
+}
+
+// enum_payloads, whatever they hold
+attach fn payload_types(this: checker&, eid: u32, span: span) -> compile_error!(std::vec<u32?>&) {
     val info = this.ei(eid);
     if (info.has_payloads) {
         return &info.payloads;
