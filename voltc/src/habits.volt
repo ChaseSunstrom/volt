@@ -64,8 +64,17 @@ fn foreign_name(name: str) -> str? {
     if (name == "sizeof") {
         return "Volt's is @sizeof(T)";
     }
-    if (is_primitive(name)) {
-        return "it's a type: a cast is x as i32, or @cast<i32>(x)";
+    if (one_of(name, "typeof decltype")) {
+        return "Volt's is @typeof(x)";
+    }
+    if (one_of(name, "static_cast reinterpret_cast const_cast dynamic_cast") || is_primitive(name) || is_primitive(foreign_type(name) ?? "")) {
+        return "a cast is x as i32, or @cast<i32>(x)";
+    }
+    if (one_of(name, "len strlen")) {
+        return "a str, an array, a slice and a vec have a field for it: s.len";
+    }
+    if (name == "range") {
+        return "a range is 0..10, or 0..=10 with its end";
     }
     return null;
 }
@@ -119,10 +128,28 @@ attach fn word_before(this: parser&, n: usize) -> str {
 
 // is the token n ahead a number, a char or a string?
 attach fn is_literal(this: parser&, n: usize = 0) -> bool {
-    match (*this.tok_at(n)) {
+    return is_literal_tok(this.tok_at(n));
+}
+
+fn is_literal_tok(t: tok&) -> bool {
+    match (*t) {
         .INT(v) => { return true; },
         .FLOAT(v, q) => { return true; },
         .CHAR(c) => { return true; },
+        .STR(s) => { return true; },
+        default => { return false; },
+    }
+}
+
+fn is_int_tok(t: tok&) -> bool {
+    match (*t) {
+        .INT(v) => { return true; },
+        default => { return false; },
+    }
+}
+
+attach fn is_str(this: parser&) -> bool {
+    match (*this.tok()) {
         .STR(s) => { return true; },
         default => { return false; },
     }
@@ -203,6 +230,12 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
     val p = punct_of(this.tok()) ?? "";
     val last = this.before(1);
     if (what == "a name") {
+        if (w == "else" && this.is_at(1, "=>")) {
+            return S("the arm for everything else is default => ...");
+        }
+        if (p == "." && one_of(this.word_before(1), "val var")) {
+            return S("match takes an enum apart: match (x) { .CIRCLE(r) => f(r), default => {} }");
+        }
         if (is_keyword(w)) {
             return fmt("'{}' is a keyword, so it can't be a name", S(w));
         }
@@ -230,6 +263,15 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
         if (p == "." && this.is_at(1, "{")) {
             return S("a literal has only its braces: { x: 1, y: 2 }");
         }
+        if (p == "." && is_int_tok(this.tok_at(1)) && this.glued_at(1)) {
+            return S("a number has a digit before its '.': 0.5");
+        }
+        if ((p == "++" || p == "--") && this.is_ident_at(1)) {
+            return fmt2("it goes after, as a statement of its own: {}{};", S(ident_of(this.tok_at(1)) ?? "x"), S(p));
+        }
+        if (p == "+" && (this.is_ident_at(1) || this.is_literal(1) || this.is_at(1, "("))) {
+            return S("there's no + sign in front of a value: leave it out");
+        }
         if (p == "=" && (last == "==" || last == "!=") && this.glued_at(0)) {
             return S("Volt compares with == and !=");
         }
@@ -241,7 +283,10 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
         }
         return null;
     }
-    if (what == "'=>'" && (last == ":" || p == ":" || p == "->" || this.word_before(1) == "case")) {
+    if (what == "'=>'" && p == "." && this.word_before(1) != "case") {
+        return S("a variant's pattern is .CIRCLE(r), or shape::CIRCLE(r)");
+    }
+    if (what == "'=>'") {
         return S("a match's arm is a pattern, => and what it does, and a ',' goes between two: 1 => f(), default => {}");
     }
     // an expression ended where something else had to follow
@@ -251,14 +296,30 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
     if (w == "or") {
         return S("Volt writes or as ||");
     }
+    if (w == "orelse") {
+        return S("Volt writes orelse as ??: x ?? y");
+    }
+    if (this.word_before(1) == "let" && w != "") {
+        return fmt("Volt declares with val, here too: if (val {} = f()) { ... }", S(w));
+    }
     if (this.word_before(1) == "not" && (w != "" || p == "(")) {
         return S("Volt writes not as !");
     }
     if (p == "...") {
         return S("a range is 0..10, or 0..=10 with its end");
     }
+    val ends = this.is_at(1, ";") || this.is_at(1, ".") || this.is_at(1, ")") || this.is_at(1, ",");
+    if ((p == "?" || p == "!") && this.glued_at(0) && ends) {
+        return S("try f() passes an error up, and x ?? y is y when x is null (or when it's an error)");
+    }
     if (p == "?") {
         return S("an if is a value: if (a) b else c");
+    }
+    if (p == "." && this.pos > 0 && is_int_tok(&this.toks.at(this.pos - 1).tok) && this.glued_at(0)) {
+        return S("a number has a digit after its '.': 5.0");
+    }
+    if (one_of(this.word_before(1), "f F b u L") && this.is_str() && this.glued_at(0)) {
+        return S("a string has no letter in front: std::println(\"{} {}\", a, b) fills in the {}, and std::fmt::format(\"{} {}\", a, b) makes a string of it");
     }
     if (p == "=>") {
         return S(CLOSURE_HELP);
@@ -270,10 +331,17 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
     if (p == "::" && this.is_at(1, "<")) {
         return S("generic arguments go right after the name: std::vec<i32>");
     }
-    if (p == "{" && name != "" && !is_keyword(name) && (this.is_at(1, "}") || (this.is_ident_at(1) && this.is_at(2, ":")))) {
+    val members = this.is_at(1, "}") || this.is_literal(1) || (this.is_ident_at(1) && (this.is_at(2, ":") || this.is_at(2, ",")));
+    if (p == "{" && name != "" && !is_keyword(name) && members) {
         return fmt("a struct literal has no type in front, it takes the one that's wanted: val v: {} = {{ ... }};", S(name));
     }
+    if (p == ":" && what == "']'") {
+        return S("a part of it is s[a..b]");
+    }
     if (p == ":" && this.before(2) == "(") {
+        if (what == "',' or ')'") {
+            return S("a call's arguments go by their place, without the parameters' names: f(1, 2)");
+        }
         return S(CLOSURE_HELP); // (x: i32) => ...
     }
     if (name == "new" && w != "") {
@@ -292,8 +360,16 @@ attach fn habit_help(this: parser&, what: str) -> std::string? {
     return null;
 }
 
+val ATTRIBUTES_HELP: str = "attributes go in a list in front of a declaration: @attributes([@derive(json)])";
 val NEW_HELP: str = "a literal makes a value (val p: point = { x: 1 };), and a std::box<point> holds one on the heap";
 val CLOSURE_HELP: str = "a closure says what it captures, then its parameters: |a, b| (x: i32) -> i32 { return x + a; }";
+
+// the second * of x ** 2, where a value starts (x **p multiplies by *p)
+attach fn foreign_power(this: parser&) -> compile_error!void {
+    if (this.is("*") && this.glued_at(0) && this.before(1) == "*" && this.is_literal(1)) {
+        return with_help(fails(this.toks.at(this.pos - 1).span.to(this.span()), "Volt has no power operator"), S("it's x * x, or std::math::pow(x, y) for floats"));
+    }
+}
 
 // ---------- statements ----------
 
@@ -309,6 +385,9 @@ attach fn foreign_stmt(this: parser&) -> compile_error!void {
     }
     if (w == "static" && this.is_ident_at(1)) {
         return this.foreign_decl();
+    }
+    if (one_of(w, "struct enum trait namespace use") && this.is_ident_at(1)) {
+        return with_help(fail(sp, fmt("{} is for outside functions", S(w))), S("move it above this one"));
     }
     if (is_keyword(w)) {
         return;
@@ -383,6 +462,12 @@ attach fn foreign_decl(this: parser&) -> compile_error!void {
         }
         if (w == "new") {
             return with_help(fails(sp, "Volt has no 'new'"), S(NEW_HELP));
+        }
+        if (w == "goto") {
+            return with_help(fails(sp, "Volt has no 'goto'"), S("break :name leaves the loop labeled so, however deep in it (:name for (x) in xs { ... }), and defer runs f(); on every way out"));
+        }
+        if (w == "delete") {
+            return with_help(fails(sp, "Volt has no 'delete'"), S("what a value owns is freed when it goes out of scope, at the end of its block"));
         }
         if (one_of(w, "fun func function def proc") && (this.is_at(2, "(") || this.is_at(2, "<"))) {
             return with_help(fail(sp, fmt("a function is declared with fn, not '{}'", S(w))), fmt("fn {}() -> void { ... }", S(name)));
@@ -477,7 +562,10 @@ attach fn foreign_item(this: parser&) -> compile_error {
     }
     val base = this.expected_found("an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val)");
     if (w == "") {
-        return base;
+        match (*this.tok()) {
+            .BUILTIN(b) => { return with_help(base, S(ATTRIBUTES_HELP)); },
+            default => { return base; },
+        }
     }
     var help = "";
     if (one_of(w, "import include require from")) {
@@ -538,9 +626,15 @@ attach fn foreign_generics(this: parser&, what: str) -> compile_error!void {
     }
 }
 
-// a struct's member that isn't `name: type`: a method, or C's `int x;`
-attach fn foreign_field(this: parser&) -> compile_error!void {
+// a struct's member (its '{' is open) that isn't `name: type`: a method, or C's `int x;`
+attach fn foreign_field(this: parser&, open: span) -> compile_error!void {
     val sp = this.span();
+    if (!this.is_at(1, ":")) {
+        val e = this.unclosed(open);
+        if (e) {
+            return copy e;
+        }
+    }
     if (this.is_kw("fn") || (this.is_kw_at(1, "fn") && one_of(ident_of(this.tok()) ?? "", "static attach pub public internal"))) {
         return with_help(fails(sp, "a struct holds only its fields"), S("a method goes outside it: attach fn area(this: rect&) -> f64 { ... }"));
     }

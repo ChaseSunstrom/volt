@@ -203,6 +203,9 @@ fn bad_char(src: str, i: usize, file: u32) -> compile_error {
         if (src[i..src.len].starts_with("#include")) {
             return with_help(e, S("a C header is imported with use { \"stdio.h\" } as c; and its names are c::printf"));
         }
+        if (i + 1 < src.len && src[i + 1] == '[') {
+            return with_help(e, S(ATTRIBUTES_HELP));
+        }
         return with_help(e, S("a comment starts with //"));
     }
     val cp = utf8_at(src, i).cp;

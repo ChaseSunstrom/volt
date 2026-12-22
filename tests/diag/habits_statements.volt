@@ -117,5 +117,61 @@ fn keyword_name() -> void {
     val match = 1;
 }
 
+fn power(x: i32) -> i32 {
+    return x ** 2;
+}
+
+fn power_ok(x: i32, p: i32*) -> i32 {
+    return x **p;
+}
+
+fn before(x: i32) -> void {
+    var n = x;
+    ++n;
+}
+
+fn half() -> f64 {
+    return .5;
+}
+
+fn whole() -> f64 {
+    return 5.;
+}
+
+fn f_string(name: str) -> void {
+    std::println(f"hello {name}");
+}
+
+fn goto_() -> void {
+    goto end;
+}
+
+fn by_name() -> void {
+    add(a: 1, b: 2);
+}
+
+fn nested() -> void {
+    struct inner {
+        x: i32;
+    }
+}
+
+fn else_arm(x: i32) -> void {
+    match (x) {
+        1 => f(),
+        else => g(),
+    }
+}
+
+fn unwrap(x: i32?) -> void {
+    if (x) |v| {
+        g(v);
+    }
+}
+
+fn question() -> void {
+    f()?;
+}
+
 fn main() -> void {
 }

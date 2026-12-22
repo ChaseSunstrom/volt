@@ -293,10 +293,24 @@ attach fn expect(this: parser&, p: str) -> compile_error!span {
     return this.unexpected(what.as_str());
 }
 
+// the error for the bracket `at` when the next declaration comes before the one that closes it: a word
+// that starts one, no further in than the one being read. None otherwise
+attach fn unclosed(this: parser&, at: span) -> compile_error? {
+    val col = this.line_col(this.pos) ?? return null;
+    if (col > this.item_col || this.at_eof() || !this.starts_item()) {
+        return null;
+    }
+    return with_label(fails(at, fmt("this '{}' is never closed", S(this.source_of(at))).as_str()), this.span(), S("the next declaration starts here"));
+}
+
 // after an element of the list that `at` opened: past its ',', or at the `close` that ends it
 attach fn next_elem(this: parser&, at: span, close: str) -> compile_error!void {
     if (this.eat(",") || this.is(close)) {
         return;
+    }
+    val open = this.unclosed(at);
+    if (open) {
+        return copy open;
     }
     val what = fmt("',' or '{}'", S(close));
     if (this.is(";") && close == "}") {
@@ -654,10 +668,10 @@ attach fn item(this: parser&) -> compile_error!item {
         }
         var fields: std::vec<field> = {};
         if (!this.eat(";")) {
-            try this.expect("{");
+            val open = try this.expect("{");
             while (!this.eat("}")) {
                 val fstart = this.span();
-                try this.foreign_field();
+                try this.foreign_field(open);
                 var fattrs: std::vec<expr> = {};
                 match (*this.tok()) {
                     .BUILTIN(s) => {

@@ -140,4 +140,12 @@ error: expected an item (fn, struct, enum, error, trait, type, attach, namespace
     │
     = help: did you mean 'struct'?
 
-error: aborting due to 18 errors
+error: expected an item (fn, struct, enum, error, trait, type, attach, namespace, use, var, val), found '@derive'
+    ┌─ tests/diag/habits_items.volt:114:1
+    │
+114 │ @derive(json)
+    │ ^^^^^^^
+    │
+    = help: attributes go in a list in front of a declaration: @attributes([@derive(json)])
+
+error: aborting due to 19 errors

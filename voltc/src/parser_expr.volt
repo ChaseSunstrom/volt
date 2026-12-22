@@ -400,6 +400,7 @@ attach fn unary(this: parser&) -> compile_error!expr {
     val start = this.span();
     val op = unop_of(punct_of(this.tok()) ?? "");
     if (op) {
+        try this.foreign_power();
         this.bump();
         val outer = try this.enter();
         defer this.leave(outer);
@@ -1028,6 +1029,7 @@ attach fn loop_expr(this: parser&, lab: str?, is_comptime: bool) -> compile_erro
 // `|c| <T: type>(x: T) { }` is generic
 attach fn closure(this: parser&) -> compile_error!expr {
     val start = this.span();
+    val before = this.before(1);
     var caps: std::vec<capture> = {};
     if (!this.eat("||")) {
         val open = try this.expect("|");
@@ -1050,7 +1052,8 @@ attach fn closure(this: parser&) -> compile_error!expr {
         gps = try this.generic_params();
     }
     if (!this.is("(")) {
-        return this.unexpected_help("'('", CLOSURE_HELP);
+        val unwraps = this.is("{") && before == ")"; // if (x) |v| {
+        return this.unexpected_help("'('", if (unwraps) "if (x) { ... } has x's value as x inside, and if (val v = x) { ... } as v" else CLOSURE_HELP);
     }
     var ps: std::vec<param> = {};
     try this.params(&ps);

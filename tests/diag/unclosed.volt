@@ -1,0 +1,22 @@
+// a struct or an enum without its '}' is said where it opens, not at the next declaration
+struct file {
+    handle: i32;
+
+fn after_struct() -> void {
+}
+
+enum color {
+    RED,
+    GREEN
+
+struct after_enum {
+    x: i32;
+}
+
+struct pair { a: i32; b: i32;
+
+public fn after_line() -> void {
+}
+
+fn main() -> void {
+}

@@ -17,10 +17,30 @@ fn call_cast(a: f64) -> void {
 fn undeclared(x: T) -> void {
 }
 
+enum shape {
+    CIRCLE: f64,
+    NONE,
+}
+
+fn bare_variant() -> void {
+    val x: shape = CIRCLE(1.0);
+}
+
+fn length(s: str) -> void {
+    val n = s.length();
+}
+
+fn unwrap(x: i32?) -> void {
+    val n = x.unwrap();
+}
+
 fn main() -> void {
     c_types(1, 2.0);
     prints();
     null_();
     call_cast(1.0);
     undeclared(1);
+    bare_variant();
+    length("a");
+    unwrap(1);
 }

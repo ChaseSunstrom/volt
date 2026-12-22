@@ -28,7 +28,7 @@ error: unknown name 'i32'
 14 │     val b = i32(a);
    │             ^^^
    │
-   = help: it's a type: a cast is x as i32, or @cast<i32>(x)
+   = help: a cast is x as i32, or @cast<i32>(x)
 
 error: unknown type 'T'
    ┌─ tests/diag/habits_names.volt:17:18
@@ -38,4 +38,28 @@ error: unknown type 'T'
    │
    = help: a type parameter is declared in front of the fn or struct: <T: type> fn ...
 
-error: aborting due to 5 errors
+error: unknown name 'CIRCLE'
+   ┌─ tests/diag/habits_names.volt:26:20
+   │
+26 │     val x: shape = CIRCLE(1.0);
+   │                    ^^^^^^
+   │
+   = help: shape::CIRCLE names the variant; where that enum is wanted, .CIRCLE does too
+
+error: str has no method 'length'
+   ┌─ tests/diag/habits_names.volt:30:13
+   │
+30 │     val n = s.length();
+   │             ^^^^^^^^^^
+   │
+   = help: how many it holds is a field: x.len
+
+error: i32? has no method 'unwrap'
+   ┌─ tests/diag/habits_names.volt:34:13
+   │
+34 │     val n = x.unwrap();
+   │             ^^^^^^^^^^
+   │
+   = help: it may be null: if (x) { ... } has its value inside, and x ?? y is y for null
+
+error: aborting due to 8 errors

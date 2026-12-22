@@ -110,3 +110,10 @@ sturct typo {
 
 fn ok18() -> void {
 }
+
+@derive(json)
+struct tagged {
+}
+
+fn ok19() -> void {
+}

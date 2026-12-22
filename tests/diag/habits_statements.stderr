@@ -201,4 +201,92 @@ error: expected a name, found 'match'
     │
     = help: 'match' is a keyword, so it can't be a name
 
-error: aborting due to 26 errors
+error: Volt has no power operator
+    ┌─ tests/diag/habits_statements.volt:121:14
+    │
+121 │     return x ** 2;
+    │              ^^
+    │
+    = help: it's x * x, or std::math::pow(x, y) for floats
+
+error: expected an expression, found '++'
+    ┌─ tests/diag/habits_statements.volt:130:5
+    │
+130 │     ++n;
+    │     ^^
+    │
+    = help: it goes after, as a statement of its own: n++;
+
+error: expected an expression, found '.'
+    ┌─ tests/diag/habits_statements.volt:134:12
+    │
+134 │     return .5;
+    │            ^
+    │
+    = help: a number has a digit before its '.': 0.5
+
+error: expected ';', found '.'
+    ┌─ tests/diag/habits_statements.volt:138:13
+    │
+138 │     return 5.;
+    │             ^
+    │
+    = help: a number has a digit after its '.': 5.0
+
+error: expected ',' or ')', found string
+    ┌─ tests/diag/habits_statements.volt:142:19
+    │
+142 │     std::println(f"hello {name}");
+    │                   ^^^^^^^^^^^^^^
+    │
+    = help: a string has no letter in front: std::println("{} {}", a, b) fills in the {}, and std::fmt::format("{} {}", a, b) makes a string of it
+
+error: Volt has no 'goto'
+    ┌─ tests/diag/habits_statements.volt:146:5
+    │
+146 │     goto end;
+    │     ^^^^
+    │
+    = help: break :name leaves the loop labeled so, however deep in it (:name for (x) in xs { ... }), and defer runs f(); on every way out
+
+error: expected ',' or ')', found ':'
+    ┌─ tests/diag/habits_statements.volt:150:10
+    │
+150 │     add(a: 1, b: 2);
+    │          ^
+    │
+    = help: a call's arguments go by their place, without the parameters' names: f(1, 2)
+
+error: struct is for outside functions
+    ┌─ tests/diag/habits_statements.volt:154:5
+    │
+154 │     struct inner {
+    │     ^^^^^^
+    │
+    = help: move it above this one
+
+error: expected a name, found 'else'
+    ┌─ tests/diag/habits_statements.volt:162:9
+    │
+162 │         else => g(),
+    │         ^^^^
+    │
+    = help: the arm for everything else is default => ...
+
+error: expected '(', found '{'
+    ┌─ tests/diag/habits_statements.volt:167:16
+    │
+167 │     if (x) |v| {
+    │                ^
+    │
+    = help: if (x) { ... } has x's value as x inside, and if (val v = x) { ... } as v
+
+error: expected ';', found '?'
+    ┌─ tests/diag/habits_statements.volt:173:8
+    │
+173 │     f()?;
+    │        ^
+    │
+    = help: try f() passes an error up, and x ?? y is y when x is null (or when it's an error)
+
+error: aborting due to 37 errors
