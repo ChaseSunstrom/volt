@@ -3747,12 +3747,10 @@ fn cpp_cache_emptied() {
     let start = std::time::Instant::now();
     ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
     let whole = start.elapsed();
-    // (and, the last time, a file in its place clang can't read: the headers themselves are read)
-    for (part, unreadable) in [(3, false), (5, false), (7, false), (5, true)] {
-        let run = check().spawn().unwrap();
-        std::thread::sleep(whole * part / 10);
+    let empty = |unreadable: bool| {
         for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
-            let f = f.unwrap().path();
+            let Ok(f) = f else { continue };
+            let f = f.path();
             if f.extension().is_some_and(|x| x == "pch") {
                 let _ = std::fs::remove_file(&f); // (Windows keeps one that's open)
                 if unreadable {
@@ -3760,7 +3758,27 @@ fn cpp_cache_emptied() {
                 }
             }
         }
+    };
+    // (and, the last time, a file in its place clang can't read: the headers themselves are read)
+    for (part, unreadable) in [(3, false), (5, false), (7, false), (5, true)] {
+        let run = check().spawn().unwrap();
+        std::thread::sleep(whole * part / 10);
+        empty(unreadable);
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
+    }
+    // and at each parse that reads them: lost once (made again), or from then on not a file clang can
+    // read (the headers are read as text)
+    for on in ["", "+"] {
+        for k in 1.. {
+            let out = Command::new(&e.voltc).args(["run", "cpp_cache_lost.volt", "--std"]).arg(Path::new(ROOT).join("std"))
+                .current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", &cache).env("VOLT_TEST_LOSE_PCH", format!("{k}{on}")).output().unwrap();
+            let lost = String::from_utf8_lossy(&out.stderr).contains("precompiled headers lost before parse");
+            assert_eq!(ok(out, &format!("voltc run cpp_cache_lost.volt, the headers lost at parse {k}{on}")), "1 2.5\n1 2.5\n", "{k}{on}");
+            if !lost {
+                assert!(k > 3, "only {k} parses read the precompiled headers");
+                break;
+            }
+        }
     }
 }
 
