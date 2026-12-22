@@ -206,6 +206,13 @@ handles. The Python bindings use `ctypes` and load the shared library; `--lang p
 type stubs, for editors and type checkers such as mypy. The comment above an export fn is its doc
 comment in the C#, Java, Go, Dart, Swift, Kotlin and TypeScript bindings and in the stubs.
 
+A name the language can't have gets a `_` after it: a keyword (a member `new` is `new_` in C++), or
+what the bindings have there already (a method `close`). In C and C++ so does a macro of the standard
+headers, on whichever system has it: an enum's `HUGE` is `HUGE_` in C++, since macOS's `<math.h>`
+defines `HUGE`, and a field `errno` is `errno_`. A function named like a macro that takes arguments
+(`major`, `assert`) is `major_` in C++; C keeps the name, called as `(major)(x)` where the macro is
+defined.
+
 ### Generic functions
 
 A generic export fn exports the instances it names, one `@instance` per instance with a type per
