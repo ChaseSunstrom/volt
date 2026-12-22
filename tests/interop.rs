@@ -3747,13 +3747,17 @@ fn cpp_cache_emptied() {
     let start = std::time::Instant::now();
     ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
     let whole = start.elapsed();
-    for part in [3, 5, 7] {
+    // (and, the last time, a file in its place clang can't read: the headers themselves are read)
+    for (part, unreadable) in [(3, false), (5, false), (7, false), (5, true)] {
         let run = check().spawn().unwrap();
         std::thread::sleep(whole * part / 10);
         for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
             let f = f.unwrap().path();
             if f.extension().is_some_and(|x| x == "pch") {
-                let _ = std::fs::remove_file(f); // (Windows keeps one that's open)
+                let _ = std::fs::remove_file(&f); // (Windows keeps one that's open)
+                if unreadable {
+                    let _ = std::fs::write(&f, "");
+                }
             }
         }
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));

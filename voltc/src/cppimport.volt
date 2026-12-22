@@ -27,6 +27,7 @@ use std::fmt;
 
 // what clang says of an imported class (see probe)
 struct cpp_traits {
+    unread: bool = false;       // clang couldn't say what it can do
     trivial: bool = false;      // trivially copyable: Volt holds it by value, else by handle
     destructible: bool = false; // its destructor can be called from outside, so Volt can own one
     copyable: bool = false;     // it can be made from a const& (it isn't abstract, its copy constructor is public)
@@ -1615,6 +1616,7 @@ attach fn inst_traits(this: cpp_gen&, cpp: str) -> cpp_traits {
         // clang couldn't say: destructible (a wrong guess fails loudly in the wrappers, while
         // "not destructible" would leak each object quietly)
         tr.destructible = true;
+        tr.unread = true;
         return tr;
     }
     for (ns&) in children(this.inst_tu.root()).items() {
@@ -3863,6 +3865,9 @@ attach fn cpp_can_default(this: checker&, sid: u32, span: span) -> compile_error
     val g = &this.cpp_ctxs.at(k).gen;
     g.ensure_traits(q);
     val tr = g.traits.get(q) ?? return;
+    if (tr->unread) {
+        return fail(span, fmt("clang couldn't read the headers to work out what C++'s {} can do", replace_all(q, " >", ">")));
+    }
     if (!tr->defaults || !tr->destructible) {
         return fail(span, fmt("C++'s {} can't be made from nothing: make one with T::new(...)", replace_all(q, " >", ">")));
     }
@@ -9035,7 +9040,7 @@ attach fn probe_head(this: cpp_gen&) -> void {
         }
         // (an empty probe: is it one clang takes?)
         val main = "volt_cpp_inst.cpp";
-        var tu = clang_parse_opts(main, "", &with, 0);
+        var tu = clang_parse_once(main, "", &with, 0, null);
         if (tu.tu != null && tu.first_error() == null) {
             this.inst_tu = move tu;
             this.inst_src = {};
