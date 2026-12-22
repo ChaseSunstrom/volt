@@ -121,12 +121,11 @@ fn release_voltc_works() {
         }
     }
     let clang = Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success());
-    let mut bad = Vec::new();
-    for (file, backend, release) in &runs {
+    let bad: Vec<String> = common::each(&runs, |(file, backend, release)| {
         let text = std::fs::read_to_string(file).unwrap();
         let want: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// expect: ")).map(|l| l.trim_end()).collect();
         if want.is_empty() || !common::os_ok(&text) {
-            continue;
+            return None;
         }
         let flags: Vec<&str> = text.lines().find_map(|l| l.strip_prefix("// flags:")).map(|f| f.split_whitespace().collect()).unwrap_or_default();
         // a miscompile can loop forever (std_math did): run_for ends the run and the program it started
@@ -142,11 +141,14 @@ fn release_voltc_works() {
         }
         let o = common::run_for(cmd.current_dir(root), 300);
         let out = String::from_utf8_lossy(&o.stdout);
-        if out.lines().map(|l| l.trim_end()).collect::<Vec<_>>() != want {
+        (out.lines().map(|l| l.trim_end()).collect::<Vec<_>>() != want).then(|| {
             let how = if *release { " --release" } else { "" };
-            bad.push(format!("{} ({backend}{how}):\n{out}{}", file.display(), String::from_utf8_lossy(&o.stderr)));
-        }
-    }
+            format!("{} ({backend}{how}):\n{out}{}", file.display(), String::from_utf8_lossy(&o.stderr))
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     assert!(bad.is_empty(), "the release voltc built by itself differs on:\n{}", bad.join("\n"));
     hot_profiles(&second, &tmp);
     bare_metal(&second, &std_dir);

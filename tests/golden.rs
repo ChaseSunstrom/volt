@@ -26,21 +26,15 @@ fn files(dir: &str) -> Vec<std::path::PathBuf> {
 #[test]
 fn golden() {
     let bin = common::voltc();
-    let mut failures = Vec::new();
-    let mut count = 0;
     // programs: run, then compare stdout and the exit code
-    for f in files("tests/run").into_iter().chain(files("examples")) {
-        let src = std::fs::read_to_string(&f).unwrap();
-        if !common::os_ok(&src) {
-            continue;
-        }
-        count += 1;
+    let run = |f: &std::path::PathBuf| -> Option<String> {
+        let src = std::fs::read_to_string(f).unwrap();
         let want = directives(&src, "expect").join("\n");
         // `// exit: 132|133`: any of them (a trap is SIGILL on x86-64, SIGTRAP on arm64)
         let want_codes: Vec<i32> = directives(&src, "exit").first().map(|s| s.split('|').map(|c| c.trim().parse().unwrap()).collect()).unwrap_or(vec![0]);
         let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
         // a program that hangs (a release build reading out of bounds can) fails instead of stopping the run
-        let out = common::run_for(Command::new(&bin).arg("run").arg(&f).args(&flags), 120);
+        let out = common::run_for(Command::new(&bin).arg("run").arg(f).args(&flags), 120);
         let got = String::from_utf8_lossy(&out.stdout);
         let code = if out.timed_out { 124 } else { out.code.unwrap_or(-1) };
         // Windows ends a crashed program with an NTSTATUS: the code a signal gives elsewhere
@@ -54,28 +48,29 @@ fn golden() {
         let err = String::from_utf8_lossy(&out.stderr);
         let err_missing = directives(&src, "expect-stderr").iter().any(|w| !err.contains(w.as_str()))
             || directives(&src, "reject-stderr").iter().any(|w| err.contains(w.as_str()));
-        if got.trim_end() != want.trim_end() || !want_codes.contains(&code) || err_missing {
-            failures.push(format!(
+        (got.trim_end() != want.trim_end() || !want_codes.contains(&code) || err_missing).then(|| {
+            format!(
                 "{}: exit {code} (want {want_codes:?})\n--- want\n{want}\n--- got\n{got}\n--- stderr\n{}",
                 f.display(),
                 String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-    }
+            )
+        })
+    };
     // programs that must not check: every `// error:` text must be in stderr
-    for f in files("tests/fail") {
-        count += 1;
-        let src = std::fs::read_to_string(&f).unwrap();
+    let refuse = |f: &std::path::PathBuf| -> Option<String> {
+        let src = std::fs::read_to_string(f).unwrap();
         let flags: Vec<String> = directives(&src, "flags").iter().flat_map(|l| l.split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
-        let out = Command::new(&bin).arg("check").arg(&f).args(&flags).output().unwrap();
+        let out = Command::new(&bin).arg("check").arg(f).args(&flags).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         let wants = directives(&src, "error");
         // (and no `// reject-stderr: ` text)
         let rejected = directives(&src, "reject-stderr").iter().any(|w| stderr.contains(w.as_str()));
-        if out.status.success() || wants.is_empty() || wants.iter().any(|w| !stderr.contains(w.as_str())) || rejected {
-            failures.push(format!("{}: want errors {wants:?}\n--- stderr\n{stderr}", f.display()));
-        }
-    }
+        (out.status.success() || wants.is_empty() || wants.iter().any(|w| !stderr.contains(w.as_str())) || rejected).then(|| format!("{}: want errors {wants:?}\n--- stderr\n{stderr}", f.display()))
+    };
+    let programs: Vec<_> = files("tests/run").into_iter().chain(files("examples")).filter(|f| common::os_ok(&std::fs::read_to_string(f).unwrap())).collect();
+    let refused = files("tests/fail");
+    let count = programs.len() + refused.len();
+    let failures: Vec<String> = common::each(&programs, run).into_iter().chain(common::each(&refused, refuse)).flatten().collect();
     assert!(failures.is_empty(), "{} of {count} golden tests failed:\n\n{}", failures.len(), failures.join("\n\n"));
 }
 
