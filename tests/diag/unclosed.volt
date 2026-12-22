@@ -26,5 +26,13 @@ fn block() -> void {
 <T: type> fn after_block(x: T) -> void {
 }
 
+fn other_block() -> void {
+    loop {
+        return;
+    }
+
+async fn after_other() -> void {
+}
+
 fn main() -> void {
 }

@@ -34,4 +34,13 @@ error: this '{' is never closed
 26 │ <T: type> fn after_block(x: T) -> void {
    │ - the next item starts here
 
-error: aborting due to 4 errors
+error: this '{' is never closed
+   ┌─ tests/diag/unclosed.volt:29:26
+   │
+29 │ fn other_block() -> void {
+   │                          ^
+   ·
+34 │ async fn after_other() -> void {
+   │ ----- the next item starts here
+
+error: aborting due to 5 errors
