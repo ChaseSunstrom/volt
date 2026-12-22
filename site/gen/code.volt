@@ -23,7 +23,6 @@ struct carry {
     comment: bool = false;
     triple: bool = false;      // a """ string
     raw_triple: bool = false;  // an r""" string
-    quoted: bool = false;      // a "..." string left open
     continued: bool = false;   // sh: the line before ended in \
 }
 
@@ -237,9 +236,41 @@ val MODIFIERS: str[7] = { "public", "internal", "static", "extern", "export", "c
 val OTHER_KW: str[5] = { "use", "as", "attach", "move", "copy" };
 val CONSTS: str[3] = { "true", "false", "null" };
 
-// (?!prim\b): not a primitive type's name at l[p]
-fn not_prim(l: str, p: usize) -> bool {
-    return word_in(l, p, PRIMS[0..22]) == null;
+// where a type is written, a name of the program's at l[p]: not a primitive's, nor fn(..), extern "C" fn
+// or error
+fn type_name(l: str, p: usize) -> bool {
+    val others: str[3] = { "fn", "extern", "error" };
+    return word_in(l, p, PRIMS[0..22]) == null && word_in(l, p, others[..]) == null && int_end(l, p) == null;
+}
+
+// an integer type of any width from 1 to 128 bits (u3, i24) at l[p]: its end
+fn int_end(l: str, p: usize) -> usize? {
+    val e = ident_at(l, p) ?? return null;
+    if ((l[p] != 'i' && l[p] != 'u') || e < p + 2 || e > p + 4 || l[p + 1] == '0') {
+        return null;
+    }
+    var bits: usize = 0;
+    for (i) in p + 1..e {
+        if (!digit(l[i])) {
+            return null;
+        }
+        bits = bits * 10 + @cast<usize>(l[i] - '0');
+    }
+    if (bits > 128) {
+        return null;
+    }
+    return e;
+}
+
+// is l[p] where a type is written: after ": ", "-> ", "<", "as " or "fn("? (a variable can be called i1)
+fn type_place(l: str, p: usize) -> bool {
+    val before: str[5] = { ": ", "-> ", "<", " as ", "fn(" };
+    for (b) in before {
+        if (l[0..p].ends_with(b)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn volt_line(l: str, c: carry&, colors: std::vec<u8>&) -> void {
@@ -262,16 +293,6 @@ fn volt_line(l: str, c: carry&, colors: std::vec<u8>&) -> void {
             p = end;
             c.triple = false;
             c.raw_triple = false;
-        } else {
-            paint(colors, 0, l.len, STR);
-            return;
-        }
-    } else if (c.quoted) {
-        val end = quote_end(l, 0);
-        if (end) {
-            paint(colors, 0, end, STR);
-            p = end;
-            c.quoted = false;
         } else {
             paint(colors, 0, l.len, STR);
             return;
@@ -349,19 +370,14 @@ fn volt_at(l: str, p: usize, c: carry&, colors: std::vec<u8>&) -> usize {
     }
     if (raw && rest.starts_with("r\"")) {
         val end = l[p + 2..l.len].find("\"");
-        val e = p + 2 + (end ?? (l.len - p - 2)) + 1;
+        val e = if (end) p + 2 + end + 1 else l.len; // (one left open ends with its line)
         paint(colors, p, e, STR);
         return e;
     }
     if (ch == '"') {
-        val end = quote_end(l, p + 1);
-        if (end) {
-            paint(colors, p, end, STR);
-            return end;
-        }
-        paint(colors, p, l.len, STR);
-        c.quoted = true;
-        return l.len;
+        val end = quote_end(l, p + 1) ?? l.len; // (one left open ends with its line)
+        paint(colors, p, end, STR);
+        return end;
     }
     // chars: 'x' or an escape
     if (ch == '\'') {
@@ -386,7 +402,7 @@ fn volt_at(l: str, p: usize, c: carry&, colors: std::vec<u8>&) -> usize {
     // -> T (a type after the arrow, unless it's a primitive)
     if (rest.starts_with("->")) {
         val s = skip_spaces(l, p + 2);
-        if (not_prim(l, s)) {
+        if (type_name(l, s)) {
             val e = path_at(l, s);
             if (e) {
                 paint(colors, p, p + 2, KW);
@@ -464,7 +480,7 @@ fn volt_word(l: str, p: usize, colors: std::vec<u8>&) -> usize? {
                 val colon = skip_spaces(l, n);
                 if (colon < l.len && l[colon] == ':' && !(colon + 1 < l.len && l[colon + 1] == ':')) {
                     val s = skip_spaces(l, colon + 1);
-                    if (not_prim(l, s)) {
+                    if (type_name(l, s)) {
                         val t = path_at(l, s);
                         if (t) {
                             paint(colors, p, e, KW);
@@ -479,25 +495,27 @@ fn volt_word(l: str, p: usize, colors: std::vec<u8>&) -> usize? {
         if (w == "attach" && (ident_at(l, after) == null || l[after..(ident_at(l, after) ?? after)] != "fn")) {
             var q = after;
             var trait_end: usize? = null;
+            var args_end: usize? = null;
             val tp = path_at(l, q);
             if (tp) {
                 trait_end = tp;
                 q = skip_spaces(l, tp);
                 if (q < l.len && l[q] == '<') {
-                    val gt = l[q..l.len].find(">");
-                    if (gt) {
-                        q = skip_spaces(l, q + gt + 1);
-                    }
+                    args_end = angles_end(l, q);
+                    q = skip_spaces(l, args_end ?? q);
                 }
             }
             if (l[q..l.len].starts_with("->")) {
                 val s = skip_spaces(l, q + 2);
-                if (not_prim(l, s)) {
+                if (type_name(l, s)) {
                     val t = path_at(l, s);
                     if (t) {
                         paint(colors, p, e, KW);
                         if (trait_end) {
                             paint(colors, after, trait_end, TY);
+                            if (args_end) {
+                                generic_parts(l, skip_spaces(l, trait_end), args_end, false, colors);
+                            }
                         }
                         paint(colors, q, q + 2, KW);
                         paint(colors, s, t, TY);
@@ -529,14 +547,14 @@ fn volt_word(l: str, p: usize, colors: std::vec<u8>&) -> usize? {
         return e;
     }
     // keywords, types, constants
-    if (word_in(l, p, CONTROL) != null || w == "fn" || word_in(l, p, STORAGE) != null || word_in(l, p, MODIFIERS) != null || word_in(l, p, OTHER_KW) != null) {
+    if (keyword(l, p)) {
         paint(colors, p, e, KW);
         return e;
     }
     if (w == "this") {
         return e;
     }
-    if (word_in(l, p, PRIMS[0..22]) != null) {
+    if (word_in(l, p, PRIMS[0..22]) != null || (int_end(l, p) != null && type_place(l, p))) {
         paint(colors, p, e, TY);
         return e;
     }
@@ -559,6 +577,11 @@ fn volt_word(l: str, p: usize, colors: std::vec<u8>&) -> usize? {
     }
     // a::b: the path's names are plain
     return e;
+}
+
+fn keyword(l: str, p: usize) -> bool {
+    val function: str[1] = { "fn" };
+    return word_in(l, p, CONTROL) != null || word_in(l, p, function[..]) != null || word_in(l, p, STORAGE) != null || word_in(l, p, MODIFIERS) != null || word_in(l, p, OTHER_KW) != null;
 }
 
 // [A-Z][A-Z0-9_]+
@@ -598,34 +621,43 @@ fn generic_args_end(l: str, p: usize) -> usize? {
     return null;
 }
 
-// does the line, from its < at p, hold only template parameters: [^<>]* with nested <..> and a
-// closing > at the end
+// does the line, from its < at p, hold only template parameters, up to a > at its end
 fn generic_line(l: str, p: usize) -> bool {
+    val end = angles_end(l, p) ?? return false;
+    return l[end..l.len].trim().len == 0;
+}
+
+// where the > that closes the < at l[p] ends (a -> isn't one)
+fn angles_end(l: str, p: usize) -> usize? {
     var depth = 0;
     for (i) in p..l.len {
         if (l[i] == '<') {
             depth += 1;
-            if (depth > 2) {
-                return false;
-            }
-        } else if (l[i] == '>') {
+        } else if (l[i] == '>' && l[i - 1] != '-') {
             depth -= 1;
             if (depth == 0) {
-                return l[i + 1..l.len].trim().len == 0;
+                return i + 1;
             }
         }
     }
-    return false;
+    return null;
 }
 
-// a template parameter line: names before : are types, then types, numbers, strings and paths
+// a template parameter line: its < and > are plain, as brackets are
 fn generic_params(l: str, p: usize, colors: std::vec<u8>&) -> usize {
     val close = l.rfind(">") ?? (l.len - 1);
-    var i = p + 1;
-    while (i < close) {
+    generic_parts(l, p + 1, close, true, colors);
+    return l.len;
+}
+
+// what's between a template's < and >: types, keywords, numbers, strings and operators; params: a name
+// before a : is a parameter's (T: type, Args: type...)
+fn generic_parts(l: str, from: usize, to: usize, params: bool, colors: std::vec<u8>&) -> void {
+    var i = from;
+    while (i < to) {
         val ch = l[i];
         if (ch == '"') {
-            val end = quote_end(l, i + 1) ?? close;
+            val end = quote_end(l[0..to], i + 1) ?? to;
             paint(colors, i, end, STR);
             i = end;
             continue;
@@ -638,12 +670,18 @@ fn generic_params(l: str, p: usize, colors: std::vec<u8>&) -> usize {
         }
         if (ident_start(ch) && boundary(l, i)) {
             val e = ident_at(l, i) ?? (i + 1);
-            // NAME... :  or NAME :
+            if (keyword(l, i)) {
+                paint(colors, i, e, KW);
+                i = e;
+                continue;
+            }
+            // NAME... :  or NAME : (not NAME::)
             var after = e;
             if (l[after..l.len].starts_with("...")) {
                 after += 3;
             }
-            if (l[skip_spaces(l, after)..l.len].starts_with(":")) {
+            val colon = l[skip_spaces(l, after)..l.len];
+            if (params && colon.starts_with(":") && !colon.starts_with("::")) {
                 paint(colors, i, e, TY);
                 paint(colors, e, after, KW);
                 i = after;
@@ -654,9 +692,10 @@ fn generic_params(l: str, p: usize, colors: std::vec<u8>&) -> usize {
             i = pe;
             continue;
         }
-        i += 1;
+        val op = operator_len(l[i..to]);
+        paint(colors, i, i + op, KW);
+        i += if (op > 0) op else 1;
     }
-    return l.len;
 }
 
 // a number at l[p]: hex, binary, octal, float, integer; where it ends (\b after it)
