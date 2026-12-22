@@ -11,7 +11,7 @@ then uses that compiler to build `voltc`, the real one, which is written in Volt
 
 You need three things, and the section for your system says how to get them:
 
-- **Rust**, a recent stable one (1.85 or newer), from [rustup](https://rustup.rs) or your system's
+- **Rust**, a recent stable one (1.89 or newer), from [rustup](https://rustup.rs) or your system's
   packages.
 - **A C compiler**: `cc`, or the one `$CC` names (`gcc`, `clang`, even `ccache gcc`).
 - **LLVM 23 and libclang**, with their C headers. voltc links libLLVM for its LLVM backend and
