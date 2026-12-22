@@ -1005,6 +1005,15 @@ attach fn generic_args(this: parser&) -> compile_error!std::vec<garg> {
 
 // a type, if one parses cleanly up to `,`/closer
 attach fn type_garg(this: parser&, closer: str) -> garg? {
+    // !x and (!x) in a builtin's arguments are values: !T, whose errors a fn's body tells, is only
+    // ever a fn's result
+    var n: usize = 0;
+    while (this.is_at(n, "(")) {
+        n += 1;
+    }
+    if (closer == ")" && this.is_at(n, "!")) {
+        return null;
+    }
     val t = this.parse_type() catch |e| {
         return null;
     };

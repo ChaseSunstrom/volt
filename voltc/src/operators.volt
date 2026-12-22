@@ -9,6 +9,9 @@ use std::mem;
 attach fn unary(this: checker&, op: unop, x: expr&, want: u32?, span: span) -> compile_error!tval {
     match (op) {
         .NEG => {
+            if (is_i128_min(x)) {
+                return this.int_lit(@cast<i128>(@cast<u128>(1) << 127), want);
+            }
             val v = this.c_enum_view(try this.expr(x, want));
             if (v.lit) {
                 match (v.lit) {

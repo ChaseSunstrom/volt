@@ -485,6 +485,7 @@ struct checker {
     line_starts: std::vec<std::vec<u32>> = {}; // each file's line start offsets, found on first use (line_col)
     reflect_spans: std::vec<span> = {};         // the @field(v, name) calls: reflection sees every field (field_visible)
     canon_names: bool = false;                  // ty_name spells instances' canonical names (type_id)
+    defaults: std::vec<(u32, usize)> = {};     // the left-out arguments being filled in: which fn's, which parameter
     default_at: span? = null;                   // the call whose left-out arguments take their defaults: @location() there is its place
     llvm_cant_lower: bool = false;              // the LLVM backend met something only C can do (lgen's err)
     opts: opts;
@@ -1275,6 +1276,19 @@ attach fn ns_member(this: checker&, n: u32, name: str, prefix: bool) -> found? {
     return null;
 }
 
+// what the first n names of a `use` path stand for: it starts at the outermost namespace, whatever
+// others are in use (so no cycles)
+attach fn use_target(this: checker&, u: path&, n: usize) -> found? {
+    var target: found = found::NS(0);
+    for (k) in 0..n {
+        match (target) {
+            .NS(m) => { target = this.ns_member(m, u.segs.at(k).name, true) ?? return null; },
+            default => { return null; },
+        }
+    }
+    return target;
+}
+
 // `a::name` through `use a::...::x;` in scope: a member of x (x a namespace), or x itself.
 // Functions from several imports merge into one overload set.
 attach fn via_uses(this: checker&, ns: u32, first: str, name: str) -> found? {
@@ -1288,20 +1302,7 @@ attach fn via_uses(this: checker&, ns: u32, first: str, name: str) -> found? {
             if (u.segs.at(0).name != first) {
                 continue;
             }
-            // use paths are absolute and resolved without this fallback (no cycles)
-            var target: found? = found::NS(0);
-            for (seg&) in u.segs.items() {
-                var next: found? = null;
-                match (target ?? found::DECLS(0)) {
-                    .NS(m) => {
-                        if (target) {
-                            next = this.ns_member(m, seg.name, true);
-                        }
-                    },
-                    default => {},
-                }
-                target = next;
-            }
+            val target = this.use_target(u, u.segs.len);
             if (target) {
                 match (target) {
                     .NS(m) => {

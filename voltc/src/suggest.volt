@@ -138,17 +138,7 @@ attach fn path_candidates(this: checker&, ns: u32, p: path&, locals: bool) -> st
                 if (u.segs.at(0).name != p.segs.at(0).name) {
                     continue;
                 }
-                var target: found? = found::NS(0);
-                for (seg&) in u.segs.items() {
-                    var next: found? = null;
-                    if (target) {
-                        match (target) {
-                            .NS(m) => { next = this.ns_member(m, seg.name, true); },
-                            default => {},
-                        }
-                    }
-                    target = next;
-                }
+                val target = this.use_target(u, u.segs.len);
                 if (target) {
                     match (target) {
                         .NS(m) => { this.ns_names(m, &out); },

@@ -1994,10 +1994,17 @@ attach fn emit_call(this: checker&, made: u32, a: adj, rv: tval?, pre: std::vec<
             continue;
         }
         val d = p.fallback ?? return fail(span, fmt("missing argument '{}'", S(p.name)));
+        for (f) in this.defaults.items() {
+            if (f.0 == inst && f.1 == j) {
+                return fail(span, fmt("the default of '{}' is a call that leaves it out again, without end", S(p.name)));
+            }
+        }
         // (@location() in a default is the call's place)
         val was = this.default_at;
         this.default_at = span;
+        put(&this.defaults, (inst, j));
         val v = this.in_env_expr_as(fenv, d, p.ty);
+        this.defaults.pop();
         this.default_at = was;
         put(&vals, try v);
     }

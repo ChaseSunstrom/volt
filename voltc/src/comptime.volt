@@ -884,6 +884,7 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
             if (want != null && this.t.is_float(want ?? 0)) {
                 t = want ?? VOID;
             }
+            this.float_range(v, q, want, span);
             return ct_float(v, t, q);
         },
         .STR(s) => { return cval::STR(copy s); },
@@ -897,6 +898,13 @@ attach fn ct_expr(this: checker&, e: expr&, want: u32?) -> compile_error!cval {
             return cval::VARIANT(t, n, null);
         },
         .UNARY(op, x) => {
+            if (op == unop::NEG && is_i128_min(x)) {
+                var t = VOID;
+                if (want != null && this.t.int_of(want ?? 0) != null) {
+                    t = want ?? VOID;
+                }
+                return cval::INT(@cast<i128>(@cast<u128>(1) << 127), t);
+            }
             var v = try this.ct_expr(x, want);
             this.c_enum_ct(&v); // a C enum's value is its number to operators
             match (v) {

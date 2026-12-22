@@ -140,6 +140,72 @@ attach fn check_decl(this: checker&, d: u32) -> compile_error!void {
     }
 }
 
+// a `use` that names nothing
+attach fn check_uses(this: checker&) -> void {
+    for (n) in 0..this.nss.len {
+        for (up&) in this.ns(@cast<u32>(n)).uses.items() {
+            val u = *up;
+            for (k) in 1..=u.segs.len {
+                if (this.use_target(u, k) != null) {
+                    continue;
+                }
+                var known: std::vec<str> = {};
+                match (this.use_target(u, k - 1) ?? found::DECLS(0)) {
+                    .NS(m) => { this.ns_names(m, &known); },
+                    default => {},
+                }
+                var whole: std::string = {};
+                for (j) in 0..k {
+                    if (j > 0) {
+                        whole.append("::");
+                    }
+                    whole.append(u.segs.at(j).name);
+                }
+                var e = fail(u.span, fmt("there's no {} to use", move whole));
+                val near = closest(u.segs.at(k - 1).name, &known);
+                if (near) {
+                    e = with_help(move e, fmt("did you mean '{}'?", S(near)));
+                }
+                put(&this.errors, err_diag(&e));
+                break;
+            }
+        }
+    }
+}
+
+// fn d again, in the same namespace with the same parameters and result: no call could pick one. (A
+// trait's fns and a block's aren't looked at: two traits may each give a type a fn of one name)
+attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
+    val f = this.fn_decl_of(d) ?? return;
+    if (this.dl(d).parent != null) {
+        return;
+    }
+    var same: std::vec<u32> = {};
+    if (f.is_attach) {
+        same = this.named(&this.attached, f.name);
+    } else {
+        same = this.named(&this.ns(this.dl(d).ns).names, f.name);
+    }
+    for (o) in same.items() {
+        if (o >= d || this.dl(o).ns != this.dl(d).ns || this.dl(o).parent != null) {
+            continue;
+        }
+        val g = this.fn_decl_of(o) ?? continue;
+        if (g.body == null || g.spec != null || g.is_comptime || g.is_export || g.params.len != f.params.len || this.fn_generics(o).len > 0) {
+            continue;
+        }
+        val j = this.fn_inst(o, {}, this.item_of(o).span) catch |e| { continue; }; // (said already)
+        var eq = this.fi(i).ret == this.fi(j).ret;
+        for (k) in 0..this.fi(i).params.len {
+            eq = eq && k < this.fi(j).params.len && this.fi(i).params.at(k).ty == this.fi(j).params.at(k).ty;
+        }
+        if (eq) {
+            val e = fail(this.name_span(this.item_of(d).span, f.name), fmt("'{}' is already here with the same parameters and result", S(f.name)));
+            return with_label(e, this.name_span(this.item_of(o).span, f.name), S("the first is here"));
+        }
+    }
+}
+
 // check the whole program from its roots (main, and every non-generic fn) into this.ir
 attach fn program(this: checker&) -> compile_error!void {
     val lib = this.opts.lib;
@@ -216,8 +282,14 @@ attach fn program(this: checker&) -> compile_error!void {
                 continue;
             };
             this.use_fn(i);
+            if (f.body != null && !f.is_export) {
+                this.check_twice(d, i) catch |e| {
+                    put(&this.errors, err_diag(&e));
+                };
+            }
         }
     }
+    this.check_uses();
     // a library defines every global of its package: a template that a program instantiates may
     // use one the library's own code never does
     if (lib != null) {

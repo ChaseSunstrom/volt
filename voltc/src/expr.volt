@@ -211,6 +211,61 @@ fn past_i128_lit(e: expr&) -> bool {
     }
 }
 
+// is e the literal 170141183460469231731687303715884105728? Negated it's i128's minimum, which has
+// no other spelling, though without the - it's one past the maximum
+fn is_i128_min(e: expr&) -> bool {
+    match (e.kind) {
+        .INT(v) => { return v == @cast<u128>(1) << 127; },
+        default => { return false; },
+    }
+}
+
+// is e made of number literals only (1.5, -2, 0.1 * 3)?
+fn only_literals(e: expr&) -> bool {
+    match (e.kind) {
+        .INT(v) => { return true; },
+        .FLOAT(v, q) => { return true; },
+        .UNARY(op, x) => { return only_literals(x); },
+        .BINARY(op, a, b) => { return only_literals(a) && only_literals(b); },
+        default => { return false; },
+    }
+}
+
+// warns of a float literal past the maximum of the wanted type (null: f64), which reads as infinity
+attach fn float_range(this: checker&, v: f64, q: u128, want: u32?, span: span) -> void {
+    var t = F64;
+    if (want != null && this.t.is_float(want ?? 0)) {
+        t = want ?? F64;
+    }
+    var most = 1.7976931348623157e308;
+    var text = "1.7976931348623157e308";
+    if (t == F32) {
+        most = 3.4028235677973362e38; // (halfway to the next: what's below it rounds to the maximum)
+        text = "3.4028235e38";
+    } else if (t == F16) {
+        most = 65519.99999999999;
+        text = "65504";
+    } else if (t == F128) {
+        text = "1.189731495357231765085759326628007e4932";
+    }
+    if ((t == F128 && (q >> 112) != 32767) || (t != F128 && v <= most)) {
+        return;
+    }
+    // (an infinity worked out at compile time has a name's place, or a call's, not a number's)
+    val src = this.files.at(@cast<usize>(span.file)).text;
+    if (span.lo >= src.len || !is_digit(src[span.lo])) {
+        return;
+    }
+    for (w&) in this.warnings.items() {
+        if (w.span.file == span.file && w.span.lo == span.lo) {
+            return;
+        }
+    }
+    var d: diag = { span: span, msg: fmt2("this number is past {}'s maximum, {}, so it's infinity", this.ty_name(t), S(text)), warning: true };
+    put(&d.notes, S("help: if infinity is meant, std::math::INF says it"));
+    put(&this.warnings, move d);
+}
+
 // the error for a literal past i128's maximum where no u128 is wanted
 fn past_i128(v: u128) -> std::string {
     var s: std::string = {};
@@ -662,7 +717,14 @@ attach fn coerce(this: checker&, v: tval, to: u32, span: span) -> compile_error!
         return this.error_coerce(v, to, span);
     }
     try this.no_values(to, span);
-    return type_diff(fail(span, fmt2("expected {}, found {}", this.ty_name(to), this.ty_name(v.ty))));
+    val e = type_diff(fail(span, fmt2("expected {}, found {}", this.ty_name(to), this.ty_name(v.ty))));
+    if ((this.t.opt_inner(v.ty) ?? NO_TY) == to) {
+        return with_help(move e, S("it may be null: give a value to use then (x ?? other), or test it first (if (val v = x))"));
+    }
+    if (v.ty == STR && this.ty_name(to).as_str() == "std::string") {
+        return with_help(move e, S("copy the text into one: std::string::from(...)"));
+    }
+    return e;
 }
 
 // Make values temps (left to right) where their order shows, since C leaves argument/operand order
@@ -804,7 +866,10 @@ attach fn expr(this: checker&, e: expr&, want: u32?) -> compile_error!tval {
             }
             return this.int_lit(@cast<i128>(v), w);
         },
-        .FLOAT(v, q) => { return this.float_lit(v, q, want); },
+        .FLOAT(v, q) => {
+            this.float_range(v, q, want, span);
+            return this.float_lit(v, q, want);
+        },
         .STR(s) => {
             val v = this.str_val(s.as_str());
             if (want != null && (want ?? 0) == CSTR) {
