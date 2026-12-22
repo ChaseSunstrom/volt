@@ -137,16 +137,21 @@ fn close_one(name: str, a: str[..], b: str[..]? = null) -> std::string {
 // --message-format json: errors without a place in the source are JSON too
 var json_errors: bool = false;
 
-// print an error, remove this run's build directories and stop
-fn die(msg: std::string) -> never {
+// an error or a warning about no source line
+fn say(msg: std::string, warning: bool) -> void {
     if (json_errors) {
         val none: std::vec<source_file> = {};
         var mark: line_mark = {};
-        val d: diag = { span: NO_SPAN, msg: move msg };
+        val d: diag = { span: NO_SPAN, msg: move msg, warning: warning };
         std::eprintln("{}", render_json(&none, &mark, &d));
     } else {
         std::eprintln("voltc: {}", msg);
     }
+}
+
+// print an error, remove this run's build directories and stop
+fn die(msg: std::string) -> never {
+    say(move msg, false);
     remove_build_dirs();
     std::process::exit(1);
 }
@@ -470,26 +475,42 @@ fn str_less(a: str, b: str) -> bool {
     return a.len < b.len;
 }
 
+// a directory and the names in it
+struct listing {
+    dir: std::string;
+    names: std::vec<std::string>;
+}
+
+// reads a directory into `dirs`; false when it isn't one. One that can't be read is said and left
+// out: the rest may do without it, and the language server goes on
+fn add_listing(dirs: std::vec<listing>&, path: str) -> bool {
+    val names = std::fs::list_dir(path) catch |e| {
+        if (e != std::fs::fs_error::PERMISSION) {
+            return false;
+        }
+        say(fmt("can't read the directory {}: what's in it is left out", S(path)), true);
+        return true;
+    };
+    put(dirs, { dir: S(path), names: move names });
+    return true;
+}
+
 // every .volt file under path (sorted, so builds are reproducible), or path itself
 fn volt_files(path: str) -> std::vec<std::string> {
     var out: std::vec<std::string> = {};
-    var dirs: std::vec<std::string> = {};
-    val top = list_dir(path);
-    if (top == null) {
-        put(&out, S(path));
+    var dirs: std::vec<listing> = {};
+    if (list_dir(path) == null) {
+        put(&out, S(path)); // a file, or what the compiler then says it can't read
         return out;
     }
-    put(&dirs, S(path));
+    add_listing(&dirs, path);
     while (dirs.len > 0) {
         val d = dirs.pop() ?? break;
-        val names = list_dir(d.as_str()) ?? die(fmt("can't read package directory {}", copy d));
-        for (n&) in names.items() {
-            var full = copy d;
+        for (n&) in d.names.items() {
+            var full = copy d.dir;
             full.push('/');
             full.append(n.as_str());
-            if (list_dir(full.as_str()) != null) {
-                put(&dirs, move full);
-            } else if (ends_with(n.as_str(), ".volt")) {
+            if (!add_listing(&dirs, full.as_str()) && ends_with(n.as_str(), ".volt")) {
                 put(&out, move full);
             }
         }

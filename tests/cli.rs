@@ -148,6 +148,28 @@ fn json_is_json() {
 }
 
 /// $CC that isn't there is what the error is about
+/// a directory in a package that can't be read is named, and the rest is still checked
+#[cfg(unix)]
+#[test]
+fn unreadable_directory_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("unreadable");
+    std::fs::create_dir_all(d.join("pkg/secret")).unwrap();
+    std::fs::write(d.join("pkg/a.volt"), "public fn f() -> i32 {\n    return 1;\n}\n").unwrap();
+    std::fs::write(d.join("app.volt"), "fn main() -> i32 {\n    return lib::f();\n}\n").unwrap();
+    let mode = |m| std::fs::set_permissions(d.join("pkg/secret"), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // (root reads it anyway, and then there's nothing to say)
+    let said = std::fs::read_dir(d.join("pkg/secret")).is_err();
+    let plain = voltc(&d, &["check", "app.volt", "--pkg", "lib=pkg"]);
+    let json = voltc(&d, &["check", "app.volt", "--pkg", "lib=pkg", "--message-format", "json"]);
+    mode(0o755);
+    assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr));
+    assert_eq!(text(&plain.stderr), if said { "voltc: can't read the directory pkg/secret: what's in it is left out\n" } else { "" });
+    let warned = text(&json.stderr);
+    assert_eq!(warned.starts_with('{') && warned.contains("\"warning\"") && warned.contains("pkg/secret"), said, "{warned}");
+}
+
 #[test]
 fn missing_c_compiler() {
     let d = dir("no_cc");
