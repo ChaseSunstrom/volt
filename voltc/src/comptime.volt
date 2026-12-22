@@ -2077,8 +2077,7 @@ attach fn ct_zero(this: checker&, t: u32, span: span) -> compile_error!cval {
                     val f = *(try this.struct_fields(sid, span)).at(k);
                     var v = cval::VOID;
                     if (f.fallback) {
-                        val d = try this.ct_eval_in(this.si(sid).env, f.fallback, f.ty);
-                        v = try this.ct_coerce(move d, f.ty, span);
+                        v = try this.ct_default(sid, &f, span);
                     } else {
                         v = try this.ct_zero(f.ty, span);
                     }
@@ -2090,6 +2089,23 @@ attach fn ct_zero(this: checker&, t: u32, span: span) -> compile_error!cval {
         default => {},
     }
     return fail(span, fmt("a {} has no zero value at compile time", this.ty_name(t)));
+}
+
+// field f of struct sid, left out of a literal at span: its default. One with no compile-time value (a
+// std::vec's pointer) is the literal's error, since what's wrong is making one here
+attach fn ct_default(this: checker&, sid: u32, f: field_info&, span: span) -> compile_error!cval {
+    val x = f.fallback ?? return fails(span, "");
+    val r = this.ct_eval_in(this.si(sid).env, x, f.ty);
+    val v = r catch |e| {
+        val d = err_diag(&e);
+        if (d.span.file == span.file) {
+            return copy e;
+        }
+        val t = this.t.intern(tyk::STRUCT(sid));
+        val here = fail(span, fmt("a {} can't be made at compile time", this.ty_name(t)));
+        return with_label(here, d.span, fmt2("field '{}' has no value there: {}", S(f.name), S(d.msg.as_str())));
+    };
+    return this.ct_coerce(move v, f.ty, span);
 }
 
 attach fn ct_literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, span: span) -> compile_error!cval {
@@ -2151,7 +2167,7 @@ attach fn ct_literal(this: checker&, entries: std::vec<lit_entry>&, want: u32?, 
                     try this.field_visible(sid, &f, span);
                     v = try this.ct_expr(given, f.ty);
                 } else if (f.fallback) {
-                    v = try this.ct_eval_in(this.si(sid).env, f.fallback, f.ty);
+                    v = try this.ct_default(sid, &f, span);
                 } else if (this.t.opt_inner(f.ty) != null) {
                     v = cval::OPT(f.ty, null);
                 } else {
@@ -3005,7 +3021,14 @@ attach fn ct_run(this: checker&, decl: u32, explicit: std::vec<garg>&, args: std
     }
     this.ct.pop();
     var out = cval::VOID;
-    val fl = try this.flow_of(r);
+    val fl = this.flow_of(r) catch |e| {
+        // an error in another file's fn says which call here ran it
+        val d = err_diag(&e);
+        if (d.span.file == span.file || d.labels.len > 0) {
+            return copy e;
+        }
+        return with_label(copy e, span, fmt("{} is called at compile time here", S(f.name)));
+    };
     if (fl) {
         match (fl) {
             .RET(v) => { out = copy v; },
