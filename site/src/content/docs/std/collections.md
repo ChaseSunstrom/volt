@@ -29,8 +29,10 @@ Collections and algorithms don't use `==` and `<` directly. They call methods:
 
 std gives every type with `==` its `eq` and every type with `<` its `cmp` (numbers, `str` and
 pointers have both; `bool` has no `<`, so only `eq`), and `std::string` has all three. Optionals,
-slices and vecs have `eq` too, element by element. A type of your own attaches the ones it needs,
-and they're used instead:
+slices and vecs have `eq` too, element by element; tuples and fixed arrays have `eq` and `cmp` (the
+first element that differs decides). Integers of any width, `bool`, `str`, and tuples and fixed
+arrays of them have a `hash`, so `std::map<(i32, i32), str>` works. A type of your own attaches the
+ones it needs, and they're used instead:
 
 ```volt
 use std::io;

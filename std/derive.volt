@@ -14,48 +14,33 @@ namespace derive {
     // to_json(): a JSON object with a member each field
     public trait json {}
 
-    // a variant's payload compared, hashed or made JSON: a tuple's element by element (a tuple has
-    // none of these of its own)
+    // a variant's payload compared and hashed (a tuple's element by element, as eq and hash do)
     <P: type>
     public fn payload_eq(a: P&, b: P&) -> bool {
-        comptime match (@typeinfo(P).kind) {
-            .TUPLE(ts) => {
-                comptime for (t, i) in ts {
-                    if (!@field(a, i).eq(&@field(b, i))) {
-                        return false;
-                    }
-                }
-                return true;
-            },
-            default => {
-                return a.eq(b);
-            },
-        }
+        return a.eq(b);
     }
 
     <P: type>
     public fn payload_hash(a: P&) -> u64 {
-        comptime match (@typeinfo(P).kind) {
-            .TUPLE(ts) => {
-                var h: u64 = 14695981039346656037;
-                comptime for (t, i) in ts {
-                    h = (h ^ @field(a, i).hash()) *% 1099511628211;
-                }
-                return h;
-            },
-            default => {
-                return a.hash();
-            },
-        }
+        return a.hash();
     }
 
+    // a field's, an element's or a payload's to_json: a tuple or a fixed array, which have none of
+    // their own, is an array of its elements'
     <P: type>
     public fn payload_json(a: P&) -> std::json::value {
         comptime match (@typeinfo(P).kind) {
             .TUPLE(ts) => {
                 var out = std::json::array();
                 comptime for (t, i) in ts {
-                    out.add(@field(a, i).to_json());
+                    out.add(std::derive::payload_json(&@field(a, i)));
+                }
+                return out;
+            },
+            .ARRAY(x) => {
+                var out = std::json::array();
+                for (i) in 0..x.1 {
+                    out.add(std::derive::payload_json(&(*a)[i]));
                 }
                 return out;
             },
@@ -156,7 +141,7 @@ namespace derive {
     // type that takes null (an optional): from_json gives a field with a default its default first
     <F: type, A: std::mem::allocator>
     public fn member(v: std::json::value<A>&, name: str) -> std::json::decode_error!F {
-        return F::from_json(v.get(name)) catch |e| {
+        return std::derive::payload_from_json<F, A>(v.get(name)) catch |e| {
             if (!v.has(name)) {
                 return std::json::decode_error::INVALID(std::fmt::format(".{}: missing", name));
             }
@@ -164,19 +149,12 @@ namespace derive {
         };
     }
 
-    // a variant's payload read back: a tuple's from an array of its elements
+    // what payload_json made, read back: a tuple or a fixed array from an array of as many elements
     <P: type, A: std::mem::allocator>
     public fn payload_from_json(v: std::json::value<A>&) -> std::json::decode_error!P {
         comptime match (@typeinfo(P).kind) {
             .TUPLE(ts) => {
-                match (*v) {
-                    .ARR(xs&) => {
-                        if (xs.len != ts.len) {
-                            return std::json::decode_error::INVALID(std::fmt::format("expected {} elements, got {}", ts.len, xs.len));
-                        }
-                    },
-                    default => { return std::derive::mismatch("an array", v); },
-                }
+                try std::derive::has_elements(v, ts.len);
                 var mem: std::mem::default_allocator = {};
                 val p: P* = mem.malloc<P>() catch @panic("out of memory");
                 var made: usize = 0;
@@ -192,13 +170,44 @@ namespace derive {
                 mem.free(p);
                 return out;
             },
+            .ARRAY(E, n) => {
+                try std::derive::has_elements(v, n);
+                var mem: std::mem::default_allocator = {};
+                val p: P* = mem.malloc<P>() catch @panic("out of memory");
+                var made: usize = 0;
+                errdefer std::derive::unmake<P>(p, made);
+                while (made < n) {
+                    val x = std::derive::payload_from_json<E, A>(v.at(made)) catch |e| {
+                        return std::derive::within(e, std::fmt::format("[{}]", made).as_str());
+                    };
+                    @write(&(*p)[made], x);
+                    made += 1;
+                }
+                val out = @read(p);
+                mem.free(p);
+                return out;
+            },
             default => {
                 return P::from_json(v);
             },
         }
     }
 
-    // a value from_json was making in raw memory deleted: its first made fields, then the memory
+    // is v an array of n elements?
+    <A: std::mem::allocator>
+    fn has_elements(v: std::json::value<A>&, n: usize) -> std::json::decode_error!void {
+        match (*v) {
+            .ARR(xs&) => {
+                if (xs.len != n) {
+                    return std::json::decode_error::INVALID(std::fmt::format("expected {} elements, got {}", n, xs.len));
+                }
+            },
+            default => { return std::derive::mismatch("an array", v); },
+        }
+    }
+
+    // a value from_json was making in raw memory deleted: its first made fields (or elements), then the
+    // memory
     <T: type>
     public fn unmake(p: T*, made: usize) -> void {
         comptime match (@typeinfo(T).kind) {
@@ -207,6 +216,11 @@ namespace derive {
                     if (i < made) {
                         val dropped = @read(&@field(*p, i)); // deleted here
                     }
+                }
+            },
+            .ARRAY(x) => {
+                for (i) in 0..made {
+                    val dropped = @read(&(*p)[i]); // deleted here
                 }
             },
             default => {
@@ -291,7 +305,7 @@ public attach fn to_json(this: T&) -> std::json::value {
     comptime match (@typeinfo(T).kind) {
         .STRUCT(s) => {
             comptime for (f) in s.0 {
-                o.set(f.name, @field(this, f.name).to_json());
+                o.set(f.name, std::derive::payload_json(&@field(this, f.name)));
             }
         },
         .ENUM(e) => {
@@ -415,7 +429,7 @@ public attach fn to_json(this: std::string<A>&) -> std::json::value {
 <T: type>
 public attach fn to_json(this: T?&) -> std::json::value {
     if (*this) {
-        return this.value.to_json();
+        return std::derive::payload_json(&this.value);
     }
     return std::json::null_value();
 }
@@ -424,7 +438,7 @@ public attach fn to_json(this: T?&) -> std::json::value {
 public attach fn to_json(this: std::vec<T, A>&) -> std::json::value {
     var out = std::json::array();
     for (x&) in this.items() {
-        out.add(x.to_json());
+        out.add(std::derive::payload_json(x));
     }
     return out;
 }
@@ -487,7 +501,7 @@ public attach fn from_json(static this: T?, v: std::json::value<A>&) -> std::jso
     if (v.is_null()) {
         return null;
     }
-    return try T::from_json(v);
+    return try std::derive::payload_from_json<T, A>(v);
 }
 
 <T: type, B: std::mem::allocator, A: std::mem::allocator>
@@ -496,7 +510,7 @@ public attach fn from_json(static this: std::vec<T, B>, v: std::json::value<A>&)
     match (*v) {
         .ARR(xs&) => {
             for (i) in 0..xs.len {
-                val x = T::from_json(&xs[i]) catch |e| {
+                val x = std::derive::payload_from_json<T, A>(&xs[i]) catch |e| {
                     return std::derive::within(e, std::fmt::format("[{}]", i).as_str());
                 };
                 out.push(x) catch @panic("out of memory");

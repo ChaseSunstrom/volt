@@ -1,7 +1,7 @@
 // std::map: a hash map with open addressing. Keys need `hash(this: K&) -> u64` and eq (std::compare).
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
-// FNV-1a hashes for the built-in key types; a key type K needs `hash(this: K&) -> u64` and eq
+// text's hash (FNV-1a); a key type K of your own needs `hash(this: K&) -> u64` and eq
 public attach fn hash(this: str&) -> u64 {
     var h: u64 = 14695981039346656037;
     for (b) in *this {
@@ -9,18 +9,40 @@ public attach fn hash(this: str&) -> u64 {
     }
     return h;
 }
-// integers: their bits spread by map_mix
-public attach fn hash(this: i32&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: i64&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: u32&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: u64&) -> u64 { return std::map_mix(*this); }
-public attach fn hash(this: usize&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: u8&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: i8&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: i16&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: u16&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
-public attach fn hash(this: isize&) -> u64 { return std::map_mix(@cast<u64>(@cast<i64>(*this))); }
-public attach fn hash(this: bool&) -> u64 { return std::map_mix(@cast<u64>(*this)); }
+
+// integers of any width and bools: their bits spread by map_mix. Tuples and fixed arrays: their
+// elements' hashes, combined
+<K: type>
+public attach fn hash(this: K&) -> u64 {
+    comptime match (@typeinfo(K).kind) {
+        .INT(k) => {
+            comptime if (k.1 > 64) {
+                val x = @cast<u128>(*this);
+                return std::map_mix(std::map_mix(@cast<u64>(x >> 64)) ^ @cast<u64>(x));
+            } else {
+                return std::map_mix(@cast<u64>(*this));
+            }
+        },
+        .BOOL => { return std::map_mix(@cast<u64>(*this)); },
+        .TUPLE(ts) => {
+            var h: u64 = 14695981039346656037;
+            comptime for (t, i) in ts {
+                h = (h ^ @field(this, i).hash()) *% 1099511628211;
+            }
+            return h;
+        },
+        .ARRAY(a) => {
+            var h: u64 = 14695981039346656037;
+            for (i) in 0..a.1 {
+                h = (h ^ (*this)[i].hash()) *% 1099511628211;
+            }
+            return h;
+        },
+        default => {
+            @compile_error(@typeinfo(K).short_name + " has no hash: attach hash(this: " + @typeinfo(K).short_name + "&) -> u64 (and eq), or put @derive(eq, hash) on it");
+        },
+    }
+}
 
 // spreads the bits of an integer key (splitmix64's finalizer)
 public fn map_mix(x: u64) -> u64 {

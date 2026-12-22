@@ -1,12 +1,29 @@
 // std::compare: eq and cmp, the methods std's collections and algorithms compare values with.
-// Every type with == and < has them here; a type of your own attaches its own
-// (eq(this: T&, other: T&) -> bool, cmp(this: T&, other: T&) -> i32), and those win over these.
+// Every type with == and < has them here, and so do tuples and fixed arrays of such types; a type of
+// your own attaches its own (eq(this: T&, other: T&) -> bool, cmp(this: T&, other: T&) -> i32), and
+// those win over these.
 // (Part of package std: the package loader wraps every file in `namespace std`.)
 
-// whether this and other are equal, by ==
+// whether this and other are equal: by ==, and tuples and fixed arrays element by element
 <T: type>
 public attach fn eq(this: T&, other: T&) -> bool {
-    return *this == *other;
+    comptime match (@typeinfo(T).kind) {
+        .TUPLE(ts) => {
+            comptime for (t, i) in ts {
+                if (!@field(this, i).eq(&@field(other, i))) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        .ARRAY(a) => {
+            val (mine, theirs) = ((*this)[..], (*other)[..]);
+            return mine.eq(&theirs);
+        },
+        default => {
+            return *this == *other;
+        },
+    }
 }
 
 // optionals: both empty, or both holding equal values
@@ -51,16 +68,39 @@ public attach fn eq(this: std::vec<T, A>&, other: std::vec<T, B>&) -> bool {
     return this.items().eq(&b);
 }
 
-// -1, 0 or 1: how this sorts against other, by <
+// how this sorts against other: -1, 0 or 1 by <; tuples and fixed arrays by their first element that
+// differs
 <T: type>
 public attach fn cmp(this: T&, other: T&) -> i32 {
-    if (*this < *other) {
-        return -1;
+    comptime match (@typeinfo(T).kind) {
+        .TUPLE(ts) => {
+            comptime for (t, i) in ts {
+                val c = @field(this, i).cmp(&@field(other, i));
+                if (c != 0) {
+                    return c;
+                }
+            }
+            return 0;
+        },
+        .ARRAY(a) => {
+            for (i) in 0..a.1 {
+                val c = (*this)[i].cmp(&(*other)[i]);
+                if (c != 0) {
+                    return c;
+                }
+            }
+            return 0;
+        },
+        default => {
+            if (*this < *other) {
+                return -1;
+            }
+            if (*other < *this) {
+                return 1;
+            }
+            return 0;
+        },
     }
-    if (*other < *this) {
-        return 1;
-    }
-    return 0;
 }
 
 // str sorts byte by byte (see str's cmp in std::text)
