@@ -3305,6 +3305,15 @@ fn cpp_cxx_flags() {
         return;
     }
     assert_eq!(ok(run(Some(&format!("{clang} -stdlib=libc++ -DFROM_CXX=3"))), "with clang++ -stdlib=libc++"), "libc++ 3\n123\n");
+    // a C++ library named in place of the compiler's own is the only one read, not one of two
+    if cfg!(target_os = "linux") {
+        let said = Command::new(&clang).args(["-stdlib=libc++", "-E", "-v", "-x", "c++", "/dev/null"]).output().unwrap();
+        let said = String::from_utf8_lossy(&said.stderr).into_owned();
+        let dir = said.lines().map(str::trim).find(|l| l.ends_with("c++/v1")).expect("libc++'s directory");
+        std::fs::write(e.dir.join("one.hpp"), "#include <vector>\n#if __has_include(<bits/c++config.h>)\n#error libstdc++ is here too\n#endif\ninline int one() { return 1; }\n").unwrap();
+        std::fs::write(e.dir.join("one.volt"), "use cpp { \"one.hpp\" } as cpp;\nfn main() -> void { val x = cpp::one(); }\n").unwrap();
+        ok(e.voltc_cxx(&["check", &e.path("one.volt")], Some(&format!("{clang} -nostdinc++ -isystem {dir}"))), "with clang++ -nostdinc++ -isystem DIR");
+    }
 }
 
 #[test]

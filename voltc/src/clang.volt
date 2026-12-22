@@ -159,10 +159,20 @@ fn compiler_view(cxx: bool) -> std::vec<std::string> {
         c_command(&given);
     }
     var argv: std::vec<str> = {};
+    var bare = false;
     for (a&) in given.items() {
-        if (!(*a == "-nostdinc++" || *a == "-nostdinc")) {
+        if (*a == "-nostdinc++" || *a == "-nostdinc") {
+            bare = true;
+        } else {
             put(&argv, *a);
         }
+    }
+    val flags = preprocessor_flags(&given);
+    // (told of another in its place, -nostdinc++ -isystem DIR: that one alone)
+    var other = false;
+    for (f) in flags.items() {
+        val dir = if (starts_with(f, "-I")) f[2..f.len] else f;
+        other = other || (bare && std::fs::exists(fmt("{}/vector", S(dir)).as_str()));
     }
     // `cc -E -v -x c -` on no input names its target, and lists the directories between these lines,
     // one a line
@@ -197,6 +207,9 @@ fn compiler_view(cxx: bool) -> std::vec<std::string> {
             }
             val d = dir.as_str();
             if (contains(d, "/c++")) {
+                if (other) {
+                    continue; // (its -isystem is among the flags)
+                }
                 put(&dirs, S("-isystem"));
                 put(&dirs, copy dir);
             } else if (!contains(d, "/lib/gcc/") && !contains(d, "/lib/clang/")) {
@@ -209,17 +222,14 @@ fn compiler_view(cxx: bool) -> std::vec<std::string> {
         return view;
     }
     put(&view, fmt("--target={}", S(target)));
-    var own: std::vec<str> = {};
     for (k) in 1..given.len {
         val a = *given.at(k);
         if (a == "-m32" || a == "-m64" || a == "-mx32") {
             put(&view, S(a)); // (gcc -m32 still names its 64-bit target)
         }
-        put(&own, a);
     }
     put(&view, S("-nostdlibinc"));
     put(&view, S("-nostdinc++"));
-    val flags = preprocessor_flags(&own);
     for (f) in flags.items() {
         put(&view, S(f));
     }
