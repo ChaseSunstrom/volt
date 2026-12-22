@@ -565,5 +565,24 @@ fn wasm() {
             }
         }
     }
+    // the host calls the program's export fns, after _start, and sees nothing of std's
+    let call = r#"
+        const { WASI } = require("node:wasi");
+        const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+        const wasi = new WASI({ version: "preview1", returnOnExit: true });
+        const env = { volt_console_write() {}, volt_exit(code) { throw code; } };
+        const { exports } = new WebAssembly.Instance(m, { env, wasi_snapshot_preview1: wasi.wasiImport });
+        if (process.argv[2] === "wasm32-wasi") wasi.start({ exports }); else try { exports._start(); } catch (e) { if (e !== 0) throw e; }
+        console.log(Object.keys(exports).sort().join(" "), exports.add(2));"#;
+    for target in ["wasm32-wasi", "wasm32-none"] {
+        for release in [false, true] {
+            let out = tmp.join(format!("export-{target}-{release}.wasm"));
+            let b = Command::new(common::voltc()).args(["build", "tests/llvm/wasm_export.volt", "--std", "std", "--target", target, "-o"]).arg(&out).args(release.then_some("--release")).current_dir(root).output().unwrap();
+            assert!(b.status.success(), "voltc build --target {target}: {}", String::from_utf8_lossy(&b.stderr));
+            let o = Command::new("node").args(["-e", call]).arg(&out).arg(target).output().unwrap();
+            let got = String::from_utf8_lossy(&o.stdout);
+            assert!(got.lines().last() == Some("_start add memory 42"), "{target} (release {release}):\n{got}{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }

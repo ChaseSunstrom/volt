@@ -1235,6 +1235,13 @@ attach fn header_ptr(this: lg&, sym: str) -> llvm::LLVMOpaqueValue* {
     return l;
 }
 
+// is export fn f the program's or one of its packages', not std's (the names LLVM calls: memcpy...) nor
+// the C main the compiler makes?
+attach fn for_host(this: lg&, f: ir_fn&) -> bool {
+    val o = f.origin ?? return false;
+    return f.name != "main" && (this.c.pkg_of_file(o.file) ?? "") != "std";
+}
+
 // fn i as an LLVM function, declared on first use with its ABI and attributes; a static fn with a
 // body gets internal linkage
 attach fn decl_fn(this: lg&, i: u32) -> llvm::LLVMOpaqueValue* {
@@ -1283,6 +1290,10 @@ attach fn decl_fn(this: lg&, i: u32) -> llvm::LLVMOpaqueValue* {
                 // has no .pdata for a Volt function and libunwind stops there: "pc not in table")
                 llvm::LLVMAddAttributeAtIndex(fv, 4294967295, llvm::LLVMCreateEnumAttribute(this.ctx, llvm::LLVMGetEnumAttributeKindForName("uwtable", 7), 2));
             }
+        }
+        if (this.cc == callconv::WASM && f.body != null && f.link == linkage::EXPORTED && this.for_host(f)) {
+            // exported from the module, and kept (clang's export_name): wasm-ld exports only _start
+            llvm::LLVMAddAttributeAtIndex(fv, 4294967295, llvm::LLVMCreateStringAttribute(this.ctx, "wasm-export-name", 16, name, @cast<u32>(this.symbol(f).len)));
         }
         if (this.c.opts.target != null) {
             // bare metal has no C library: loops stay loops, not calls to strlen or memcpy (which
