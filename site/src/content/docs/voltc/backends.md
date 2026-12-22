@@ -50,6 +50,10 @@ static v_point v_add(v_point a, v_point b) {
 statement expressions, `__int128` and zero-length arrays, which gcc and clang (Apple's, and clang on
 Windows) take and MSVC's `cl` doesn't, so `cl` isn't a C compiler voltc supports.
 
+C leaves some things undefined that Volt doesn't, so voltc passes `-fwrapv` (integers wrap),
+`-fno-strict-aliasing` (pointers to different types may meet) and `-ffp-contract=off` (`a * b + c`
+rounds twice, on every CPU). Pass them too when you compile `emit-c`'s output yourself.
+
 An `f128` is the C compiler's `__float128`, or `long double` where that is binary128 (aarch64
 Linux). Where C has neither (arm64 macOS, whose `long double` is a `double`), it's 16 bytes of bits
 and each operation on it a call to the soft quad routines LLVM calls there too (`std::softfloat`'s,

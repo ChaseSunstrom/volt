@@ -2871,7 +2871,7 @@ attach fn c_files(this: checker&) -> std::vec<c_file> {
         put(&files, { name: move name, text: move head });
     }
     // the unit that includes them all
-    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it\n#include \"volt.h\"\n");
+    var prog = S("// program.c: the whole program as one C unit: cc program.c builds it. voltc passes\n// -fwrapv -fno-strict-aliasing -ffp-contract=off, which this C counts on when it's optimized\n#include \"volt.h\"\n");
     for (k) in 1..files.len {
         prog.append("#include \"");
         prog.append(files.at(k).name.as_str());

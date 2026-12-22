@@ -1643,6 +1643,12 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
     put(&argv, "-w");
     put(&argv, "-Wno-error=incompatible-pointer-types");
     put(&argv, "-Wno-error=int-conversion");
+    // what C lets the compiler assume or do that Volt (and the LLVM backend) doesn't: that a signed
+    // operation never overflows (u16 *% u16 is one, in C's int), that pointers to different types never
+    // meet, and a * b + c rounded once where the CPU has such an instruction
+    put(&argv, "-fwrapv");
+    put(&argv, "-fno-strict-aliasing");
+    put(&argv, "-ffp-contract=off");
     put(&argv, "-o");
     put(&argv, out);
     for (x&) in inputs.items() {
@@ -1730,7 +1736,6 @@ fn cc_run(inputs: std::vec<str>&, out: str, c: cli&, object: bool) -> void {
     }
     if (c.release) {
         put(&argv, "-O2");
-        put(&argv, "-fwrapv");
         put(&argv, "-fno-math-errno"); // Volt never reads errno: sqrt and friends can be instructions
     } else {
         put(&argv, "-O0");
