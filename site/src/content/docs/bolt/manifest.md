@@ -117,7 +117,7 @@ reads features with `@cfg("feature", "NAME")`.
 | `inherits` | the profile it starts from (required for a new profile) |
 | `optimize` | `--release`: optimized, without the overflow and double-free checks (the rest trap) |
 | `leak-check` | `--leak-check` |
-| `backend` | `"c"` or `"llvm"`; left out, voltc's default: LLVM on x86-64 and aarch64 (but Windows), C elsewhere ([backends](/volt/voltc/backends/)) |
+| `backend` | `"c"` or `"llvm"`; left out, voltc's default: LLVM on x86-64 and aarch64, C elsewhere ([backends](/volt/voltc/backends/)) |
 | `cc-flags` | extra flags for the C compiler |
 
 The built-in profiles are `dev` (target/debug), `release`, `test` (like dev) and `bench` (like

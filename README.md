@@ -151,10 +151,9 @@ then through LLVM, and runs the golden suite on both backends. See
 
 ## Status
 
-Volt is young. The LLVM backend is the default on x86-64 and aarch64; Windows builds through C until
-voltc can be tested there. There's no package registry (bolt uses paths and git). std's OS code has
-branches for macOS, FreeBSD and Windows, which the tests compile for each of them, but they run on
-Linux only.
+Volt is young. The LLVM backend is the default on x86-64 and aarch64. There's no package registry
+(bolt uses paths and git). std's OS code has branches for macOS, FreeBSD and Windows, which the tests
+compile for each of them, but they run on Linux only.
 
 ## License
 
