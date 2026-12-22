@@ -76,7 +76,8 @@ what isn't callable from Volt:
 - generic functions, protocols, nested types and closures;
 - an overload Swift tells apart by its result alone, and a `mutating` method that's `async`;
 - what's under an `#if` whose condition swiftc can't compile;
-- declarations marked with a global actor other than the main one, or `@available(*, unavailable)`.
+- declarations marked with a global actor other than the main one, or `@available(*, unavailable)`;
+- anything whose glue Swift rejects (a `~Copyable` type's), with its reason.
 
 ## Swift calls Volt
 

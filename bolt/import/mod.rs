@@ -274,7 +274,8 @@ pub fn build_glue(barred: &RefCell<Option<BTreeMap<String, String>>>, lines: &[S
         let n = out.len();
         out.extend(e.parts);
         if out.len() == n {
-            return Err(errors);
+            // (what's left is why; the errors before it were the glue's, and left out)
+            return Err(if lines.is_empty() { e.errors } else { errors });
         }
         last = build(&[], &out);
     }

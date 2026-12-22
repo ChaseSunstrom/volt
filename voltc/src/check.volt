@@ -1215,6 +1215,17 @@ attach fn only_methods(this: checker&, ds: u32) -> bool {
     return true;
 }
 
+// a path leads nowhere from a function: one through its name is a namespace's of that name
+attach fn only_fns(this: checker&, ds: u32) -> bool {
+    for (d&) in this.list(ds).items() {
+        match (this.item_of(*d).kind) {
+            .FN(f) => {},
+            default => { return false; },
+        }
+    }
+    return true;
+}
+
 // Resolve a whole path from namespace ns. The second segment may also come from a `use` of the
 // first (via_uses).
 attach fn lookup_path_ns(this: checker&, ns: u32, p: path&) -> found? {
@@ -1334,7 +1345,7 @@ attach fn ns_member(this: checker&, n: u32, name: str, prefix: bool) -> found? {
     val ds = s.names.get(name);
     val c = s.children.get(name);
     if (ds) {
-        if (prefix && c != null && this.only_methods(*ds)) {
+        if (prefix && c != null && this.only_fns(*ds)) {
             return found::NS(*c);
         }
         return found::DECLS(*ds);

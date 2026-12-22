@@ -9,6 +9,7 @@
 // expect: PANIC(runtime error: invalid memory address or nil pointer dereference)
 // expect: PANIC(runtime error: invalid memory address or nil pointer dereference)
 // expect: 2 4
+// expect: true 3
 use std::io;
 use std::string;
 use go { "left" } as left;
@@ -62,4 +63,5 @@ fn main() -> !void {
         std::println("{}", node.try_After().err);
     }
     std::println("{} {}", g.try_len() catch 0, node.try_Val() catch 0);
+    std::println("{} {}", odd::Paint(odd::Color::Red) == odd::Color::Green, odd::Minus(5, 2));
 }

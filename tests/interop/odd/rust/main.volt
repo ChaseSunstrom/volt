@@ -11,6 +11,10 @@
 // expect: true 17 15 row 2
 // expect: true 36 true
 // expect: kept
+// expect: 0 1 2 true 3
+// expect: 6 8 9 10
+// expect: 11 Code(12) Other(thirteen)
+// expect: 1 0 ERROR(nothing left) 14 15
 use std::io;
 use std::string;
 use { "odd" } as odd;
@@ -62,4 +66,11 @@ fn main() -> !void {
     std::println("{} {} {}", odd::starts("volt", 'v'), n, odd::odd(3));
     val kept = odd::Boxed<odd::Tag>::new(odd::tag());
     std::println("{}", kept.value().text());
+    std::print("{} {} {} ", odd::word(odd::Word::match_), odd::word(odd::Word::match__), odd::word(odd::Word::Other));
+    std::println("{} {}", odd::next_word(odd::Word::match_) == odd::Word::match__, odd::minus(5, 2));
+    std::println("{} {} {} {}", odd::matched().match_(), odd::a_token().at, odd::spawn::spawn(), odd::spawn(10));
+    std::println("{} {} {}", odd::trouble(0) catch 0, odd::trouble(1).err, odd::trouble(2).err);
+    val q = odd::Queue::new(2);
+    std::print("{} {} {} ", q.take(), q.try_take() catch 9, q.try_take().err);
+    std::println("{} {}", odd::open(14), odd::try_open(15) ?? 0);
 }
