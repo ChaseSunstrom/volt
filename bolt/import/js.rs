@@ -54,23 +54,30 @@ pub fn import(r: &Req) -> Result<(), String> {
     let tsrc = std::fs::read_to_string(&types).map_err(|e| format!("use js: can't read {}: {e}", types.display()))?;
     let m = parse(&tsrc);
     let src = std::fs::read_to_string(&file).map_err(|e| format!("use js: can't read {}: {e}", file.display()))?;
-    let edited = if ts { rewrite(&src, &m.edits)? } else { rewrite(&src, &parse(&src).edits)? };
+    // (a JavaScript file's own exports: its .d.ts may name them differently)
+    let own = if ts { None } else { Some(parse(&src)) };
+    let own = own.as_ref().unwrap_or(&m);
+    let edited = rewrite(&src, &own.edits)?;
     let js = if ts {
         let edited_file = out.join("module.ts");
         crate::build::write_if_changed(&edited_file, &edited)?;
         let o = Command::new(&node)
-            .args(["-e", "process.stdout.write(require('module').stripTypeScriptTypes(require('fs').readFileSync(process.argv[1], 'utf8')))"])
+            .args(["-e", STRIP])
             .arg(&edited_file)
             .output()
             .map_err(|e| format!("use js: can't run {node}: {e} (TypeScript needs node 22.13 or later to strip its types; set $NODE to the node to use)"))?;
         if !o.status.success() {
-            return Err(format!("use js: node couldn't strip {}'s types (strip-only TypeScript: no parameter properties or namespaces):\n{}", file.display(), String::from_utf8_lossy(&o.stderr)));
+            return Err(format!("use js: node couldn't strip {}'s types:\n{}", file.display(), String::from_utf8_lossy(&o.stderr)));
         }
         String::from_utf8_lossy(&o.stdout).into_owned()
     } else {
         edited
     };
-    let mut names: Vec<String> = m.items.iter().filter(|i| i.is_value()).map(|i| i.name().to_string()).collect();
+    // (a name only the .d.ts has is undefined, and the rest are still there)
+    let mut names: Vec<String> = m.items.iter().filter(|i| i.is_value()).map(|i| {
+        let local = own.exports.iter().find(|(_, n)| n == i.name()).map_or(i.name(), |(l, _)| l);
+        format!("{}: typeof {local} === \"undefined\" ? undefined : {local}", i.name())
+    }).collect();
     names.push(format!("__volt_settle: {SETTLE}"));
     let script = format!("(function () {{\n{js}\nreturn {{ {} }};\n}})()\n", names.join(", "));
     let script_file = out.join("module.js");
@@ -94,6 +101,10 @@ pub fn import(r: &Req) -> Result<(), String> {
     let volt = generate(&r.alias, &m, &hdir.join("JavaScript.h"), &script_file);
     save(r, &Made { volt, flags: jsc_libs(), deps: files }, &st)
 }
+
+/// the node program printing a TypeScript file without its types; what stripping alone can't do
+/// (parameter properties, namespaces) node can write as JavaScript
+const STRIP: &str = "const { stripTypeScriptTypes: strip } = require('module'); const s = require('fs').readFileSync(process.argv[1], 'utf8'); let r; try { r = strip(s); } catch (e) { try { r = strip(s, { mode: 'transform' }); } catch { throw e; } } process.stdout.write(r);";
 
 /// a promise's outcome, read once JavaScriptCore has run what's queued (it does as the call
 /// attaching then() returns)
@@ -131,7 +142,62 @@ struct Tok {
     end: usize,
 }
 
-/// TypeScript as tokens with their byte ranges (comments dropped; a template literal is one Str)
+/// past the template literal starting at i, with the templates and strings inside its ${...}s
+fn template_end(b: &[u8], mut i: usize) -> usize {
+    let mut depth = 0;
+    i += 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'`' if depth == 0 => return i + 1,
+            b'`' => {
+                i = template_end(b, i);
+                continue;
+            }
+            b'"' | b'\'' if depth > 0 => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' if depth > 0 || b[i - 1] == b'$' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// past the regular expression starting at i, or None when it isn't one (a division)
+fn regex_end(b: &[u8], mut i: usize, before: Option<&T>) -> Option<usize> {
+    let words = ["return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do", "instanceof", "await", "yield"];
+    if !match before {
+        None => true,
+        Some(T::P(c)) => !matches!(c, ')' | ']' | '}'),
+        Some(T::Id(x)) => words.contains(&x.as_str()),
+        _ => false,
+    } {
+        return None;
+    }
+    let mut class = false;
+    i += 1;
+    while i < b.len() && b[i] != b'\n' {
+        match b[i] {
+            b'\\' => i += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// TypeScript as tokens with their byte ranges (comments dropped; a template literal is one Str, a
+/// regular expression a Num, which no reader takes for a number)
 fn lex(src: &str) -> Vec<Tok> {
     let b = src.as_bytes();
     let (mut out, mut i) = (Vec::new(), 0);
@@ -150,20 +216,19 @@ fn lex(src: &str) -> Vec<Tok> {
                 i += 1;
             }
             i += 2;
+        } else if let Some(end) = (c == b'/').then(|| regex_end(b, i, out.last().map(|t: &Tok| &t.t))).flatten() {
+            i = end;
+            out.push(Tok { t: T::Num(src[start..i].to_string()), at: start, end: i });
         } else if c == b'"' || c == b'\'' || c == b'`' {
-            i += 1;
-            let mut depth = 0;
-            while i < b.len() && (b[i] != c || depth > 0) {
-                if b[i] == b'\\' {
-                    i += 1;
-                } else if c == b'`' && b[i..].starts_with(b"${") {
-                    depth += 1;
-                } else if c == b'`' && b[i] == b'}' && depth > 0 {
-                    depth -= 1;
+            if c == b'`' {
+                i = template_end(b, i);
+            } else {
+                i += 1;
+                while i < b.len() && b[i] != c {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
                 }
                 i += 1;
             }
-            i += 1;
             out.push(Tok { t: T::Str(src[start + 1..(i - 1).min(src.len()).max(start + 1)].to_string()), at: start, end: i.min(src.len()) });
         } else if c.is_ascii_digit() {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.' || b[i] == b'_') {
@@ -191,6 +256,8 @@ struct Param {
     optional: bool,
     default: Option<String>,
     rest: bool,
+    /// a public parameter property (constructor(public x: number)): a field too, settable or not
+    field: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,6 +316,15 @@ impl Item {
         }
     }
 
+    fn rename(&mut self, to: &str) {
+        *match self {
+            Item::Func(f) => &mut f.name,
+            Item::Class(c) => &mut c.name,
+            Item::Struct(s) => &mut s.name,
+            Item::Enum(n, _) | Item::Const(n, _, _) | Item::Alias(n, _) => n,
+        } = to.to_string();
+    }
+
     /// whether it's a value the module exports (not only a type)
     fn is_value(&self) -> bool {
         !matches!(self, Item::Struct(_) | Item::Alias(..))
@@ -259,6 +335,8 @@ impl Item {
 struct Module {
     items: Vec<Item>,
     left: Vec<String>,
+    /// what a list exports (export { a as b }): the name here, and outside
+    exports: Vec<(String, String)>,
     /// text edits making the source a script: (range, replacement)
     edits: Vec<(usize, usize, String)>,
 }
@@ -317,6 +395,51 @@ impl P<'_> {
         let i = self.i + k;
         i > 0 && i < self.toks.len() && self.src[self.toks[i - 1].end..self.toks[i].at].contains('\n')
     }
+    /// whether token 0 starts a line, and what's before it could end an expression or a type: a
+    /// statement or a member that needed no ;
+    fn after_end(&self) -> bool {
+        let arrow = self.i > 1 && self.toks[self.i - 1].t == T::P('>') && self.toks[self.i - 2].t == T::P('=');
+        self.new_line(0) && !arrow && matches!(self.toks[self.i - 1].t, T::Id(_) | T::Num(_) | T::Str(_) | T::P(')' | ']' | '}' | '>'))
+    }
+    /// after_end, before a name (not an operator's: a type or a value goes on there)
+    fn next_member(&self) -> bool {
+        self.after_end() && matches!(self.peek(0), Some(T::Id(x)) if !["in", "instanceof", "as", "satisfies", "is", "extends"].contains(&x.as_str()))
+    }
+    /// past a value: to the , ; or closing bracket after it, or the next member
+    fn skip_value(&mut self) {
+        let from = self.i;
+        while let Some(t) = self.peek(0) {
+            match t {
+                T::P(',' | ';' | ')' | ']' | '}') => return,
+                _ if self.i > from && self.next_member() => return,
+                T::P('(' | '[' | '{') => self.skip_group(),
+                _ => self.i += 1,
+            }
+        }
+    }
+    /// past an import, or an export of another module's names: the module's name, and its ;
+    fn skip_from(&mut self) {
+        while let Some(t) = self.peek(0) {
+            let (named, end) = (matches!(t, T::Str(_)), *t == T::P(';'));
+            if end {
+                break;
+            }
+            self.i += 1;
+            if named {
+                break;
+            }
+        }
+        if self.is_p(0, ')') {
+            self.i += 1; // import x = require("y")
+        }
+        if (self.is_id(0, "with") || self.is_id(0, "assert")) && self.is_p(1, '{') {
+            self.i += 1;
+            self.skip_group();
+        }
+        if self.is_p(0, ';') {
+            self.i += 1;
+        }
+    }
     /// a type's text, up to one of stops outside brackets (=> in a function type isn't a stop)
     fn ty(&mut self, stops: &[char]) -> String {
         self.ty_with(stops, |_| false)
@@ -358,7 +481,7 @@ impl P<'_> {
                 T::P('(' | '[' | '{' | '<') => depth += 1,
                 T::P(')' | ']' | '}') => depth -= 1,
                 T::P('>') if self.toks[self.i - 1].t != T::P('=') => depth -= 1,
-                T::Id(x) if depth == 1 && matches!(self.toks[self.i - 1].t, T::P('<' | ',')) => out.push(x),
+                T::Id(x) if depth == 1 && (matches!(self.toks[self.i - 1].t, T::P('<' | ',')) && x != "const" || self.toks[self.i - 1].t == T::Id("const".into())) => out.push(x),
                 _ => {}
             }
             self.i += 1;
@@ -422,7 +545,7 @@ impl P<'_> {
             self.i += 1;
         }
         let r = match self.peek(0)?.clone() {
-            T::Num(n) if n.chars().all(|c| c.is_ascii_digit() || c == '.') => Some(format!("{}{}{}", if neg { "-" } else { "" }, n, if n.contains('.') { "" } else { ".0" })),
+            T::Num(n) if n.chars().all(|c| c.is_ascii_digit() || c == '.') => Some(format!("{}{}{}", if neg { "-" } else { "" }, n, if n.ends_with('.') { "0" } else if n.contains('.') { "" } else { ".0" })),
             T::Str(s) if !neg => super::volt_text(&s, self.src.as_bytes()[self.toks[self.i].at] == b'`'),
             T::Id(x) if !neg && (x == "true" || x == "false" || x == "null") => Some(x),
             _ => None,
@@ -441,9 +564,13 @@ impl P<'_> {
             while self.is_p(0, '.') {
                 self.i += 1;
             }
-            while matches!(self.peek(0), Some(T::Id(x)) if ["public", "private", "protected", "readonly", "override"].contains(&x.as_str())) && matches!(self.peek(1), Some(T::Id(_))) {
+            let mut words = Vec::new();
+            while let Some(T::Id(x)) = self.peek(0).filter(|t| matches!(t, T::Id(x) if ["public", "private", "protected", "readonly", "override"].contains(&x.as_str())) && matches!(self.peek(1), Some(T::Id(_)))) {
+                words.push(x.clone());
                 self.i += 1;
             }
+            let hidden = words.iter().any(|w| w == "private" || w == "protected");
+            let field = (!words.is_empty() && !hidden).then(|| !words.iter().any(|w| w == "readonly"));
             let name = match self.peek(0) {
                 Some(T::Id(x)) => x.clone(),
                 _ => {
@@ -476,7 +603,10 @@ impl P<'_> {
             } else {
                 None
             };
-            out.push(Param { name, ty, optional, default, rest });
+            // (a this parameter is only a type)
+            if name != "this" {
+                out.push(Param { name, ty, optional, default, rest, field });
+            }
             if self.is_p(0, ',') {
                 self.i += 1;
             }
@@ -489,7 +619,13 @@ impl P<'_> {
     fn ret_and_body(&mut self) -> (Option<String>, bool) {
         let ret = if self.is_p(0, ':') {
             self.i += 1;
-            Some(self.ty(&['{', ';']))
+            // (an object type's { isn't the body's)
+            let start = self.i;
+            if self.is_p(0, '{') {
+                self.skip_group();
+            }
+            self.ty_with(&['{', ';', '}'], |p| p.next_member());
+            Some(if self.i > start { self.src[self.toks[start].at..self.toks[self.i - 1].end].split_whitespace().collect::<Vec<_>>().join(" ") } else { String::new() })
         } else {
             None
         };
@@ -503,9 +639,13 @@ impl P<'_> {
         }
         (ret, returns)
     }
-    /// past a statement: to its ; or past its {...} at depth 0
+    /// past a statement: to its ; or past its {...} at depth 0, or to a declaration on a line of its own
     fn skip_statement(&mut self) {
+        let from = self.i;
         while let Some(t) = self.peek(0) {
+            if self.i > from && self.after_end() && starts_decl(self) {
+                return;
+            }
             match t {
                 T::P(';') => {
                     self.i += 1;
@@ -520,6 +660,17 @@ impl P<'_> {
             }
         }
     }
+}
+
+/// whether an import, an export or a declaration starts here
+fn starts_decl(p: &P) -> bool {
+    let word = |k: usize, ws: &[&str]| matches!(p.peek(k), Some(T::Id(x)) if ws.contains(&x.as_str()));
+    word(0, &["export"]) || starts_import(p) || word(0, &["function", "class", "enum", "const", "let", "var", "declare"]) || (word(0, &["async", "abstract"]) && word(1, &["function", "class"])) || is_type_decl(p)
+}
+
+/// whether an import declaration starts here (not import(...) or import.meta)
+fn starts_import(p: &P) -> bool {
+    p.is_id(0, "import") && !p.is_p(1, '(') && !p.is_p(1, '.')
 }
 
 /// whether an interface or a type alias starts here
@@ -584,165 +735,328 @@ fn parse(src: &str) -> Module {
     let toks = lex(src);
     let mut p = P { toks: &toks, i: 0, src };
     let mut m = Module::default();
-    while p.peek(0).is_some() {
-        if p.is_id(0, "import") {
-            let t = &toks[p.i];
+    // what's declared but not exported there: a list may
+    let mut hidden = Module::default();
+    while let Some(t) = toks.get(p.i) {
+        if starts_import(&p) {
             // a type-only import is gone after stripping; any other one can't run in a script
             if !p.is_id(1, "type") {
                 m.left.push("import (a module that imports another can't run alone: bundle it into one file)".into());
             }
-            let at = t.at;
-            p.skip_statement();
-            m.edits.push((at, toks[p.i - 1].end, String::new()));
+            p.skip_from();
+            m.edits.push((t.at, toks[p.i - 1].end, String::new()));
             continue;
         }
         if !p.is_id(0, "export") {
             if is_type_decl(&p) {
                 type_decl(&mut p, &mut m);
-                continue;
-            }
-            p.skip_statement();
-            if p.is_p(0, '}') {
-                p.i += 1;
+            } else if !declaration(&mut p, &mut hidden) {
+                p.skip_statement();
+                if p.is_p(0, '}') {
+                    p.i += 1;
+                }
             }
             continue;
         }
-        let export_at = &toks[p.i];
-        m.edits.push((export_at.at, export_at.end, " ".repeat(export_at.end - export_at.at)));
         p.i += 1;
+        if p.is_p(0, '{') || (p.is_id(0, "type") && p.is_p(1, '{')) {
+            let types = p.is_id(0, "type");
+            if types {
+                p.i += 1;
+            }
+            let list = export_list(&mut p);
+            if p.is_id(0, "from") {
+                p.skip_from();
+                if !types {
+                    m.left.extend(list.iter().map(|(_, n)| format!("{n} (another module's: bundle them into one file)")));
+                }
+            } else {
+                m.exports.extend(list);
+                if p.is_p(0, ';') {
+                    p.i += 1;
+                }
+            }
+            m.edits.push((t.at, toks[p.i - 1].end, String::new()));
+            continue;
+        }
+        if p.is_p(0, '*') || (p.is_id(0, "type") && p.is_p(1, '*')) || p.is_p(0, '=') || p.is_id(0, "as") {
+            if p.is_p(0, '*') {
+                m.left.push("export * (another module's: bundle them into one file)".into());
+                p.skip_from();
+            } else if p.is_id(0, "type") {
+                p.skip_from();
+            } else {
+                m.left.push("export = (only named exports reach Volt)".into());
+                p.skip_statement();
+            }
+            m.edits.push((t.at, toks[p.i - 1].end, String::new()));
+            continue;
+        }
+        m.edits.push((t.at, t.end, " ".repeat(t.end - t.at)));
         if p.is_id(0, "default") {
             m.left.push("the default export (only named exports reach Volt)".into());
             let t = &toks[p.i];
-            m.edits.push((t.at, t.end, String::new()));
             p.i += 1;
+            let k = usize::from(p.is_id(0, "async") || p.is_id(0, "abstract"));
+            if p.is_id(k, "function") || p.is_id(k, "class") {
+                // a statement needs the name it may not have here
+                let last = k + usize::from(p.is_p(k + 1, '*'));
+                m.edits.push((t.at, t.end, String::new()));
+                if !matches!(p.peek(last + 1), Some(T::Id(x)) if x != "extends" && x != "implements") {
+                    let at = toks[p.i + last].end;
+                    m.edits.push((at, at, " __volt_default".into()));
+                    p.i += last + 1;
+                    p.skip_statement();
+                }
+            } else if is_type_decl(&p) {
+                m.edits.push((t.at, t.end, String::new()));
+            } else {
+                m.edits.push((t.at, t.end, "const __volt_default =".into()));
+                p.skip_statement();
+            }
             continue;
         }
-        if p.is_id(0, "declare") {
-            p.i += 1;
-        }
-        let is_async = p.is_id(0, "async");
-        if is_async {
-            p.i += 1;
-        }
-        if p.is_id(0, "function") {
-            p.i += 1;
-            if p.is_p(0, '*') {
-                p.i += 1;
-            }
-            let name = p.id().unwrap_or_default();
-            let tparams = p.tparams();
-            let params = p.params();
-            let (ret, returns) = p.ret_and_body();
-            m.items.push(Item::Func(Func { name, tparams, params, ret, returns, is_static: true, is_async }));
-        } else if p.is_id(0, "class") || (p.is_id(0, "abstract") && p.is_id(1, "class")) {
-            if p.is_id(0, "abstract") {
-                p.i += 1;
-            }
-            p.i += 1;
-            let name = p.id().unwrap_or_default();
-            let mut c = Class { name, tparams: p.tparams(), ..Class::default() };
-            while !p.is_p(0, '{') && p.peek(0).is_some() {
-                if p.is_id(0, "extends") {
-                    p.i += 1;
-                    c.base = p.id();
-                } else {
-                    p.i += 1;
-                }
-            }
-            class_body(&mut p, &mut c, &mut m.left);
-            m.items.push(Item::Class(c));
-        } else if p.is_id(0, "enum") || (p.is_id(0, "const") && p.is_id(1, "enum")) {
-            let at = toks[p.i].at;
-            if p.is_id(0, "const") {
-                p.i += 1;
-            }
-            p.i += 1;
-            let name = p.id().unwrap_or_default();
-            let (mut vals, mut next, mut ok) = (Vec::new(), 0i64, true);
-            p.i += 1; // {
-            while !p.is_p(0, '}') && p.peek(0).is_some() {
-                let n = match p.peek(0) {
-                    Some(T::Id(x)) | Some(T::Str(x)) => x.clone(),
-                    _ => String::new(),
-                };
-                p.i += 1;
-                if p.is_p(0, '=') {
-                    p.i += 1;
-                    let neg = p.is_p(0, '-');
-                    if neg {
-                        p.i += 1;
-                    }
-                    match p.peek(0).cloned() {
-                        Some(T::Num(v)) => match v.parse::<i64>() {
-                            Ok(v) => next = if neg { -v } else { v },
-                            Err(_) => ok = false,
-                        },
-                        _ => ok = false,
-                    }
-                    p.ty(&[',', '}']);
-                }
-                vals.push((n, next));
-                next += 1;
-                if p.is_p(0, ',') {
-                    p.i += 1;
-                }
-            }
-            let end = toks[p.i].end;
-            p.i += 1;
-            // the enum as a frozen object, the same values
-            let body: Vec<String> = vals.iter().map(|(n, v)| format!("{n}: {v}")).collect();
-            m.edits.push((at, end, format!("const {name} = Object.freeze({{ {} }});", body.join(", "))));
-            if ok {
-                m.items.push(Item::Enum(name, vals));
-            } else {
-                m.left.push(format!("{name} (an enum of other than numbers)"));
-            }
-        } else if p.is_id(0, "const") || p.is_id(0, "let") || p.is_id(0, "var") {
-            p.i += 1;
-            let name = p.id().unwrap_or_default();
-            let ty = if p.is_p(0, ':') {
-                p.i += 1;
-                p.ty(&['=', ';'])
-            } else {
-                String::new()
-            };
-            if p.is_p(0, '=') {
-                p.i += 1;
-                let at = p.i;
-                let lit = p.literal();
-                let simple = p.is_p(0, ';') || p.is_p(0, '}') || p.peek(0).is_none() || matches!(p.peek(0), Some(T::Id(_)));
-                p.i = at;
-                p.skip_statement();
-                match lit.filter(|l| simple && l != "null") {
-                    Some(l) => {
-                        let t = if !ty.is_empty() {
-                            ty
-                        } else if l.starts_with('"') {
-                            "string".into()
-                        } else if l == "true" || l == "false" {
-                            "boolean".into()
-                        } else {
-                            "number".into()
-                        };
-                        m.items.push(Item::Const(name, t, l));
-                    }
-                    None => m.left.push(format!("{name} (a value that isn't a literal)")),
-                }
-            } else {
-                p.skip_statement();
-            }
-        } else if is_type_decl(&p) {
+        if is_type_decl(&p) {
             type_decl(&mut p, &mut m);
-        } else if p.is_id(0, "interface") || p.is_id(0, "type") || p.is_id(0, "namespace") {
+        } else if !declaration(&mut p, &mut m) {
+            if p.is_id(0, "declare") {
+                p.i += 1;
+            }
+            if let (true, Some(T::Id(n))) = (p.is_id(0, "namespace") || p.is_id(0, "module"), p.peek(1)) {
+                m.left.push(format!("{n} (a namespace)"));
+            }
             p.skip_statement();
             if p.is_p(0, '}') {
                 p.i += 1;
             }
+        }
+    }
+    m.edits.append(&mut hidden.edits);
+    for (local, name) in m.exports.clone() {
+        if name == "default" {
+            m.left.push("the default export (only named exports reach Volt)".into());
+            continue;
+        }
+        if m.items.iter().any(|i| i.name() == name) {
+            continue; // an interface's or a type alias's, there already
+        }
+        let mut found: Vec<Item> = hidden.items.iter().chain(&m.items).filter(|i| i.name() == local).cloned().collect();
+        if local != name {
+            // (types say the name it has here)
+            if found.iter().any(|i| matches!(i, Item::Class(_) | Item::Enum(..))) {
+                m.items.push(Item::Alias(local.clone(), name.clone()));
+            }
+            found.iter_mut().for_each(|i| i.rename(&name));
+        }
+        // a field of a listed class, or a const that isn't a literal
+        let why = |l: &&String| l.strip_prefix(local.as_str()).is_some_and(|r| r.starts_with([' ', '.']));
+        let notes: Vec<String> = hidden.left.iter().filter(why).cloned().collect();
+        if found.is_empty() && notes.is_empty() {
+            m.left.push(format!("{name} (exported by a list, and not declared as Volt can read)"));
+        }
+        m.items.extend(found);
+        m.left.extend(notes);
+    }
+    m
+}
+
+/// an export list's names ({ a, b as c, type D }): the name here, and outside
+fn export_list(p: &mut P) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    p.i += 1; // {
+    while !p.is_p(0, '}') && p.peek(0).is_some() {
+        if p.is_id(0, "type") && matches!(p.peek(1), Some(T::Id(x)) if x != "as") {
+            p.i += 1;
+        }
+        let local = p.id();
+        let name = if p.is_id(0, "as") {
+            p.i += 1;
+            p.id()
         } else {
+            local.clone()
+        };
+        if let (Some(l), Some(n)) = (local, name) {
+            out.push((l, n));
+        }
+        while !p.is_p(0, '}') && p.peek(0).is_some() && !p.is_p(0, ',') {
+            p.i += 1;
+        }
+        if p.is_p(0, ',') {
+            p.i += 1;
+        }
+    }
+    p.i += 1;
+    out
+}
+
+/// a function, class, enum or constant's declaration, into m; false (and nowhere) at anything else
+fn declaration(p: &mut P, m: &mut Module) -> bool {
+    let toks = p.toks;
+    let word = |p: &P, k: usize, ws: &[&str]| matches!(p.peek(k), Some(T::Id(x)) if ws.contains(&x.as_str()));
+    let k = usize::from(p.is_id(0, "declare"));
+    if !(word(p, k, &["function", "class", "enum", "const", "let", "var"]) || p.is_id(k, "async") && p.is_id(k + 1, "function") || p.is_id(k, "abstract") && p.is_id(k + 1, "class")) {
+        return false;
+    }
+    p.i += k;
+    let is_async = p.is_id(0, "async");
+    if is_async {
+        p.i += 1;
+    }
+    if p.is_id(0, "function") {
+        p.i += 1;
+        let generator = p.is_p(0, '*');
+        if generator {
+            p.i += 1;
+        }
+        let name = p.id().unwrap_or_default();
+        let tparams = p.tparams();
+        let params = p.params();
+        let (ret, returns) = p.ret_and_body();
+        if generator {
+            m.left.push(format!("{name} (a generator)"));
+        } else {
+            m.items.push(Item::Func(Func { name, tparams, params, ret, returns, is_static: true, is_async }));
+        }
+    } else if p.is_id(0, "class") || p.is_id(0, "abstract") {
+        if p.is_id(0, "abstract") {
+            p.i += 1;
+        }
+        p.i += 1;
+        let name = p.id().unwrap_or_default();
+        let mut c = Class { name, tparams: p.tparams(), ..Class::default() };
+        while !p.is_p(0, '{') && p.peek(0).is_some() {
+            if p.is_id(0, "extends") {
+                p.i += 1;
+                c.base = p.id();
+            } else if p.is_p(0, '<') || p.is_p(0, '(') {
+                p.skip_group();
+            } else {
+                p.i += 1;
+            }
+        }
+        class_body(p, &mut c, &mut m.left);
+        m.items.push(Item::Class(c));
+    } else if p.is_id(0, "enum") || (p.is_id(0, "const") && p.is_id(1, "enum")) {
+        let at = toks[p.i].at;
+        if p.is_id(0, "const") {
+            p.i += 1;
+        }
+        p.i += 1;
+        let name = p.id().unwrap_or_default();
+        let (vals, js) = enum_body(p, &name);
+        let end = toks[p.i.min(toks.len()) - 1].end;
+        // (a declared one is only a type, gone after stripping)
+        if k == 0 {
+            m.edits.push((at, end, format!("const {name} = {js};")));
+        }
+        match vals {
+            Some(vals) if vals.is_empty() => m.left.push(format!("{name} (an enum with no values)")),
+            Some(vals) => m.items.push(Item::Enum(name, vals)),
+            None => m.left.push(format!("{name} (an enum of other than numbers)")),
+        }
+    } else {
+        p.i += 1;
+        let Some(name) = p.id() else {
+            m.left.push("what a const destructures (name each)".into());
+            p.skip_statement();
+            return true;
+        };
+        let ty = if p.is_p(0, ':') {
+            p.i += 1;
+            p.ty_with(&['=', ';'], |p| p.next_member())
+        } else {
+            String::new()
+        };
+        if p.is_p(0, '=') {
+            p.i += 1;
+            let at = p.i;
+            let lit = p.literal();
+            let simple = p.is_p(0, ';') || p.is_p(0, '}') || p.peek(0).is_none() || matches!(p.peek(0), Some(T::Id(_)));
+            p.i = at;
+            p.skip_statement();
+            match lit.filter(|l| simple && l != "null") {
+                Some(l) => {
+                    let t = if !ty.is_empty() {
+                        ty
+                    } else if l.starts_with('"') {
+                        "string".into()
+                    } else if l == "true" || l == "false" {
+                        "boolean".into()
+                    } else {
+                        "number".into()
+                    };
+                    m.items.push(Item::Const(name, t, l));
+                }
+                None => m.left.push(format!("{name} (a value that isn't a literal)")),
+            }
+        } else {
+            m.left.push(format!("{name} (a value that isn't written here)"));
             p.skip_statement();
         }
     }
-    m
+    true
+}
+
+/// an enum's members: their values, when all are whole numbers, and the enum as a JavaScript object,
+/// with its values' names too (Color[Color.Red] is "Red")
+fn enum_body(p: &mut P, name: &str) -> (Option<Vec<(String, i64)>>, String) {
+    let toks = p.toks;
+    let (mut vals, mut next, mut js) = (Some(Vec::new()), Some(0i64), Vec::new());
+    let mut names: Vec<String> = Vec::new();
+    p.i += 1; // {
+    while !p.is_p(0, '}') && p.peek(0).is_some() {
+        let (n, quoted) = match p.peek(0) {
+            Some(T::Id(x)) => (x.clone(), format!("\"{x}\"")),
+            Some(T::Str(x)) => (x.clone(), p.src[toks[p.i].at..toks[p.i].end].to_string()),
+            _ => {
+                p.i += 1;
+                continue;
+            }
+        };
+        p.i += 1;
+        let mut init = names.last().map_or("0".to_string(), |last| format!("__volt_e[{last}] + 1"));
+        if p.is_p(0, '=') {
+            p.i += 1;
+            let from = p.i;
+            p.skip_value();
+            let value = &toks[from..p.i];
+            let (neg, one) = if value.first().is_some_and(|t| t.t == T::P('-')) { (true, &value[1..]) } else { (false, value) };
+            next = match one {
+                [Tok { t: T::Num(v), .. }] => {
+                    let v = v.replace('_', "");
+                    v.strip_prefix("0x").map_or_else(|| v.parse().ok(), |h| i64::from_str_radix(h, 16).ok()).map(|v: i64| if neg { -v } else { v })
+                }
+                _ => None,
+            };
+            // (a member before it by its own name, or by the enum's)
+            init = String::new();
+            for (k, t) in value.iter().enumerate() {
+                let after_dot = k > 0 && value[k - 1].t == T::P('.');
+                let text = &p.src[t.at..t.end];
+                let text = match &t.t {
+                    T::Id(x) if !after_dot && x == name => "__volt_e".to_string(),
+                    T::Id(x) if !after_dot && names.contains(&format!("\"{x}\"")) => format!("__volt_e[\"{x}\"]"),
+                    _ => text.to_string(),
+                };
+                if k > 0 {
+                    init.push_str(&p.src[value[k - 1].end..t.at]);
+                }
+                init.push_str(&text);
+            }
+        }
+        js.push(format!("put({quoted}, {init});"));
+        match (&mut vals, next) {
+            (Some(vs), Some(v)) => vs.push((n, v)),
+            _ => vals = None,
+        }
+        next = next.and_then(|v| v.checked_add(1));
+        names.push(quoted);
+        if p.is_p(0, ',') {
+            p.i += 1;
+        }
+    }
+    p.i += 1;
+    (vals, format!("(() => {{ const __volt_e = {{}}; const put = (n, v) => {{ __volt_e[n] = v; if (typeof v === \"number\") __volt_e[v] = n; }}; {} return Object.freeze(__volt_e); }})()", js.join(" ")))
 }
 
 fn class_body(p: &mut P, c: &mut Class, left: &mut Vec<String>) {
@@ -797,6 +1111,11 @@ fn class_body(p: &mut P, c: &mut Class, left: &mut Vec<String>) {
                 continue;
             }
             if name == "constructor" {
+                for x in &params {
+                    if let Some(settable) = x.field.filter(|_| !x.ty.is_empty()) {
+                        c.props.push((x.name.clone(), if x.optional { format!("{} | undefined", x.ty) } else { x.ty.clone() }, settable, false));
+                    }
+                }
                 c.ctor = Some(Func { name, tparams: vec![], params, ret: None, returns: false, is_static: true, is_async: false });
             } else if let Some(a) = accessor {
                 // get x(): T and set x(v: T)
@@ -812,13 +1131,13 @@ fn class_body(p: &mut P, c: &mut Class, left: &mut Vec<String>) {
             // a field: name: T = init;
             let ty = if p.is_p(0, ':') {
                 p.i += 1;
-                p.ty(&['=', ';', '}'])
+                p.ty_with(&['=', ';', '}'], |p| p.next_member())
             } else {
                 String::new()
             };
             if p.is_p(0, '=') {
                 p.i += 1;
-                p.ty(&[';', '}']);
+                p.skip_value();
             }
             if p.is_p(0, ';') {
                 p.i += 1;
@@ -859,6 +1178,7 @@ enum JT {
     Prim(&'static str),
     List(&'static str),
     Opt(&'static str),
+    // (classes, enums and structs by their Volt names)
     /// a class (a generic one's own type, Box<T>, only as its constructor's result)
     Obj(String),
     Enum(String),
@@ -1012,12 +1332,12 @@ impl Gen<'_> {
             return self.jt_at(&if nullable { format!("{a} | null") } else { a.clone() }, tps, depth + 1);
         }
         if self.enums.contains(one) && !nullable {
-            return Some(JT::Enum(one.to_string()));
+            return Some(JT::Enum(volt_name(one)));
         }
         if self.structs.contains(one) && !nullable {
-            return Some(JT::Struct(one.to_string()));
+            return Some(JT::Struct(volt_name(one)));
         }
-        self.objs.contains(one).then(|| JT::Obj(one.to_string()))
+        self.objs.contains(one).then(|| JT::Obj(volt_name(one)))
     }
 
     /// a callback's type, (a: A, b: B) => R, of values that cross one at a time (no arrays, no
@@ -1076,6 +1396,8 @@ impl Gen<'_> {
                 continue;
             }
             match fields_of(&all, s, 0) {
+                Ok(fs) if fs.iter().map(|f| volt_name(&f.0)).collect::<BTreeSet<_>>().len() < fs.len() => left.push(format!("{} (two of its fields have one Volt name)", s.name)),
+                Ok(_) if raw.keys().chain(&self.objs).chain(&self.enums).any(|x: &String| volt_name(x) == volt_name(&s.name)) => left.push(format!("{} (another type has its Volt name)", s.name)),
                 Ok(fs) => {
                     raw.insert(s.name.clone(), fs);
                 }
@@ -1101,8 +1423,8 @@ impl Gen<'_> {
                 out.insert(n.clone(), ts);
             }
             if bad.is_none() {
-                let held: BTreeMap<String, Vec<JT>> = out.iter().map(|(n, ts): (&String, &Vec<(String, JT)>)| (n.clone(), ts.iter().map(|x| x.1.clone()).collect())).collect();
-                bad = out.keys().find(|n| holds(&held, n, n, 0)).map(|n| (n.clone(), format!("{n} (it holds itself)")));
+                let held: BTreeMap<String, Vec<JT>> = out.iter().map(|(n, ts): (&String, &Vec<(String, JT)>)| (volt_name(n), ts.iter().map(|x| x.1.clone()).collect())).collect();
+                bad = out.keys().find(|n| holds(&held, &volt_name(n), &volt_name(n), 0)).map(|n| (n.clone(), format!("{n} (it holds itself)")));
             }
             match bad {
                 Some((n, why)) => {
@@ -1117,10 +1439,10 @@ impl Gen<'_> {
     /// an object type's struct, and its js_rt converters (an object of its fields; a field the
     /// object doesn't have is undefined, which an optional field takes as null)
     fn struct_glue(&self, n: &str, fs: &[(String, JT)]) -> (String, String) {
-        let alias = self.alias;
+        let (alias, vn) = (self.alias, volt_name(n));
         let mut body = String::new();
-        let mut of = format!("    fn of_any(x: {alias}::{n}&) -> js::JSValueRef {{\n        val o = js::JSObjectMake(ctx, null, null);\n");
-        let mut from = format!("    fn from_js(v: js::JSValueRef) -> {alias}::{n} {{\n        val o = obj(v);\n");
+        let mut of = format!("    fn of_any(x: {alias}::{vn}&) -> js::JSValueRef {{\n        val o = js::JSObjectMake(ctx, null, null);\n");
+        let mut from = format!("    fn from_js(v: js::JSValueRef) -> {alias}::{vn} {{\n        val o = obj(v);\n");
         let mut lit = Vec::new();
         for (f, t) in fs {
             let vf = volt_name(f);
@@ -1148,7 +1470,7 @@ impl Gen<'_> {
         }
         of.push_str("        return o;\n    }\n");
         let _ = write!(from, "        return {{ {} }};\n    }}\n", lit.join(", "));
-        (format!("\n// the object type {n}: a struct, copied to and from a JavaScript object\nstruct {n} {{\n{body}}}\n"), of + &from)
+        (format!("\n// the object type {n}: a struct, copied to and from a JavaScript object\nstruct {vn} {{\n{body}}}\n"), of + &from)
     }
 
     fn ty_in(t: &JT) -> String {
@@ -1239,10 +1561,10 @@ impl Gen<'_> {
             JT::Prim(p) => (vec![], format!("js_rt::of_{p}({v})"), vec![]),
             JT::List("str") => (vec![], format!("js_rt::of_strs({v})"), vec![]),
             // the array's numbers (or booleans) come back
-            JT::List(p) => (vec![format!("val {v}_a = js_rt::of_{p}s({v});")], format!("{v}_a"), vec![format!("js_rt::back_{p}s({v}_a, {v});")]),
+            JT::List(p) => (vec![format!("val j_{v}_a = js_rt::of_{p}s({v});")], format!("j_{v}_a"), vec![format!("js_rt::back_{p}s(j_{v}_a, {v});")]),
             JT::Opt(p) => (vec![], format!("js_rt::of_opt_{p}({v})"), vec![]),
             JT::Obj(_) => (vec![], format!("js_rt::of_obj({v}.o.v)"), vec![]),
-            JT::Enum(n) => (vec![], format!("js_rt::of_num(@cast<f64>(js_rt::tag_{n}({v})))"), vec![]),
+            JT::Enum(n) => (vec![], format!("js_rt::of_num(@cast<f64>(js_rt::enum_tag_{n}({v})))"), vec![]),
             JT::Void => (vec![], "js_rt::undefined()".into(), vec![]),
             JT::Struct(_) | JT::Gen(_) => (vec![], format!("js_rt::of_any(&{v})"), vec![]),
             JT::Many(_) => (vec![], format!("js_rt::of_list({v})"), vec![]),
@@ -1259,7 +1581,7 @@ impl Gen<'_> {
             JT::List(p) => vec![format!("return js_rt::to_{p}s(j_r);")],
             JT::Opt(p) => vec!["if (js_rt::is_nothing(j_r)) {".into(), "    return null;".into(), "}".into(), format!("return js_rt::to_{p}(j_r);")],
             JT::Obj(n) => vec![format!("val j_v: {n} = {{ o: js_rt::keep(j_r) }};"), "return j_v;".into()],
-            JT::Enum(n) => vec![format!("return js_rt::of_{n}(js_rt::to_num(j_r));")],
+            JT::Enum(n) => vec![format!("return js_rt::enum_of_{n}(js_rt::to_num(j_r));")],
             JT::Struct(_) | JT::Gen(_) => vec!["return js_rt::from_js(j_r);".into()],
             JT::Many(e) => vec![format!("return js_rt::to_list<{}>(j_r);", Self::ty_out(e))],
             JT::Fn(..) => vec![],
@@ -1291,7 +1613,7 @@ impl Gen<'_> {
             Some(r) if r.starts_with("Promise<") && r.ends_with('>') => (Some(&r["Promise<".len()..r.len() - 1]), true),
             r => (r, f.is_async),
         };
-        let cty = cls.map(|(c, t)| class_ty(c, t));
+        let cty = cls.map(|(c, t)| class_ty(&volt_name(c), t));
         let ret = if ctor {
             JT::Obj(cty.clone().unwrap_or_default())
         } else {
@@ -1302,6 +1624,7 @@ impl Gen<'_> {
             }
         };
         let (mut params, mut pre, mut args, mut post) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut names = BTreeSet::new();
         for (i, p) in f.params.iter().enumerate() {
             if p.rest || p.name.is_empty() {
                 return Err(format!("{what} (a rest or destructured parameter)"));
@@ -1317,7 +1640,11 @@ impl Gen<'_> {
             if p.optional && matches!(t, JT::Fn(..) | JT::Struct(_) | JT::Gen(_) | JT::Many(_)) {
                 return Err(format!("{what} (parameter {} is optional: a callback, object type or type parameter can't be absent)", p.name));
             }
-            let vn = Self::param_name(&p.name, i);
+            let mut vn = Self::param_name(&p.name, i);
+            // (match and match_ are one in Volt)
+            while !names.insert(vn.clone()) {
+                vn.push('_');
+            }
             let default = match (&p.default, &t) {
                 (Some(d), JT::Prim(_)) if d != "null" => format!(" = {d}"),
                 (Some(d), JT::Opt(_)) => format!(" = {d}"),
@@ -1333,7 +1660,7 @@ impl Gen<'_> {
         let vn = if ctor { "new".to_string() } else { volt_name(&f.name) };
         let is_static = ctor || f.is_static;
         if !seen.insert(format!("{vn} {is_static}")) {
-            return Err(format!("{what} (another function has its Volt name)"));
+            return Err(format!("{what} (another declaration has its Volt name)"));
         }
         let gp = generics(&tps);
         let head = match (&cty, is_static) {
@@ -1381,7 +1708,7 @@ impl Gen<'_> {
     fn prop(&self, (c, tps): (&str, &[String]), (name, ty, settable, is_static): &(String, String, bool, bool), taken: &BTreeSet<String>) -> Result<String, String> {
         let what = format!("{c}.{name}");
         let t = self.jt(ty, tps).filter(|t| !matches!(t, JT::Void | JT::Fn(..))).ok_or(format!("{what} (its type)"))?;
-        let (cty, gp) = (class_ty(c, tps), generics(tps));
+        let (cty, gp) = (class_ty(&volt_name(c), tps), generics(tps));
         let vn = volt_name(name);
         if taken.contains(&vn) {
             return Err(format!("{what} (a method has its name)"));
@@ -1421,25 +1748,42 @@ fn func(head: &str, lines: &[String]) -> String {
 
 fn generate(alias: &str, m: &Module, header: &Path, script: &Path) -> String {
     let mut left = m.left.clone();
+    // two of the module's names can be one in Volt (match and match_)
+    let mut names: BTreeSet<String> = ["js_rt".to_string()].into();
+    let mut items = Vec::new();
+    for i in &m.items {
+        if !matches!(i, Item::Class(_) | Item::Enum(..)) || names.insert(volt_name(i.name())) {
+            items.push(i);
+        } else {
+            left.push(format!("{} ({})", i.name(), if i.name() == "js_rt" { "the glue's own name" } else { "another type has its Volt name" }));
+        }
+    }
     let mut g = Gen {
         alias,
-        enums: m.items.iter().filter_map(|i| if let Item::Enum(n, _) = i { Some(n.clone()) } else { None }).collect(),
-        objs: m.items.iter().filter_map(|i| if let Item::Class(c) = i { (c.name != "js_rt" && c.tparams.is_empty()).then(|| c.name.clone()) } else { None }).collect(),
+        enums: items.iter().filter_map(|i| if let Item::Enum(n, _) = i { Some(n.clone()) } else { None }).collect(),
+        objs: items.iter().filter_map(|i| if let Item::Class(c) = i { c.tparams.is_empty().then(|| c.name.clone()) } else { None }).collect(),
         structs: BTreeSet::new(),
         aliases: m.items.iter().filter_map(|i| if let Item::Alias(n, t) = i { Some((n.clone(), t.clone())) } else { None }).collect(),
         fns: RefCell::default(),
     };
     let structs = g.plain_structs(m, &mut left);
     let (mut decls, mut helpers) = (String::new(), String::new());
-    let mut seen = BTreeSet::new();
-    for item in &m.items {
+    // (a function can't have a type's name in Volt)
+    let mut seen: BTreeSet<String> = names.iter().cloned().chain(structs.keys().map(|n| volt_name(n))).map(|n| format!("{n} true")).collect();
+    for item in items {
         match item {
-            Item::Enum(n, vals) => {
+            Item::Enum(en, vals) => {
+                let n = &volt_name(en);
+                let mut variants = BTreeSet::new();
                 let mut body = String::new();
-                let mut tag = format!("    fn tag_{n}(x: {alias}::{n}) -> i64 {{\n        match (x) {{\n");
-                let mut of = format!("    fn of_{n}(x: f64) -> {alias}::{n} {{\n");
+                let mut tag = format!("    fn enum_tag_{n}(x: {alias}::{n}) -> i64 {{\n        match (x) {{\n");
+                let mut of = format!("    fn enum_of_{n}(x: f64) -> {alias}::{n} {{\n");
                 for (v, k) in vals {
                     let vv = volt_name(v);
+                    if !variants.insert(vv.clone()) || vals.iter().find(|x| x.1 == *k).is_some_and(|x| x.0 != *v) {
+                        left.push(format!("{en}.{v} (another member has its {})", if body.contains(&format!("= {k},")) { "value" } else { "Volt name" }));
+                        continue;
+                    }
                     let _ = writeln!(body, "    {vv} = {k},");
                     let _ = writeln!(tag, "            .{vv} => {{ return {k}; }},");
                     let _ = writeln!(of, "        if (x == {k}.0) {{\n            return {alias}::{n}::{vv};\n        }}");
@@ -1448,8 +1792,8 @@ fn generate(alias: &str, m: &Module, header: &Path, script: &Path) -> String {
                 let _ = write!(of, "        @panic(std::fmt::format(\"JavaScript gave back a {n} that isn't one: {{}}\", x).as_str());\n    }}\n");
                 helpers.push_str(&tag);
                 helpers.push_str(&of);
-                let _ = write!(helpers, "    fn of_any(x: {alias}::{n}&) -> js::JSValueRef {{\n        return of_num(@cast<f64>(tag_{n}(*x)));\n    }}\n    fn from_js(v: js::JSValueRef) -> {alias}::{n} {{\n        return of_{n}(to_num(v));\n    }}\n");
-                let _ = write!(decls, "\n// the enum {n}\nenum {n}: i64 {{\n{body}}}\n");
+                let _ = write!(helpers, "    fn of_any(x: {alias}::{n}&) -> js::JSValueRef {{\n        return of_num(@cast<f64>(enum_tag_{n}(*x)));\n    }}\n    fn from_js(v: js::JSValueRef) -> {alias}::{n} {{\n        return enum_of_{n}(to_num(v));\n    }}\n");
+                let _ = write!(decls, "\n// the enum {en}\nenum {n}: i64 {{\n{body}}}\n");
             }
             Item::Struct(s) => {
                 if let Some(fs) = structs.get(&s.name) {
@@ -1459,7 +1803,6 @@ fn generate(alias: &str, m: &Module, header: &Path, script: &Path) -> String {
                 }
             }
             Item::Alias(..) => {}
-            Item::Class(c) if c.name == "js_rt" => left.push("js_rt (the glue's own name)".into()),
             Item::Class(own) => {
                 // what it inherits: its bases' methods, fields and accessors it doesn't have, and
                 // a constructor when it writes none
@@ -1489,18 +1832,26 @@ fn generate(alias: &str, m: &Module, header: &Path, script: &Path) -> String {
                 let c = &c;
                 let n = &c.name;
                 let tps = c.tparams.as_slice();
-                let (cty, gp) = (class_ty(n, tps), generics(tps));
-                let _ = write!(decls, "\n// the class {n}: a reference to an object (a copy refers to the same one)\n{gp}struct {n} {{\n    o: js_rt::ref = {{}};\n}}\n\n{gp}attach fn is_null(this: {cty}&) -> bool {{\n    return this.o.v == null;\n}}\n");
+                let vn = volt_name(n);
+                let (cty, gp) = (class_ty(&vn, tps), generics(tps));
+                let _ = write!(decls, "\n// the class {n}: a reference to an object (a copy refers to the same one)\n{gp}struct {vn} {{\n    o: js_rt::ref = {{}};\n}}\n\n{gp}attach fn is_null(this: {cty}&) -> bool {{\n    return this.o.v == null;\n}}\n");
                 if tps.is_empty() {
-                    let _ = write!(helpers, "    fn of_any(x: {alias}::{n}&) -> js::JSValueRef {{\n        return of_obj(x.o.v);\n    }}\n    fn from_js(v: js::JSValueRef) -> {alias}::{n} {{\n        return {{ o: keep(v) }};\n    }}\n");
+                    let _ = write!(helpers, "    fn of_any(x: {alias}::{vn}&) -> js::JSValueRef {{\n        return of_obj(x.o.v);\n    }}\n    fn from_js(v: js::JSValueRef) -> {alias}::{vn} {{\n        return {{ o: keep(v) }};\n    }}\n");
                 }
                 // its bases, as far as the module has them
                 let mut b = c.base.clone();
+                // (the glue's own methods)
+                let mut cs: BTreeSet<String> = ["is_null false".to_string()].into();
+                let mut taken: BTreeSet<String> = c.methods.iter().map(|f| volt_name(&f.name)).chain(["is_null".to_string()]).collect();
                 while let Some(s) = b.filter(|s| g.objs.contains(s)) {
-                    let _ = write!(decls, "\n// as a {s}: the same object\n{gp}attach fn as_{s}(this: {cty}&) -> {s} {{\n    return {{ o: copy this.o }};\n}}\n");
+                    let vs = volt_name(&s);
+                    if !cs.insert(format!("as_{vs} false")) {
+                        break;
+                    }
+                    taken.insert(format!("as_{vs}"));
+                    let _ = write!(decls, "\n// as a {s}: the same object\n{gp}attach fn as_{vs}(this: {cty}&) -> {vs} {{\n    return {{ o: copy this.o }};\n}}\n");
                     b = m.items.iter().find_map(|i| if let Item::Class(x) = i { (x.name == s).then(|| x.base.clone()).flatten() } else { None });
                 }
-                let mut cs = BTreeSet::new();
                 let ctor = c.ctor.clone().unwrap_or(Func { name: "constructor".into(), tparams: vec![], params: vec![], ret: None, returns: false, is_static: true, is_async: false });
                 match g.func(Some((n, tps)), &ctor, true, &mut cs) {
                     Ok(t) => {
@@ -1508,7 +1859,6 @@ fn generate(alias: &str, m: &Module, header: &Path, script: &Path) -> String {
                     }
                     Err(why) => left.push(why),
                 }
-                let taken: BTreeSet<String> = c.methods.iter().map(|f| volt_name(&f.name)).collect();
                 for f in &c.methods {
                     match g.func(Some((n, tps)), f, false, &mut cs) {
                         Ok(t) => {
@@ -1533,6 +1883,7 @@ fn generate(alias: &str, m: &Module, header: &Path, script: &Path) -> String {
                 Err(why) => left.push(why),
             },
             Item::Const(n, t, v) => match g.jt(t, &[]) {
+                Some(JT::Prim(_)) if !seen.insert(format!("{} true", volt_name(n))) => left.push(format!("{n} (another declaration has its Volt name)")),
                 Some(JT::Prim(p)) => {
                     let _ = write!(decls, "\nval {}: {} = {v};\n", volt_name(n), volt_prim(p));
                 }
@@ -1878,12 +2229,12 @@ mod tests {
         assert!(noted.ret.is_none() && noted.returns);
         let Item::Class(c) = &m.items[6] else { panic!() };
         assert_eq!(c.base.as_deref(), Some("Base"));
-        assert_eq!(c.props, [("name".to_string(), "string".to_string(), true, false), ("sides".to_string(), "number[]".to_string(), false, false), ("made".to_string(), "number".to_string(), true, true), ("count".to_string(), "number".to_string(), true, false)]);
+        assert_eq!(c.props, [("name".to_string(), "string".to_string(), true, false), ("sides".to_string(), "number[]".to_string(), false, false), ("made".to_string(), "number".to_string(), true, true), ("extra".to_string(), "number | undefined".to_string(), true, false), ("count".to_string(), "number".to_string(), true, false)]);
         assert_eq!(c.methods.iter().map(|f| (f.name.as_str(), f.is_static, f.is_async)).collect::<Vec<_>>(), [("perimeter", false, false), ("origin", true, false), ("later", false, true)]);
         assert_eq!(c.ctor.as_ref().unwrap().params.len(), 2);
         assert_eq!(m.left, ["the default export (only named exports reach Volt)"]);
         let out = rewrite(src, &m.edits).unwrap();
-        assert!(out.contains("const Color = Object.freeze({ Red: 0, Green: 5, Blue: 6 });") && !out.contains("export") && !out.contains("import"), "{out}");
+        assert!(out.contains("put(\"Red\", 0); put(\"Green\", 5); put(\"Blue\", __volt_e[\"Green\"] + 1); return Object.freeze(__volt_e); })();") && !out.contains("export") && !out.contains("import"), "{out}");
         let g = Gen { alias: "geo", enums: ["Color".to_string()].into(), objs: ["Shape".to_string()].into(), structs: ["Size".to_string()].into(), aliases: [("Id".to_string(), "number".to_string())].into(), fns: RefCell::default() };
         assert_eq!(g.jt("number | undefined", &[]), Some(JT::Opt("num")));
         assert_eq!(g.jt("Array<string>", &[]), Some(JT::List("str")));
