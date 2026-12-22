@@ -125,6 +125,7 @@ struct cpp_gen {
     pending: std::vec<std::string> = {};
     inst_src: std::string = {};   // the headers and clang's arguments, for the probes (once probe_head
     inst_files: std::string = {}; // the files they came to (read_files)
+    enumerators: std::vec<unnamed_const> = {}; // unnamed enums' (add_enumerators)
     in_field: bool = false;       // a field's type is asked for: where it is counts, not what C++ calls it
     inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
     head_asked: bool = false;
@@ -7568,6 +7569,7 @@ fn dir_name(q: str) -> std::string {
 attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
     val name = cursor_name(c);
     if (name.len() == 0 || clang::clang_Cursor_isAnonymous(c) != 0) {
+        this.unnamed_enum(c);
         return;
     }
     val none: std::vec<str> = {};
@@ -7628,6 +7630,107 @@ attach fn enum_decl(this: cpp_gen&, c: clang::CXCursor) -> void {
         }
         this.line(fmt4("val {}: {} = {}::{};", move own, copy vn, copy vn, copy a.1).as_str());
     }
+}
+
+// an enumerator of an unnamed enum: a constant in the namespace `at` (a::b::), a class's in one of its
+// name
+struct unnamed_const {
+    at: std::string;
+    name: std::string;
+    value: i128;
+    cpp: std::string; // C++'s name for it, for a comment
+}
+
+// an unnamed enum's names, kept for add_enumerators
+attach fn unnamed_enum(this: cpp_gen&, c: clang::CXCursor) -> void {
+    val scope = clang::clang_getCursorSemanticParent(c);
+    var at: std::string = {};
+    var up = scope;
+    loop {
+        val k = clang::clang_getCursorKind(up);
+        if (k == clang::CXCursor_TranslationUnit || clang::clang_Cursor_isNull(up) != 0) {
+            break;
+        }
+        if (k == clang::CXCursor_ClassDecl || k == clang::CXCursor_StructDecl) {
+            // (its whole path; one in a class Volt has no type for, or in an unnamed one, has no name)
+            val path = this.classes.get(cpp_qual(up).as_str()) ?? return;
+            at = fmt2("{}::{}", S(*path), move at);
+            break;
+        }
+        val name = cursor_name(up);
+        // (extern "C" and export blocks have no name, and an inline namespace is its parent's)
+        if (k == clang::CXCursor_Namespace && name.len() > 0 && clang::clang_Cursor_isInlineNamespace(up) == 0) {
+            at = fmt2("{}::{}", if (name.as_str() == "std") S("stdcxx") else vname(name.as_str()), move at);
+        }
+        up = clang::clang_getCursorSemanticParent(up);
+    }
+    var cpp = cpp_qual(scope);
+    if (cpp.len() > 0) {
+        cpp.append("::");
+    }
+    for (e&) in children(c).items() {
+        if (clang::clang_getCursorKind(*e) == clang::CXCursor_EnumConstantDecl) {
+            val n = cursor_name(*e);
+            put(&this.enumerators, { at: copy at, name: vname(n.as_str()), value: enum_value(*e), cpp: fmt2("{}{}", copy cpp, copy n) });
+        }
+    }
+}
+
+// those in an extern "C" block (the rest of one isn't imported)
+attach fn linked_enums(this: cpp_gen&, c: clang::CXCursor) -> void {
+    for (ch&) in children(c).items() {
+        val k = clang::clang_getCursorKind(*ch);
+        if (k == clang::CXCursor_LinkageSpec) {
+            this.linked_enums(*ch);
+        } else if (k == clang::CXCursor_EnumDecl && !this.skip(*ch) && cursor_name(*ch).len() == 0) {
+            this.unnamed_enum(*ch);
+        }
+    }
+}
+
+// a C++ import's unnamed enums' constants, each an integer of the type C's import gives it. They come
+// once the rest is declared in namespace ns, one whose name is taken by then (a struct's, a macro's, one
+// Volt made) left out
+attach fn add_enumerators(this: checker&, all: std::vec<unnamed_const>&, ns: u32, file: str) -> compile_error!void {
+    var out: std::string = {};
+    var seen: std::map<str, bool> = {};
+    for (e&) in all.items() {
+        var n = ns;
+        var there = true; // (its namespace is: a class's may be new)
+        var rest = e.at.as_str();
+        while (there && rest.len > 0) {
+            val end = rest.find("::") ?? break;
+            val c = this.ns(n).children.get(rest[0..end]);
+            if (c) {
+                n = *c;
+            } else {
+                there = false;
+            }
+            rest = rest[end + 2..rest.len];
+        }
+        val key = fmt2("{}{}", copy e.at, copy e.name);
+        var taken = seen.get(key.as_str()) != null;
+        if (there) {
+            taken = taken || this.ns(n).names.get(e.name.as_str()) != null || this.ns(n).children.get(e.name.as_str()) != null;
+        }
+        if (taken) {
+            out.append(fmt2("// left out: {} (something else is {})\n", copy e.cpp, copy key).as_str());
+            continue;
+        }
+        seen.put(this.intern(copy key), true);
+        val v = enumerator(e.value);
+        val of = if (v.long) (if (v.unsigned) "u64" else "i64") else (if (v.unsigned) "u32" else "i32");
+        val line = fmt3("val {}: {} = {};", copy e.name, S(of), num(e.value));
+        if (e.at.len() > 0) {
+            out.append(fmt2("namespace {} {{ {} }}\n", S(e.at.as_str()[0..e.at.len() - 2]), move line).as_str());
+        } else {
+            out.append(fmt("{}\n", move line).as_str());
+        }
+    }
+    if (out.len() == 0) {
+        return;
+    }
+    return this.cpp_side(move out, ns, file);
 }
 
 // does c declare something named n itself?
@@ -7942,6 +8045,8 @@ attach fn emit(this: cpp_gen&, c: clang::CXCursor) -> void {
             }
         } else if (k == clang::CXCursor_EnumDecl) {
             this.enum_decl(*ch);
+        } else if (k == clang::CXCursor_LinkageSpec) {
+            this.linked_enums(*ch);
         } else if (k == clang::CXCursor_FunctionDecl || k == clang::CXCursor_FunctionTemplate) {
             this.function(*ch);
         } else if (k == clang::CXCursor_MacroDefinition && clang::clang_Cursor_isMacroFunctionLike(*ch) != 0 && clang::clang_Cursor_isMacroBuiltin(*ch) == 0 && this.scope.len() == 0 && !this.skip(*ch)) {
@@ -8701,21 +8806,30 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     g.flush_instances();
     g.out.append(g.thunks.as_str());
     val n = this.ns_child(ns, alias);
-    // kept for the calls made per use (cpp_dyn_call)
-    // it's Volt source like any other: lexed, parsed and declared in namespace `alias`
     var fname = S("<use cpp as ");
     fname.append(alias);
     fname.push('>');
-    // VOLT_SHOW_CPP=1 prints it: what the headers became
-    if (std::process::env("VOLT_SHOW_CPP") != null) {
-        std::eprint("{}", g.out);
-    }
-    put(&this.c_texts, copy g.out);
-    g.out = {};
+    val file = this.intern(move fname);
+    var side: std::string = {};
+    swap(&side, &g.out);
+    var consts: std::vec<unnamed_const> = {};
+    swap(&consts, &g.enumerators);
     // kept for the calls made per use (cpp_dyn_call)
     put(&this.cpp_ctxs, { ns: n, src: copy src, args: copy args, gen: move g, tu: move tu, unit: unit, imported: true });
+    try this.cpp_side(move side, n, file);
+    return this.add_enumerators(&consts, n, file);
+}
+
+// the Volt side of a C++ import, declared in namespace ns: it's Volt source like any other, a file of
+// this name, lexed and parsed
+attach fn cpp_side(this: checker&, side: std::string, ns: u32, name: str) -> compile_error!void {
+    // VOLT_SHOW_CPP=1 prints it: what the headers became
+    if (std::process::env("VOLT_SHOW_CPP") != null) {
+        std::eprint("{}", side);
+    }
+    put(&this.c_texts, move side);
     val text = this.c_texts.at(this.c_texts.len - 1).as_str();
-    put(this.files, { name: this.intern(move fname), text: text });
+    put(this.files, { name: name, text: text });
     val file = @cast<u32>(this.files.len - 1);
     var toks = try lex(text, file);
     var names: std::map<str, bool> = {};
@@ -8725,7 +8839,7 @@ attach fn import_cpp(this: checker&, headers: std::vec<std::string>&, alias: str
     // (kept as long as the items: their string literals point into the tokens)
     put(&this.import_toks, move toks);
     put(&this.cpp_items, bx(move items));
-    return this.collect(*this.cpp_items.at(this.cpp_items.len - 1), n);
+    return this.collect(*this.cpp_items.at(this.cpp_items.len - 1), ns);
 }
 
 // ---------- C++20 modules ----------

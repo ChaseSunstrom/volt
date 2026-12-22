@@ -3889,6 +3889,18 @@ fn cpp_unnamed() {
 }
 
 #[test]
+fn cpp_unnamed_enum() {
+    // an unnamed enum's names are integer constants of the types C's import gives them, a class's by
+    // its name (ring::N); one whose name something else has is left out, the rest of the header kept
+    let e = Env::new("cpp-unnamed-enum");
+    let want = "12 13 -3 2147483648 4294967296\n-9223372036854775808 18446744073709551615\ntrue true true true true true\n\
+                i32 u32 i32 i64 u64\ni32 u32 i32 i64 u64\n8080 144 3 64 255 21\n4 4 4 10 4\n2 1099511627776 2 16 6\ntrue true 24\n6 3 8\n";
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_unnamed_enum.volt", "--backend", backend]), "voltc run cpp_unnamed_enum.volt"), want, "{backend}");
+    }
+}
+
+#[test]
 fn cpp_template_tag() {
     // a template's instance with an argument its Volt generic has no place for, or would give C++ back
     // as another type (a char as signed char), is a type of its own
