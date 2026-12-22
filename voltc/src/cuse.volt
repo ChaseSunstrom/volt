@@ -296,8 +296,16 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
     var shown = S(""); // the call, as C types
     var rt: clang::CXType? = null;
     var tu: clang_tu = { index: null, tu: null }; // (its types are read after the loop)
-    val alts: bool[2] = { false, true };
-    for (alt) in alts {
+    // (with the macros $CC has first, then clang's own: c_probes)
+    var callees: std::vec<str> = {};
+    put(&callees, callee);
+    val own = c_redefined(&x.d, &callees);
+    for (n) in 0..4 {
+        val alt = n >= 2;
+        val redefined = n % 2 == 0;
+        if (redefined && own.len() == 0) {
+            continue;
+        }
         cts = {};
         var retry = false;
         for (a&) in cargs.items() {
@@ -307,6 +315,9 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         }
         var text = copy x.src;
         text.push('\n');
+        if (redefined) {
+            text.append(own.as_str());
+        }
         var call = fmt("{}(", S(callee));
         shown = copy call;
         for (i) in 0..cts.len {
@@ -333,7 +344,7 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         tu = clang_parse(main, text.as_str(), &copts);
         val errs = tu.errors_text(main) ?? S("");
         if (errs.len() > 0) {
-            if (!alt && retry) {
+            if (redefined || (!alt && retry)) {
                 continue;
             }
             return fail(span, fmt2("C can't make this call, {}:\n{}", copy shown, copy errs));

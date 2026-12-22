@@ -1910,6 +1910,13 @@ attach fn top(this: cparser&) -> void {
         this.d.unread = this.d.unread || this.t.len > 0;
         return;
     }
+    var is_const = false;
+    var is_volatile = false;
+    for (t&) in this.t[0..this.i] {
+        is_const = is_const || is_id(t, "const") || is_id(t, "__const");
+        is_volatile = is_volatile || is_id(t, "volatile") || is_id(t, "__volatile__");
+    }
+    is_const = is_const && !is_volatile;
     loop {
         if (this.peek() == null || this.is(";")) {
             return;
@@ -1922,18 +1929,37 @@ attach fn top(this: cparser&) -> void {
         var dc = got ?? return;
         val name = dc.name ?? return;
         if (this.eat("=")) {
-            if (is_constexpr) {
-                val v = const_eval(this.t[this.i..this.t.len], this.d);
-                if (v) {
-                    this.d.env.put(name, v);
-                    put(&this.d.consts, { name: name, v: v });
-                    return;
+            val from = this.i;
+            while (this.peek() != null && !this.is(",") && !this.is(";")) {
+                if (this.is("(") || this.is("[") || this.is("{")) {
+                    this.skip_group();
+                } else {
+                    this.i += 1;
                 }
             }
-            if (!starts_with(name, "__")) {
+            // a constant: constexpr, or a const number (static const int LIMIT = 8;)
+            var v: cnum? = null;
+            if (is_constexpr) {
+                v = const_eval(this.t[from..this.i], this.d);
+            } else if (is_const) {
+                val tn = this.d.number_type(&dc.ty) ?? "";
+                if (tn.len > 0 && prim_bytes(tn) <= 8) {
+                    val x = const_eval(this.t[from..this.i], this.d);
+                    if (x) {
+                        v = cast_num(x, tn);
+                    }
+                }
+            }
+            if (v) {
+                this.d.env.put(name, v);
+                put(&this.d.consts, { name: name, v: v });
+            } else if (!starts_with(name, "__")) {
                 this.d.own_var(name);
             }
-            return;
+            if (!this.eat(",")) {
+                return;
+            }
+            continue;
         }
         if (this.d.kr) {
             this.kr_params(&dc);
