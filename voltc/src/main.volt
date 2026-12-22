@@ -866,7 +866,7 @@ fn compile_with(c: cli&, s: sources&, shim: shim_src*) -> std::box<checker> {
             die(copy e);
         }
     }
-    if (chk.c_includes.len > 0 || chk.c_units.len > 0) {
+    if (chk.c_parts.len > 0) {
         c.c_unit_std = chk.c_own_std(); // Volt's C includes the C imports' headers: their standard
     }
     return chk;
@@ -1495,7 +1495,7 @@ fn cpp_objects(chk: checker&, c: cli&, dir: str) -> std::vec<std::string> {
         src.append(fmt("/volt_c_{}.c", unum(@cast<u64>(u))).as_str());
         var obj = S(dir);
         obj.append(fmt("/volt_c_{}.o", unum(@cast<u64>(u))).as_str());
-        var text = copy *chk.c_unit_text.at(u);
+        var text = chk.c_kept_unit(@cast<u32>(u));
         if (chk.c_unit_weak.at(u).len() > 0) {
             text.append("\n/* functions nothing defines: a stub that says so */\n__attribute__((constructor)) static void volt_c_check(void) {\n");
             text.append(chk.c_unit_weak.at(u).as_str());
@@ -1886,7 +1886,7 @@ fn llvm_exe(chk: checker&, out: str, c: cli&) -> bool {
     var inputs: std::vec<str> = {};
     put(&inputs, obj.as_str());
     var rt_o = S("");
-    if (chk.c_includes.len == 0 && hdr.len == 0 && link_args_only(&c.cc_args) && cache_base().as_str() != "/tmp/volt-cache") {
+    if (!chk.c_in_own() && hdr.len == 0 && link_args_only(&c.cc_args) && cache_base().as_str() != "/tmp/volt-cache") {
         // the same runtime as every other program's: compiled once, then from the user's cache
         // (not a shared /tmp one, where another user could leave an object to be linked in)
         rt_o = runtime_object(rt_text.as_str(), c, dir.as_str());

@@ -11,8 +11,7 @@ struct c_ctx {
     ns: u32;                         // the import's namespace
     src: std::string;                // its #include lines
     standard: str;
-    keep: bool;                      // its C is in a unit of its standard's (kept), not Volt's own
-    kept: u32;
+    part: u32;                       // where its C is (c_parts)
     d: cdecls;
     names: std::map<str, str>;       // struct tag -> Volt name
     c_names: std::map<str, str>;     // struct tag -> C name
@@ -35,12 +34,9 @@ struct c_arg {
 
 // import imp's per-use names, declared in namespace n: each a stub fn that takes anything, whose
 // calls c_dyn_call makes; and where its context's import is
-attach fn c_per_use(this: checker&, imp: c_imported&, n: u32, keep: bool, kept: u32, span: span) -> compile_error!void {
+attach fn c_per_use(this: checker&, imp: c_imported&, n: u32, span: span) -> compile_error!void {
     val k = imp.ctx ?? return;
-    val x = this.c_ctxs.at(k);
-    x.ns = n;
-    x.keep = keep;
-    x.kept = kept;
+    this.c_ctxs.at(k).ns = n;
     for (name) in imp.per_use.items() {
         // the same header used twice in one namespace (voltc's clang.volt and cppimport.volt):
         // one stub (two would be two C definitions of it in a package)
@@ -54,8 +50,18 @@ attach fn c_per_use(this: checker&, imp: c_imported&, n: u32, keep: bool, kept: 
         put(&attrs, { kind: expr_kind::BUILTIN("cpp_call", {}, move args), span: span });
         val f: fn_decl = { name: vn, spec: null, params: {}, c_varargs: true, ret: { kind: type_kind::RESOLVED(VOID), span: span }, body: { stmts: {}, span: span }, is_async: false, is_comptime: false, extern_abi: null, is_export: false, is_attach: false };
         put(&this.owned_items, bx<item>({ kind: item_kind::FN(f), span: span, attrs: move attrs, vis: vis::PUBLIC, generics: {} }));
+        this.c_ctx_at.put(@cast<u32>(this.decls.len), k);
         try this.collect_item(*this.owned_items.at(this.owned_items.len - 1), n, null);
     }
+}
+
+// the import that declared d (a macro, a function called per use): one namespace can have several
+attach fn c_ctx_for(this: checker&, d: u32) -> usize? {
+    val at = this.c_ctx_at.get(d);
+    if (at) {
+        return *at;
+    }
+    return this.c_ctx_of(this.dl(d).ns);
 }
 
 // the per-use context of namespace ns's C import
@@ -109,7 +115,7 @@ attach fn c_dyn_call(this: checker&, d: u32, callee: str, name: str, explicit: s
     if (explicit.len > 0) {
         return fails(span, "a C macro or function takes no generic arguments");
     }
-    val k = this.c_ctx_of(this.decls.at(@cast<usize>(d)).ns) ?? return fails(span, "this C name's import is gone");
+    val k = this.c_ctx_for(d) ?? return fails(span, "this C name's import is gone");
     var cargs: std::vec<c_arg> = {};
     var nargs: std::vec<expr> = {};
     var pre: std::vec<tval?> = {};
@@ -265,16 +271,11 @@ attach fn c_result_type(this: checker&, t: clang::CXType, d: cdecls&) -> ctype? 
     }
 }
 
-// import k's C (Volt's own, or its standard's unit)
+// C import k's uses add: in its part, where a macro still says what import k's headers do
 attach fn c_put_text(this: checker&, k: usize, text: std::string) -> void {
-    val x = this.c_ctxs.at(k);
-    if (x.keep) {
-        val t = this.c_unit_text.at(@cast<usize>(x.kept));
-        t.append(text.as_str());
-        t.push('\n');
-        return;
-    }
-    put(&this.c_includes, this.intern(move text));
+    val t = &this.c_parts.at(@cast<usize>(this.c_ctxs.at(k).part)).used;
+    t.append(text.as_str());
+    t.push('\n');
 }
 
 // the Volt fn calling callee with these arguments in import k: clang's type for the call
@@ -294,9 +295,18 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
     var cts: std::vec<std::string> = {};
     var shown = S(""); // the call, as C types
     var rt: clang::CXType? = null;
+    var dies: c_local = {}; // what its result points at that won't outlive it
     var tu: clang_tu = { index: null, tu: null }; // (its types are read after the loop)
-    val alts: bool[2] = { false, true };
-    for (alt) in alts {
+    // (with the macros $CC has first, then clang's own: c_probes)
+    var callees: std::vec<str> = {};
+    put(&callees, callee);
+    val own = c_redefined(&x.d, &callees);
+    for (n) in 0..4 {
+        val alt = n >= 2;
+        val redefined = n % 2 == 0;
+        if (redefined && own.len() == 0) {
+            continue;
+        }
         cts = {};
         var retry = false;
         for (a&) in cargs.items() {
@@ -306,6 +316,9 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         }
         var text = copy x.src;
         text.push('\n');
+        if (redefined) {
+            text.append(own.as_str());
+        }
         var call = fmt("{}(", S(callee));
         shown = copy call;
         for (i) in 0..cts.len {
@@ -332,7 +345,7 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         tu = clang_parse(main, text.as_str(), &copts);
         val errs = tu.errors_text(main) ?? S("");
         if (errs.len() > 0) {
-            if (!alt && retry) {
+            if (redefined || (!alt && retry)) {
                 continue;
             }
             return fail(span, fmt2("C can't make this call, {}:\n{}", copy shown, copy errs));
@@ -340,11 +353,16 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
         for (ch&) in children(clang::clang_getTranslationUnitCursor(tu.tu)).items() {
             if (clang::clang_getCursorKind(*ch) == clang::CXCursor_VarDecl && cursor_name(*ch).as_str() == "volt_r") {
                 rt = clang::clang_getPointeeType(clang::clang_getCursorType(*ch));
+                dies = c_dies(*ch, false);
             }
         }
         break;
     }
     val r = rt ?? return fails(span, "clang gave no type for the C call");
+    if (dies.what.len() > 0 && points(clang::clang_getCanonicalType(r))) {
+        val why = fmt2("{} points to {}, which is gone once the C function making the call returns", copy shown, copy dies.what);
+        return with_help(fail(span, move why), S("call what the macro calls, with memory of your own"));
+    }
     // its Volt and C result, through the import's names
     var m: cmapper = { d: &x.d, span: span };
     m.names = copy x.names;
@@ -445,7 +463,7 @@ attach fn c_instance(this: checker&, k: usize, callee: str, cargs: std::vec<c_ar
     wn.append_uint(@cast<u64>(this.c_used));
     this.c_used += 1;
     val cn = this.intern(move wn);
-    this.c_put_text(k, fmt4("static __inline__ {} {}({}) {{ {} }}", move ret, S(cn), move params, move body));
+    this.c_put_text(k, this.c_restored(k, fmt4("static __inline__ {} {}({}) {{ {} }}", move ret, S(cn), move params, move body)));
     var ps: std::vec<param> = {};
     for (i) in 0..cargs.len {
         var pt = cargs.at(i).ty;
@@ -510,14 +528,13 @@ attach fn c_anon_result(this: checker&, k: usize, m: cmapper&, t: clang::CXType,
 attach fn c_declare(this: checker&, k: usize, it: item, span: span) -> compile_error!void {
     var mine = move it;
     val x = this.c_ctxs.at(k);
-    if (x.keep) {
-        var imp: c_imported = {};
-        match (mine.kind) {
-            .FN(f) => { put(&imp.statics, f.c_name ?? f.name); },
-            default => {},
-        }
-        try this.keep_out(&mine, &imp, x.kept, span);
+    var imp: c_imported = { part: x.part };
+    match (mine.kind) {
+        .FN(f) => { put(&imp.statics, f.c_name ?? f.name); },
+        default => {},
     }
+    this.c_put_fn(&mine, x.part);
+    try this.keep_out(&mine, &imp, span);
     put(&this.owned_items, bx(move mine));
     this.importing_c = true;
     val r = this.collect_item(*this.owned_items.at(this.owned_items.len - 1), x.ns, null);
@@ -525,30 +542,17 @@ attach fn c_declare(this: checker&, k: usize, it: item, span: span) -> compile_e
     try r;
 }
 
-// a C macro read as a global: a call of a C function reading it, getter (made by cimport for UCRT's
-// #define stdout (__acrt_iob_func(1))), or one made at the macro's first use (#r, #a, #d: a value;
-// #l: a place, errno, by its address)
-attach fn c_macro_read(this: checker&, d: u32, getter: str, span: span) -> compile_error!tval {
-    if (getter[0] != '#') {
-        val f = this.lookup(this.dl(d).ns, getter) ?? return fails(span, "this C macro's import is gone");
-        match (f) {
-            .DECLS(l) => {
-                val i = try this.fn_inst(*this.list(l).at(0), {}, span);
-                this.use_fn(i);
-                val ret = this.fi(i).ret;
-                return vnew(ret, this.call_fn(this.fi(i).ir, {}, ret));
-            },
-            default => { return fails(span, "this C macro's import is gone"); },
-        }
-    }
-    val how = getter[1];
-    val name = getter[3..getter.len]; // (#how:NAME)
+// a C macro read as a global: a call of a C function reading it, made at its first use. get is how it
+// reads (cread's) and the macro's name, r:stdout; l:errno, a place, by its address
+attach fn c_macro_read(this: checker&, d: u32, get: str, span: span) -> compile_error!tval {
+    val how = get[0];
+    val name = get[2..get.len];
     var ty: ty? = null;
     match (this.item_of(d).kind) {
         .GLOBAL(l) => { ty = copy l.ty; },
         default => {},
     }
-    val k = this.c_ctx_of(this.dl(d).ns) ?? return fails(span, "this C macro's import is gone");
+    val k = this.c_ctx_for(d) ?? return fails(span, "this C macro's import is gone");
     val key = this.intern(fmt("#{}", S(name)));
     val have = this.c_ctxs.at(k).made.get(key);
     var made: u32 = 0;
@@ -567,8 +571,13 @@ attach fn c_macro_read(this: checker&, d: u32, getter: str, span: span) -> compi
         } else if (how == 'l') {
             ret.append(" *");
             read = fmt("&({})", S(name));
+        } else if (how == 'k') {
+            // (the literals are where the static object's initializer has them, not in the function)
+            ret = fmt("__typeof__(&*({}))", S(name));
+            read = fmt2("volt_ck{}_{}", unum(@cast<u64>(k)), S(name));
+            this.c_put_text(k, this.c_restored(k, fmt3("static {} {} = {};", copy ret, copy read, S(name))));
         }
-        this.c_put_text(k, fmt3("static __inline__ {} {}(void) {{ return {}; }}", move ret, S(cn), move read));
+        this.c_put_text(k, this.c_restored(k, fmt3("static __inline__ {} {}(void) {{ return {}; }}", move ret, S(cn), move read)));
         var rt = t;
         if (how == 'l') {
             rt = this.t.intern(tyk::PTR(t));

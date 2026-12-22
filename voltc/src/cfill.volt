@@ -35,12 +35,7 @@ attach fn c_read(this: checker&, src: str, probes: str, standard: str) -> c_unit
     if (u.tu.tu == null) {
         return null;
     }
-    var first: u32 = 1; // the first probe's line
-    for (c) in src {
-        if (c == '\n') {
-            first += 1;
-        }
-    }
+    val first = line_count(src) + 1; // the first probe's line
     for (i) in 0..clang::clang_getNumDiagnostics(u.tu.tu) {
         val d = clang::clang_getDiagnostic(u.tu.tu, i);
         if (clang::clang_getDiagnosticSeverity(d) >= 3) {
@@ -199,6 +194,12 @@ attach fn cx_ctype(this: checker&, t: clang::CXType, d: cdecls&, depth: u32) -> 
         if (tag.len() == 0 || clang::clang_Cursor_isAnonymous(decl) != 0) {
             return null;
         }
+        // (one with no tag goes by its typedef's name: typedef struct { ... } point_t)
+        val tn = this.intern(type_spelling(clang::clang_getCursorType(decl)));
+        val own = d.typedefs.get(tn);
+        if (own != null && nameless(own ?? return null)) {
+            return ctype::NAMED(tn);
+        }
         if (k == clang::CXType_Enum) {
             return ctype::ENUM(this.intern(move tag));
         }
@@ -223,6 +224,15 @@ attach fn cx_ctype(this: checker&, t: clang::CXType, d: cdecls&, depth: u32) -> 
         return ctype::PRIM(ss[at]);
     }
     return ctype::PRIM(us[at]);
+}
+
+// is t a struct, union or enum with no tag (the parser made one up)?
+fn nameless(t: ctype&) -> bool {
+    match (*t) {
+        .STRUCT(tag) => { return tag.len > 0 && tag[0] == '#'; },
+        .ENUM(tag) => { return tag.len > 0 && tag[0] == '#'; },
+        default => { return false; },
+    }
 }
 
 // is there a type in t the import's parser couldn't read?
@@ -252,19 +262,45 @@ enum c_reading {
     TYPE: ctype,         // a type
     VALUE: ctype,        // a value of this type C reads each time it's used
     POINTER: ctype,      // the same, C's pointer to an array or a function
+    KEPT: ctype,         // the same, of constant compound literals: C keeps them in a static object
     PLACE: ctype,        // the same, but a place that can be assigned (errno)
     NOTHING: std::string // none of these, and why
 }
 
 val PROBE_LINES: u32 = 4;
 
+// #defines giving every macro names reach the body it has in $CC's preprocessor (d.macros): libclang
+// reads the headers as clang does, and a check for the compiler (__GNUC__ >= 5) can say otherwise
+fn c_redefined(d: cdecls&, names: std::vec<str>&) -> std::string {
+    var text = S("");
+    for (n) in names.items() {
+        text.append(n);
+        text.push(' ');
+    }
+    var out = S("");
+    for (n) in c_reached(d, text.as_str()).items() {
+        out.append(fmt2("#undef {}\n#define {}\n", S(n), S(*(d.macros.get(n) ?? continue))).as_str());
+    }
+    return out;
+}
+
+fn line_count(s: str) -> u32 {
+    var n: u32 = 0;
+    for (c) in s {
+        if (c == '\n') {
+            n += 1;
+        }
+    }
+    return n;
+}
+
 // four declarations per name, a line each: a pointer to its type (a macro that's a type too), its
-// value, the type it is, and its address
-fn c_probe_text(names: std::vec<str>&) -> std::string {
+// value, the type it is, and its address. The first is number `from`
+fn c_probe_text(names: std::vec<str>&, from: usize) -> std::string {
     var out = S("");
     for (i) in 0..names.len {
         val n = *names.at(i);
-        val k = unum(@cast<u64>(i));
+        val k = unum(@cast<u64>(from + i));
         out.append(fmt2("__typeof__({}) *volt_mt{};\n", S(n), copy k).as_str());
         out.append(fmt2("static const __auto_type volt_mv{} = {};\n", copy k, S(n)).as_str());
         out.append(fmt2("typedef {} volt_my{};\n", S(n), copy k).as_str());
@@ -273,12 +309,38 @@ fn c_probe_text(names: std::vec<str>&) -> std::string {
     return out;
 }
 
-// what clang makes of names' probes, the first of them on line `first`
-attach fn c_readings(this: checker&, d: cdecls&, u: c_unit&, names: std::vec<str>&, first: u32) -> std::vec<c_reading> {
+// the probes of some names after the C text src. They're there twice, with clang's own macros and then
+// with those $CC has: $CC's can be what clang can't read (gcc's 1.0f32)
+struct c_probes {
+    text: std::string = {};
+    first: u32 = 0;       // the line of the first name's, with clang's macros
+    second: u32? = null;  // with $CC's
+}
+
+fn c_probes_of(d: cdecls&, src: str, names: std::vec<str>&) -> c_probes {
+    var p: c_probes = { text: c_probe_text(names, 0), first: line_count(src) + 1 };
+    val own = c_redefined(d, names);
+    if (own.len() > 0) {
+        p.text.append(own.as_str());
+        p.second = p.first + line_count(p.text.as_str());
+        p.text.append(c_probe_text(names, names.len).as_str());
+    }
+    return p;
+}
+
+// what clang makes of names' probes
+attach fn c_readings(this: checker&, d: cdecls&, u: c_unit&, names: std::vec<str>&, p: c_probes&) -> std::vec<c_reading> {
     var out: std::vec<c_reading> = {};
     for (i) in 0..names.len {
-        val line = first + @cast<u32>(i) * PROBE_LINES;
-        put(&out, this.c_reading_of(d, u, unum(@cast<u64>(i)), line));
+        val at = @cast<u32>(i) * PROBE_LINES;
+        val second = p.second;
+        if (second) {
+            if (u.errors.get(second + at) == null) {
+                put(&out, this.c_reading_of(d, u, unum(@cast<u64>(names.len + i)), second + at, true));
+                continue;
+            }
+        }
+        put(&out, this.c_reading_of(d, u, unum(@cast<u64>(i)), p.first + at, second == null));
     }
     return out;
 }
@@ -291,7 +353,8 @@ attach fn no_reading(this: c_unit&) -> std::string {
     return fmt("clang says of the header: {}", copy this.broken ?? S(""));
 }
 
-attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, line: u32) -> c_reading {
+// (known: clang's macros are $CC's, so the value it works out is too)
+attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, line: u32, known: bool) -> c_reading {
     val bad = u.errors.get(line);
     if (bad) {
         return c_reading::NOTHING(fmt("clang says: {}", copy *bad));
@@ -306,7 +369,7 @@ attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, l
         return c_reading::TYPE(move y);
     }
     val vv = u.vars.get(fmt("volt_mv{}", copy k).as_str());
-    if (vv != null && u.errors.get(line + 1) == null) {
+    if (known && vv != null && u.errors.get(line + 1) == null) {
         val c = this.c_constant(*(vv ?? @panic("volt_mv")), d);
         if (c) {
             return copy c;
@@ -324,16 +387,109 @@ attach fn c_reading_of(this: checker&, d: cdecls&, u: c_unit&, k: std::string, l
         decays = true;
     }
     val r = rt ?? return c_reading::NOTHING(fmt("it's a {}, which Volt has no type for", type_spelling(ct)));
-    // (a compound literal is a place too, but one of the C function's reading it: only numbers and
-    // pointers are places here)
+    // a pointer to what's gone once the C function reading it returns, unless it's constant literals,
+    // which outlive it in a static object
+    val dies = c_dies(*tv, false);
+    if (dies.what.len() > 0 && points(ct)) {
+        if (dies.fixed && !holds(ct) && u.errors.get(line + 1) == null) {
+            return c_reading::KEPT(move r);
+        }
+        return c_reading::NOTHING(fmt("it points to {}, which is gone once the C function reading it returns: make one in Volt", copy dies.what));
+    }
+    // (a compound literal is a place too, but one of that C function's: only numbers and pointers
+    // of the header's are places here)
     val scalar = ct.kind == clang::CXType_Pointer || ct.kind == clang::CXType_Enum || (ct.kind >= clang::CXType_Bool && ct.kind <= clang::CXType_Double);
     if (decays) {
         return c_reading::POINTER(move r);
     }
-    if (scalar && u.errors.get(line + 3) == null && clang::clang_isConstQualifiedType(t) == 0) {
+    val local = c_dies(*tv, true);
+    if (scalar && u.errors.get(line + 3) == null && clang::clang_isConstQualifiedType(t) == 0 && local.what.len() == 0) {
         return c_reading::PLACE(move r);
     }
     return c_reading::VALUE(move r);
+}
+
+// what C's own memory for one function call has, that a value pointing at it would leave with
+struct c_local {
+    what: std::string = {}; // ("": nothing)
+    fixed: bool = false;    // compound literals of const types only
+}
+
+// what in the C expression under c (a probe's __typeof__) is gone when the function evaluating it
+// returns, and its value may point at: a compound literal's address, or an array one; an array of a
+// struct returned by value; alloca's memory. held: c's own address is part of the value
+fn c_dies(c: clang::CXCursor, held: bool) -> c_local {
+    val k = clang::clang_getCursorKind(c);
+    val t = clang::clang_getCanonicalType(clang::clang_getCursorType(c));
+    val array = t.kind == clang::CXType_ConstantArray || t.kind == clang::CXType_IncompleteArray;
+    var on = held;
+    var found: c_local = {};
+    if (k == clang::CXCursor_CompoundLiteralExpr) {
+        if (held || array) {
+            // (an array's const is its elements', which clang has on either)
+            var e = t;
+            var fixed = clang::clang_isConstQualifiedType(e) != 0;
+            while (e.kind == clang::CXType_ConstantArray) {
+                e = clang::clang_getCanonicalType(clang::clang_getArrayElementType(e));
+                fixed = fixed || clang::clang_isConstQualifiedType(e) != 0;
+            }
+            found = { what: fmt("a compound literal ({})", type_spelling(t)), fixed: fixed };
+        }
+        on = false;
+    } else if (k == clang::CXCursor_InitListExpr) {
+        on = false;
+    } else if (k == clang::CXCursor_CallExpr) {
+        val f = cursor_name(c);
+        if (held && t.kind == clang::CXType_Record) {
+            return { what: fmt2("the {} {} returns", type_spelling(t), copy f) };
+        }
+        if (starts_with(f.as_str(), "__builtin_alloca") || f.as_str() == "alloca" || f.as_str() == "_alloca") {
+            return { what: S("alloca's memory") };
+        }
+        on = false;
+    } else if (k == clang::CXCursor_MemberRefExpr) {
+        on = held || array;
+    }
+    for (x&) in children(c).items() {
+        var under = on;
+        val xt = clang::clang_getCanonicalType(clang::clang_getCursorType(*x));
+        if (k == clang::CXCursor_UnaryOperator && t.kind == clang::CXType_Pointer) {
+            // (&x, not *p or p++)
+            under = clang::clang_equalTypes(clang::clang_getCanonicalType(clang::clang_getPointeeType(t)), xt) != 0;
+        } else if (xt.kind == clang::CXType_Pointer && k != clang::CXCursor_ParenExpr && k != clang::CXCursor_VarDecl) {
+            under = false; // (p->m, p[i]: where p points)
+        }
+        val g = c_dies(*x, under);
+        if (g.what.len() > 0) {
+            found.fixed = g.fixed && (found.fixed || found.what.len() == 0);
+            found.what = copy g.what;
+        }
+    }
+    return found;
+}
+
+// is t a pointer or an array, or a struct with one in it?
+fn points(t: clang::CXType) -> bool {
+    return t.kind == clang::CXType_Pointer || t.kind == clang::CXType_ConstantArray || t.kind == clang::CXType_IncompleteArray || holds(t);
+}
+
+// is t a struct or union with a pointer in it?
+fn holds(t: clang::CXType) -> bool {
+    if (t.kind != clang::CXType_Record) {
+        return false;
+    }
+    for (f&) in children(clang::clang_getTypeDeclaration(t)).items() {
+        if (clang::clang_getCursorKind(*f) == clang::CXCursor_FieldDecl) {
+            var x = clang::clang_getCanonicalType(clang::clang_getCursorType(*f));
+            while (x.kind == clang::CXType_ConstantArray) {
+                x = clang::clang_getCanonicalType(clang::clang_getArrayElementType(x));
+            }
+            if (x.kind == clang::CXType_Pointer || holds(x)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // the constant v is initialized with, when clang works it out as a number or a string
@@ -456,12 +612,6 @@ attach fn c_ask(this: checker&, d: cdecls&, res: c_imported&) -> c_unit? {
         src.append(inc.as_str());
         src.push('\n');
     }
-    var first: u32 = 1;
-    for (c) in src.as_str() {
-        if (c == '\n') {
-            first += 1;
-        }
-    }
     var names = copy d.probes;
     val macros = names.len;
     for (e&) in d.enums.items() {
@@ -471,11 +621,12 @@ attach fn c_ask(this: checker&, d: cdecls&, res: c_imported&) -> c_unit? {
             }
         }
     }
-    var u = this.c_read(src.as_str(), c_probe_text(&names).as_str(), this.c_import_std) ?? return null;
+    val probes = c_probes_of(d, src.as_str(), &names);
+    var u = this.c_read(src.as_str(), probes.text.as_str(), this.c_import_std) ?? return null;
     if (d.unread) {
         this.c_fill(d, &u);
     }
-    var got = this.c_readings(d, &u, &names, first);
+    var got = this.c_readings(d, &u, &names, &probes);
     for (i) in 0..macros {
         val n = *names.at(i);
         match (*got.at(i)) {
@@ -487,6 +638,7 @@ attach fn c_ask(this: checker&, d: cdecls&, res: c_imported&) -> c_unit? {
             },
             .VALUE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "r" }); },
             .POINTER(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "a" }); },
+            .KEPT(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "k" }); },
             .PLACE(t&) => { put(&d.reads, { name: n, ty: copy *t, how: "l" }); },
             .NOTHING(why) => { d.whys.put(n, this.intern(copy why)); },
         }
@@ -513,11 +665,18 @@ attach fn c_ask(this: checker&, d: cdecls&, res: c_imported&) -> c_unit? {
 // why C import namespace ns has no name, when its headers do have it (or can't be read: an error in
 // one may be why): a macro that's no value, a type Volt has none for
 attach fn c_why(this: checker&, ns: u32, name: str) -> str? {
-    val k = this.c_ctx_of(ns) ?? return null;
-    val x = this.c_ctxs.at(k);
-    if (x.ns != ns) {
-        return null;
+    // (several imports can have one namespace)
+    var why: str? = null;
+    for (k) in 0..this.c_ctxs.len {
+        if (this.c_ctxs.at(k).ns == ns && (why ?? "") == "") {
+            why = this.c_why_in(k, name);
+        }
     }
+    return why;
+}
+
+attach fn c_why_in(this: checker&, k: usize, name: str) -> str? {
+    val x = this.c_ctxs.at(k);
     var cn = name;
     if (name.len > 1 && name[name.len - 1] == '_' && is_keyword(name[0..name.len - 1])) {
         cn = name[0..name.len - 1];
@@ -528,17 +687,13 @@ attach fn c_why(this: checker&, ns: u32, name: str) -> str? {
     }
     var names: std::vec<str> = {};
     put(&names, cn);
-    var first: u32 = 1;
-    for (c) in x.src.as_str() {
-        if (c == '\n') {
-            first += 1;
-        }
-    }
-    val u = this.c_read(x.src.as_str(), c_probe_text(&names).as_str(), x.standard) ?? return null;
+    val probes = c_probes_of(&x.d, x.src.as_str(), &names);
+    val u = this.c_read(x.src.as_str(), probes.text.as_str(), x.standard) ?? return null;
     var why = S("");
-    if (u.errors.get(first) == null) {
+    if (u.errors.get(probes.first) == null || u.errors.get(probes.second ?? probes.first) == null) {
         // (C has it, of a type Volt has none for)
-        match (this.c_reading_of(&x.d, &u, S("0"), first)) {
+        val got = this.c_readings(&x.d, &u, &names, &probes);
+        match (*got.at(0)) {
             .NOTHING(w) => { why = copy w; },
             default => {},
         }
