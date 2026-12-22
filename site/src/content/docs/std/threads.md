@@ -7,9 +7,8 @@ sidebar:
 
 `std::thread` works the same way on Linux, macOS, FreeBSD and Windows. It contains no OS code
 itself. The runtime starts and joins the system's threads, and it sleeps and wakes on a memory
-word, which is a futex on Linux, ulock on macOS and `WaitOnAddress` on Windows (on FreeBSD a
-waiting thread yields instead of sleeping). The locks are built on that word, so a `mutex`
-allocates nothing.
+word, which is a futex on Linux, ulock on macOS, `_umtx_op` on FreeBSD and `WaitOnAddress` on
+Windows. The locks are built on that word, so a `mutex` allocates nothing.
 
 ## Spawning and joining
 
