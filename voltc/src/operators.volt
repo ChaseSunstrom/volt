@@ -17,6 +17,9 @@ attach fn unary(this: checker&, op: unop, x: expr&, want: u32?, span: span) -> c
                         if (w == null) {
                             w = v.ty;
                         }
+                        if (v.fixed) {
+                            return this.fold_as(0 -% n, v.ty, false, span);
+                        }
                         return this.int_lit(0 -% n, w);
                     },
                     .FLOAT(f, q) => { return this.float_lit(-f, q ^ (@cast<u128>(1) << 127), v.ty); },
@@ -153,6 +156,48 @@ attach fn unify(this: checker&, a: tval, b: tval, span: span) -> compile_error!(
         return { a: a, b: try this.coerce(b, a.ty, span) };
     }
     return type_diff(fail(span, fmt2("mismatched types {} and {}", this.ty_name(a.ty), this.ty_name(b.ty))));
+}
+
+// the type an operator on the integer literals a (value x) and b (value y) works in, when one has its
+// type already: that one's, the wider of two, or the one the other's value fits (none does: they're
+// untyped, as two plain literals are)
+attach fn fold_ty(this: checker&, a: tval&, x: i128, b: tval&, y: i128) -> u32? {
+    if (!a.fixed && !b.fixed) {
+        return null;
+    }
+    val ka = this.t.int_of(a.ty) ?? return null;
+    val kb = this.t.int_of(b.ty) ?? return null;
+    if (a.ty == b.ty) {
+        return a.ty;
+    }
+    if (a.fixed && b.fixed) {
+        if (ka.widens_to(kb)) {
+            return b.ty;
+        }
+        if (kb.widens_to(ka)) {
+            return a.ty;
+        }
+    }
+    if (a.fixed && ka.fits(y)) {
+        return a.ty;
+    }
+    if (b.fixed && kb.fits(x)) {
+        return b.ty;
+    }
+    return null;
+}
+
+// n, worked out from literals, as a value of int type t: one past t wraps, or is an error when the
+// operator doesn't
+attach fn fold_as(this: checker&, n: i128, t: u32, wrapping: bool, span: span) -> compile_error!tval {
+    val k = this.t.int_of(t) ?? return fails(span, "");
+    if (wrapping) {
+        return this.typed_int(wrap_bits(n, k.bits(), k.signed()), t);
+    }
+    if (!k.fits(n)) {
+        return fail(span, fmt2("{} doesn't fit in {}", num(n), k.fit_name()));
+    }
+    return this.typed_int(n, t);
 }
 
 fn is_cmp_op(op: binop) -> bool {
@@ -415,6 +460,10 @@ attach fn binary(this: checker&, op: binop, ae: expr&, be: expr&, want: u32?, sp
             // a wrapping operator's value wraps in the type it's wanted as; with none yet it stays
             // exact, and wraps when it gets one (coerce)
             val wrapping = op == binop::WADD || op == binop::WSUB || op == binop::WMUL;
+            val ft = this.fold_ty(&a, x, &b, y);
+            if (r != null && ft != null) {
+                return this.fold_as(r ?? 0, ft ?? I32, wrapping, span);
+            }
             if (r != null && wrapping && want != null) {
                 val k = this.t.int_of(want ?? I32);
                 if (k) {

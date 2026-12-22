@@ -191,6 +191,18 @@ attach fn u128_val(this: checker&, bits: i128) -> tval {
     return vpure(t, this.ir.int(bits, t));
 }
 
+// v, a compile-time value that is of int type t (a u128's bits)
+attach fn typed_int(this: checker&, v: i128, t: u32) -> tval {
+    if (t == int_id(int_ty::U128)) {
+        var r = this.u128_val(v);
+        r.fixed = r.lit != null;
+        return r;
+    }
+    var r = this.int_lit(v, t);
+    r.fixed = true;
+    return r;
+}
+
 // is e an integer literal past i128's maximum (which only a u128 holds)?
 fn past_i128_lit(e: expr&) -> bool {
     match (e.kind) {

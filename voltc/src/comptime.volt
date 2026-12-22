@@ -320,10 +320,7 @@ attach fn ct_to_val(this: checker&, v: cval, want: u32?, span: span) -> compile_
             if (t == VOID) {
                 return this.int_lit(x, want);
             }
-            if (t == int_id(int_ty::U128)) {
-                return this.u128_val(x);
-            }
-            return this.int_lit(x, t);
+            return this.typed_int(x, t);
         },
         .FLOAT(x, t, q) => {
             var ft = t;

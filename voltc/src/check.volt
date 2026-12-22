@@ -358,6 +358,9 @@ struct tval {
     inside: place_at? = null;
     at: place_at? = null; // a method call's receiver: the local or field chain it names (borrows.volt)
     wraps: bool = false; // a literal a wrapping operator (+% -% *%) gave: it wraps in the type it gets
+    // a literal that has its type already (what a comptime fn gave): it still becomes another type that
+    // holds it, but arithmetic on it is its type's
+    fixed: bool = false;
 }
 
 // a literal's value, kept on a tval so the literal can still adapt to the type it ends up as (a
