@@ -422,9 +422,9 @@ fn parse_cli() -> cli {
     if (c.target != null && !c.llvm) {
         die(S("--target builds through LLVM: leave out --backend c"));
     }
-    // LLVM is the default backend where it's complete: x86-64 and aarch64 (Linux, macOS, FreeBSD).
-    // Windows x64's calling convention is in, but voltc doesn't run there yet (C stays its default
-    // until it can be tested there). A program LLVM can't lower is built through C instead
+    // LLVM is the default backend on x86-64 and aarch64 (Linux, macOS, FreeBSD). On Windows it's C, which
+    // is what CI runs the whole suite through there (x86-64 and arm64); only some tests ask for LLVM too.
+    // A program LLVM can't lower is built through C instead
     if (!c.backend_set) {
         comptime if ((@cfg("arch", "x86_64") || @cfg("arch", "aarch64")) && !@cfg("os", "windows")) {
             c.llvm = true;
@@ -1845,11 +1845,13 @@ fn llvm_exe(chk: checker&, out: str, c: cli&) -> bool {
 // is there a program called name in a $PATH directory?
 fn on_path(name: str) -> bool {
     val path = std::process::env("PATH") ?? return false;
-    for (dir) in path.split(":").items() {
+    val between = if (std::process::os() == "windows") ";" else ":";
+    val file = exe_name(name);
+    for (dir) in path.split(between).items() {
         if (dir.len > 0) {
             var p = S(dir);
             p.append("/");
-            p.append(name);
+            p.append(file.as_str());
             if (std::fs::exists(p.as_str())) {
                 return true;
             }
