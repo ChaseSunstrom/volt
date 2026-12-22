@@ -195,7 +195,8 @@ attach fn check_twice(this: checker&, d: u32, i: u32) -> compile_error!void {
             continue;
         }
         val j = this.fn_inst(o, {}, this.item_of(o).span) catch |e| { continue; }; // (said already)
-        var eq = this.fi(i).ret == this.fi(j).ret;
+        // (a static fn's receiver isn't among its parameters)
+        var eq = this.fi(i).ret == this.fi(j).ret && (this.static_of(d) ?? NO_TY) == (this.static_of(o) ?? NO_TY);
         for (k) in 0..this.fi(i).params.len {
             eq = eq && k < this.fi(j).params.len && this.fi(i).params.at(k).ty == this.fi(j).params.at(k).ty;
         }
