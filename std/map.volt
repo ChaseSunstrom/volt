@@ -10,8 +10,8 @@ public attach fn hash(this: str&) -> u64 {
     return h;
 }
 
-// integers of any width and bools: their bits spread by map_mix. Tuples and fixed arrays: their
-// elements' hashes, combined
+// integers of any width, bools and pointers (the address): their bits spread by map_mix. Tuples and
+// fixed arrays: their elements' hashes, combined
 <K: type>
 public attach fn hash(this: K&) -> u64 {
     comptime match (@typeinfo(K).kind) {
@@ -24,17 +24,18 @@ public attach fn hash(this: K&) -> u64 {
             }
         },
         .BOOL => { return std::map_mix(@cast<u64>(*this)); },
+        .POINTER(p) => { return std::map_mix(@cast<u64>(@cast<usize>(*this))); },
         .TUPLE(ts) => {
             var h: u64 = 14695981039346656037;
             comptime for (t, i) in ts {
-                h = (h ^ @field(this, i).hash()) *% 1099511628211;
+                h = (h ^ (&@field(this, i)).hash()) *% 1099511628211;
             }
             return h;
         },
         .ARRAY(a) => {
             var h: u64 = 14695981039346656037;
             for (i) in 0..a.1 {
-                h = (h ^ (*this)[i].hash()) *% 1099511628211;
+                h = (h ^ (&(*this)[i]).hash()) *% 1099511628211;
             }
             return h;
         },
@@ -97,7 +98,7 @@ attach fn slot(this: std::map<K, V, A>&, key: K&, h: u64) -> usize {
     var i = @cast<usize>(h) & mask;
     loop {
         val s = state[i];
-        if (s == 0 || (s == tag && slots[i].key.eq(key))) {
+        if (s == 0 || (s == tag && (&slots[i].key).eq(key))) {
             return i;
         }
         i = (i + 1) & mask;
@@ -177,7 +178,7 @@ public attach fn put(this: std::map<K, V, A>&, key: K, value: V) -> void {
     if ((this.len + 1) * 4 > this.cap * 3) {
         this.grow();
     }
-    val h = key.hash();
+    val h = (&key).hash();
     val i = this.slot(&key, h);
     val state = @slice(this.state, this.cap);
     if (state[i] != 0) {
@@ -199,7 +200,7 @@ public attach fn get_or_put(this: std::map<K, V, A>&, key: K, value: V) -> V& {
     if ((this.len + 1) * 4 > this.cap * 3) {
         this.grow();
     }
-    val h = key.hash();
+    val h = (&key).hash();
     val i = this.slot(&key, h);
     val state = @slice(this.state, this.cap);
     val at = &(@slice(this.slots, this.cap)[i]);
@@ -244,7 +245,7 @@ public attach fn remove(this: std::map<K, V, A>&, key: K) -> V? {
     if (this.cap == 0) {
         return null;
     }
-    val i = this.slot(&key, key.hash());
+    val i = this.slot(&key, (&key).hash());
     val state = @slice(this.state, this.cap);
     if (state[i] == 0) {
         return null;
@@ -259,7 +260,7 @@ public attach fn remove(this: std::map<K, V, A>&, key: K) -> V? {
     var gap = i;
     var j = (i + 1) & mask;
     while (state[j] != 0) {
-        val home = @cast<usize>(slots[j].key.hash()) & mask;
+        val home = @cast<usize>((&slots[j].key).hash()) & mask;
         if (((j -% home) & mask) >= ((j -% gap) & mask)) {
             state[gap] = state[j];
             @write(&slots[gap], @read(&slots[j]));

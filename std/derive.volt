@@ -241,7 +241,7 @@ public attach fn eq(this: T&, other: T&) -> bool {
     comptime match (@typeinfo(T).kind) {
         .STRUCT(s) => {
             comptime for (f) in s.0 {
-                if (!@field(this, f.name).eq(&@field(other, f.name))) {
+                if (!(&@field(this, f.name)).eq(&@field(other, f.name))) {
                     return false;
                 }
             }
@@ -273,7 +273,7 @@ public attach fn hash(this: T&) -> u64 {
     comptime match (@typeinfo(T).kind) {
         .STRUCT(s) => {
             comptime for (f) in s.0 {
-                h = (h ^ @field(this, f.name).hash()) *% 1099511628211;
+                h = (h ^ (&@field(this, f.name)).hash()) *% 1099511628211;
             }
         },
         .ENUM(e) => {
@@ -527,7 +527,7 @@ public attach fn hash(this: T?&) -> u64 {
     if (*this == null) {
         return 0;
     }
-    return std::map_mix(this.value.hash() +% 1);
+    return std::map_mix((&this.value).hash() +% 1);
 }
 
 <T: type, A: std::mem::allocator>

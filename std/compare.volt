@@ -10,7 +10,7 @@ public attach fn eq(this: T&, other: T&) -> bool {
     comptime match (@typeinfo(T).kind) {
         .TUPLE(ts) => {
             comptime for (t, i) in ts {
-                if (!@field(this, i).eq(&@field(other, i))) {
+                if (!(&@field(this, i)).eq(&@field(other, i))) {
                     return false;
                 }
             }
@@ -32,7 +32,7 @@ public attach fn eq(this: T?&, other: T?&) -> bool {
     if (*this == null || *other == null) {
         return *this == null && *other == null;
     }
-    return this.value.eq(&other.value);
+    return (&this.value).eq(&other.value);
 }
 
 // slices: as long, and equal element by element. Integers and bools compare as bytes, all at once
@@ -75,7 +75,7 @@ public attach fn cmp(this: T&, other: T&) -> i32 {
     comptime match (@typeinfo(T).kind) {
         .TUPLE(ts) => {
             comptime for (t, i) in ts {
-                val c = @field(this, i).cmp(&@field(other, i));
+                val c = (&@field(this, i)).cmp(&@field(other, i));
                 if (c != 0) {
                     return c;
                 }
@@ -84,7 +84,7 @@ public attach fn cmp(this: T&, other: T&) -> i32 {
         },
         .ARRAY(a) => {
             for (i) in 0..a.1 {
-                val c = (*this)[i].cmp(&(*other)[i]);
+                val c = (&(*this)[i]).cmp(&(*other)[i]);
                 if (c != 0) {
                     return c;
                 }

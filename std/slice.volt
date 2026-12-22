@@ -158,7 +158,7 @@ public attach fn sort_by(this: T[..]&, order: F, allocator: A = {}) -> void {
 public attach fn is_sorted(this: T[..]&) -> bool {
     val xs = *this;
     for (i) in 1..xs.len {
-        if (xs[i].cmp(&xs[i - 1]) < 0) {
+        if ((&xs[i]).cmp(&xs[i - 1]) < 0) {
             return false;
         }
     }
@@ -175,7 +175,7 @@ public attach fn lower_bound(this: T[..]&, x: T) -> usize {
 <T: type>
 public attach fn binary_search(this: T[..]&, x: T) -> usize? {
     val at = this.bound(&x);
-    if (at < this.len && (*this)[at].cmp(&x) == 0) {
+    if (at < this.len && (&(*this)[at]).cmp(&x) == 0) {
         return at;
     }
     return null;
@@ -189,7 +189,7 @@ attach fn bound(this: T[..]&, x: T&) -> usize {
     var hi = xs.len;
     while (lo < hi) {
         val mid = lo + (hi - lo) / 2;
-        if (xs[mid].cmp(x) < 0) {
+        if ((&xs[mid]).cmp(x) < 0) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -242,7 +242,7 @@ public attach fn min(this: T[..]&) -> T* {
     }
     var best: usize = 0;
     for (i) in 1..xs.len {
-        if (xs[i].cmp(&xs[best]) < 0) {
+        if ((&xs[i]).cmp(&xs[best]) < 0) {
             best = i;
         }
     }
@@ -258,7 +258,7 @@ public attach fn max(this: T[..]&) -> T* {
     }
     var best: usize = 0;
     for (i) in 1..xs.len {
-        if (xs[i].cmp(&xs[best]) > 0) {
+        if ((&xs[i]).cmp(&xs[best]) > 0) {
             best = i;
         }
     }

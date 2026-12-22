@@ -35,7 +35,7 @@ public attach fn len(this: std::sorted_map<K, V, A>&) -> usize {
 attach fn place(this: std::sorted_map<K, V, A>&, key: K&) -> (bool, usize) {
     val keys = this.keys.items();
     val at = keys.bound(key);
-    return (at < keys.len && keys[at].cmp(key) == 0, at);
+    return (at < keys.len && (&keys[at]).cmp(key) == 0, at);
 }
 
 // set key to value (an old value for it is deleted)
