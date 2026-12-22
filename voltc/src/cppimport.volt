@@ -126,6 +126,9 @@ struct cpp_gen {
     inst_args: std::vec<str> = {}; // has run, the arguments have the headers precompiled instead)
     head_asked: bool = false;
     inst_opts: u32 = 260;         // CXTranslationUnit_PrecompiledPreamble | CreatePreambleOnFirstParse
+    head_path: std::string = {};      // the precompiled headers, when inst_args has them, and the
+    head_src: std::string = {};       // inst_src and inst_args from before (probe_head)
+    head_args: std::vec<str> = {};
     inst_tu: clang_tu = { index: null, tu: null }; // where the instances' traits and forms are asked
     classes: std::map<str, str> = {};
     // the classes and class templates prune left out (no Volt layout, no handle): nothing that names
@@ -8825,7 +8828,14 @@ val CPP_HEAD_INCLUDES: str = "#include <cstddef>\n#include <functional>\n#includ
 // module, headers clang can't save) inst_src is still the headers, read by each parse
 attach fn probe_head(this: cpp_gen&) -> void {
     if (this.head_asked) {
-        return;
+        if (this.head_path.len() == 0 || std::fs::exists(this.head_path.as_str())) {
+            return;
+        }
+        // a build running alongside emptied the cache (save_headers), and each parse opens the file
+        this.inst_src = copy this.head_src;
+        this.inst_args = copy this.head_args;
+        this.inst_opts = 260;
+        this.head_path = {};
     }
     this.head_asked = true;
     val base = cache_base();
@@ -8868,6 +8878,9 @@ attach fn probe_head(this: cpp_gen&) -> void {
         var tu = clang_parse_opts(main, "", &with, 0);
         if (tu.tu != null && tu.first_error() == null) {
             this.inst_tu = move tu;
+            this.head_src = copy this.inst_src;
+            this.head_args = copy this.inst_args;
+            this.head_path = copy path;
             this.inst_src = {};
             this.inst_args = move with;
             this.inst_opts = 0;

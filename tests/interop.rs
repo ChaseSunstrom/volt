@@ -3416,3 +3416,32 @@ fn cpp_use_field() {
         assert_eq!(ok(e.voltc(&["run", "cpp_use_field.volt", "--backend", backend]), "voltc run cpp_use_field.volt"), "ann 30\nbo 4\nann 30\nbo 4\n", "{backend}");
     }
 }
+
+#[test]
+fn cpp_cache_emptied() {
+    // the precompiled headers going away while a build uses them, as when another one empties a full
+    // cache: they're made again, where a std::map "can't be made from nothing"
+    let e = Env::new("cpp-cache-emptied");
+    let cache = e.dir.join("cache");
+    let check = || {
+        let mut c = Command::new(&e.voltc);
+        c.args(["check", "cpp_stdlib.volt", "--std"]).arg(Path::new(ROOT).join("std")).current_dir(Path::new(ROOT).join("tests/interop")).env("VOLT_CACHE", &cache);
+        c.stderr(std::process::Stdio::piped());
+        c
+    };
+    ok(check().output().unwrap(), "voltc check cpp_stdlib.volt");
+    let start = std::time::Instant::now();
+    ok(check().output().unwrap(), "voltc check cpp_stdlib.volt, the headers precompiled");
+    let whole = start.elapsed();
+    for part in [3, 5, 7] {
+        let run = check().spawn().unwrap();
+        std::thread::sleep(whole * part / 10);
+        for f in std::fs::read_dir(cache.join("cpp-headers")).unwrap() {
+            let f = f.unwrap().path();
+            if f.extension().is_some_and(|x| x == "pch") {
+                std::fs::remove_file(f).unwrap();
+            }
+        }
+        ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
+    }
+}
