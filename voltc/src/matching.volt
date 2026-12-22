@@ -1,6 +1,7 @@
 // match: an if-chain, each arm jumps to the end label. A binding copies its payload when the arm
 // starts; a `x&` binding is a T& to the payload in place. Exhaustive = an unguarded catch-all, or
-// every enum variant / bool value. A port of bootstrap/check/matching.rs.
+// unguarded arms that together match every value (covers_all). A port of bootstrap/check/matching.rs,
+// which knows only whole variants and bools.
 use std::mem;
 
 // what the unguarded arms so far cover, for check_exhaustive
@@ -124,7 +125,7 @@ attach fn match_expr(this: checker&, scrut: expr&, arms: std::vec<arm>&, want: u
     this.cx.scopes.pop();
     after.add_all(&base);
     this.cx.moved = move after;
-    try this.check_exhaustive(st, &cov, span);
+    try this.check_exhaustive(st, &cov, arms, span);
     // the arms cover every value, so falling off them means a corrupt value (say, a bad tag from C)
     var none_matched = this.ir.panic("no match arm matched", this.loc(span));
     if (this.opts.release) {
@@ -304,12 +305,35 @@ attach fn match_switch(this: checker&, codes: std::vec<arm_code>&, none_matched:
     return this.ir.node(ir_kind::SWITCH(on, move cases, dflt), VOID);
 }
 
-// an error unless an unguarded arm matches anything, or the unguarded arms cover every variant of an
-// enum, every member of a trait union, or both bools
-attach fn check_exhaustive(this: checker&, t: u32, cov: coverage&, span: span) -> compile_error!void {
+// an error unless the unguarded arms match every value of type t: one that matches anything, every
+// variant, member or length whole, or parts that add up (covers_all)
+attach fn check_exhaustive(this: checker&, t: u32, cov: coverage&, arms: std::vec<arm>&, span: span) -> compile_error!void {
     if (cov.all) {
         return;
     }
+    val e = this.whole_coverage(t, cov, span) ?? return;
+    var rows: std::vec<std::vec<pat*>> = {};
+    for (a&) in arms.items() {
+        if (a.guard == null) {
+            var row: std::vec<pat*> = {};
+            put(&row, &a.pat);
+            put(&rows, move row);
+        }
+    }
+    var fuel: usize = 20000;
+    if (this.covers_all(&rows, nodes(t), &fuel)) {
+        return;
+    }
+    return copy e;
+}
+
+// the error when the arms matching a whole variant, member, bool or slice length don't cover t
+attach fn whole_coverage(this: checker&, t: u32, cov: coverage&, span: span) -> compile_error? {
+    this.whole_covered(t, cov, span) catch |e| { return copy e; };
+    return null;
+}
+
+attach fn whole_covered(this: checker&, t: u32, cov: coverage&, span: span) -> compile_error!void {
     // slices and str: every length; an array: its one length
     var seq = false;
     var arr_len: u64? = null;
@@ -400,6 +424,353 @@ fn covers_len(cov: coverage&, n: usize) -> bool {
         return n >= co;
     }
     return false;
+}
+
+// ---------- arms that add up ----------
+
+// one kind of value the first of a row's patterns is asked about, for covers_all
+enum pat_case {
+    ANY,            // a value no pattern names: only a catch-all matches
+    VARIANT: usize, // this variant (or trait union member)
+    INT: i128,      // this integer, or a bool as 0 or 1
+    NONE,           // null
+    TUPLE,
+    LEN: usize,     // a slice, str or array this long
+}
+
+// Do these rows, one per unguarded arm, match every combination of values of types tys? A row has a
+// pattern for each value (null: anything). The first type is split into the cases the patterns tell
+// apart, each going on with the rows that match it and the values it holds: a variant's payload, a
+// tuple's elements. fuel bounds the work; out of it the answer is no, and the match wants a default
+attach fn covers_all(this: checker&, rows: std::vec<std::vec<pat*>>&, tys: std::vec<u32>, fuel: usize&) -> bool {
+    if (rows.len == 0 || *fuel == 0) {
+        return false;
+    }
+    *fuel -= 1;
+    if (tys.len == 0) {
+        return true;
+    }
+    val t = *tys.at(0);
+    val kind = copy *this.t.get(t);
+    match (kind) {
+        .BOOL => {
+            return this.covers_case(rows, &tys, pat_case::INT(0), {}, fuel) && this.covers_case(rows, &tys, pat_case::INT(1), {}, fuel);
+        },
+        .INT(k) => {
+            if (!k.signed() && k.bits() == 128) {
+                return this.covers_case(rows, &tys, pat_case::ANY, {}, fuel); // (its maximum is past an i128)
+            }
+            // from the smallest value and from each place a pattern starts or has just ended, every
+            // value up to the next such place is matched by the same arms
+            var starts: std::vec<i128> = {};
+            put(&starts, int_low(k));
+            for (r&) in rows.items() {
+                val iv = this.pat_ints(*r.at(0)) ?? continue;
+                put(&starts, iv.0);
+                if (iv.1 < int_high(k)) {
+                    put(&starts, iv.1 + 1);
+                }
+            }
+            for (v&) in starts.items() {
+                if (!this.covers_case(rows, &tys, pat_case::INT(*v), {}, fuel)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        .OPT(x) => {
+            return this.covers_case(rows, &tys, pat_case::NONE, {}, fuel) && this.covers_case(rows, &tys, pat_case::ANY, {}, fuel);
+        },
+        .TUPLE(ts&, names) => { return this.covers_case(rows, &tys, pat_case::TUPLE, copy *ts, fuel); },
+        .ENUM(e) => {
+            for (i) in 0..this.ei(e).names.len {
+                val ps = this.enum_payloads(e, {}) catch |x| { return false; };
+                var holds: std::vec<u32> = {};
+                val pt = *ps.at(i);
+                if (pt) {
+                    match (*this.t.get(pt)) {
+                        .TUPLE(ts&, names) => { holds = copy *ts; },
+                        default => { put(&holds, pt); },
+                    }
+                }
+                if (!this.covers_case(rows, &tys, pat_case::VARIANT(i), move holds, fuel)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        .TRAIT_UNION(u) => {
+            for (i) in 0..this.ui(u).members.len {
+                if (!this.covers_case(rows, &tys, pat_case::VARIANT(i), nodes(*this.ui(u).members.at(i)), fuel)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        .SLICE(x) => { return this.covers_lens(rows, &tys, x, fuel); },
+        .STR => { return this.covers_lens(rows, &tys, U8, fuel); },
+        .ARRAY(x, n) => {
+            if (n <= 64) {
+                val len = @cast<usize>(n);
+                return this.covers_case(rows, &tys, pat_case::LEN(len), times(x, len), fuel);
+            }
+        },
+        default => {},
+    }
+    return this.covers_case(rows, &tys, pat_case::ANY, {}, fuel);
+}
+
+// covers_all for a slice of elements x: every length up to one more than the longest pattern's, which
+// stands for all the longer ones (a `..` takes the rest of those)
+attach fn covers_lens(this: checker&, rows: std::vec<std::vec<pat*>>&, tys: std::vec<u32>&, x: u32, fuel: usize&) -> bool {
+    var most: usize = 0;
+    for (r&) in rows.items() {
+        val p = *r.at(0) ?? continue;
+        match (p.kind) {
+            .SLICE(ps&, rest) => {
+                if (ps.len > most) {
+                    most = ps.len;
+                }
+            },
+            default => {},
+        }
+    }
+    for (n) in 0..=(most + 1) {
+        if (!this.covers_case(rows, tys, pat_case::LEN(n), times(x, n), fuel)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// covers_all for the values that are case c in their first place, which hold values of types holds
+attach fn covers_case(this: checker&, rows: std::vec<std::vec<pat*>>&, tys: std::vec<u32>&, c: pat_case, holds: std::vec<u32>, fuel: usize&) -> bool {
+    var next: std::vec<std::vec<pat*>> = {};
+    for (r&) in rows.items() {
+        var row = this.case_cells(*r.at(0), *tys.at(0), c, holds.len) ?? continue;
+        for (i) in 1..r.len {
+            put(&row, *r.at(i));
+        }
+        put(&next, move row);
+    }
+    var rest = move holds;
+    for (i) in 1..tys.len {
+        put(&rest, *tys.at(i));
+    }
+    return this.covers_all(&next, move rest, fuel);
+}
+
+// the patterns p has for the n values a case c of type t holds; none when p doesn't match that case
+attach fn case_cells(this: checker&, p: pat*, t: u32, c: pat_case, n: usize) -> std::vec<pat*>? {
+    var out: std::vec<pat*> = {};
+    val q = p ?? return anything(n);
+    match (q.kind) {
+        .WILD => { return anything(n); },
+        .BIND_REF(name) => { return anything(n); },
+        .BIND(name) => {
+            // a bare name that's a variant's matches that variant (pat_code)
+            val i = this.variant_index(this.enum_of(t) ?? return anything(n), name) ?? return anything(n);
+            match (c) {
+                .VARIANT(x) => {
+                    if (x == i) {
+                        return anything(n);
+                    }
+                },
+                default => {},
+            }
+            return null;
+        },
+        .LIT(e&) => {
+            match (c) {
+                .NONE => {
+                    if (is_null_lit(e)) {
+                        return out;
+                    }
+                },
+                default => {},
+            }
+        },
+        .TUPLE(ps&) => {
+            match (c) {
+                .TUPLE => { return cells(ps); },
+                default => {},
+            }
+        },
+        .SLICE(ps&, rest) => {
+            match (c) {
+                .LEN(len) => {
+                    var at = ps.len;
+                    var open = false;
+                    if (rest) {
+                        at = rest.at;
+                        open = true;
+                    }
+                    if (ps.len > len || (!open && ps.len != len)) {
+                        return null;
+                    }
+                    // what's before the .. first, what's after it last, and anything between
+                    for (i) in 0..at {
+                        put(&out, ps.at(i));
+                    }
+                    for (i) in ps.len..len {
+                        put(&out, null);
+                    }
+                    for (i) in at..ps.len {
+                        put(&out, ps.at(i));
+                    }
+                    return out;
+                },
+                default => {},
+            }
+        },
+        .CTOR(path&, args&) => {
+            match (c) {
+                .VARIANT(x) => {
+                    if ((this.ctor_index(path, t) ?? return null) != x) {
+                        return null;
+                    }
+                    val ps = ptr_of(args) ?? return anything(n);
+                    if (ps.len == n) {
+                        return cells(ps);
+                    }
+                    if (ps.len == 0) {
+                        return anything(n);
+                    }
+                    // one pattern for a payload of several: a tuple pattern, or a name for it all
+                    match (ps.at(0).kind) {
+                        .TUPLE(xs&) => { return cells(xs); },
+                        .WILD => { return anything(n); },
+                        .BIND(name) => { return anything(n); },
+                        .BIND_REF(name) => { return anything(n); },
+                        default => {},
+                    }
+                },
+                default => {},
+            }
+        },
+        default => {},
+    }
+    // a number, a bool or a range
+    match (c) {
+        .INT(v) => {
+            val iv = this.pat_ints(q) ?? return null;
+            if (iv.0 <= v && v <= iv.1) {
+                return out;
+            }
+        },
+        default => {},
+    }
+    return null;
+}
+
+// which variant of enum t, or member of trait union t, a pattern's path names
+attach fn ctor_index(this: checker&, path: ctor_path&, t: u32) -> usize? {
+    match (*path) {
+        .DOT(n) => { return this.variant_index(this.enum_of(t) ?? return null, n); },
+        .PATH(p&) => {
+            val eid = this.enum_of(t);
+            if (eid) {
+                return this.variant_index(eid, p.last());
+            }
+            val m = this.resolve_type_path(p, this.cx.env) catch |e| { return null; };
+            return this.union_member(t, m);
+        },
+    }
+}
+
+// the integers a literal or range pattern matches, first and last (a bool is 0 or 1); none for any
+// other pattern, an empty range, and bounds that aren't known here
+attach fn pat_ints(this: checker&, p: pat*) -> (i128, i128)? {
+    val q = p ?? return null;
+    match (q.kind) {
+        .LIT(e&) => {
+            val v = this.pat_int(e) ?? return null;
+            return (v, v);
+        },
+        .RANGE(lo&, hi&, incl) => {
+            val l = this.pat_int(lo) ?? return null;
+            var h = this.pat_int(hi) ?? return null;
+            if (!incl) {
+                if (h <= l) {
+                    return null;
+                }
+                h -= 1;
+            }
+            if (h < l) {
+                return null;
+            }
+            return (l, h);
+        },
+        default => { return null; },
+    }
+}
+
+// a pattern's literal, or a global constant it names, as an integer
+attach fn pat_int(this: checker&, e: expr&) -> i128? {
+    match (e.kind) {
+        .BOOL(b) => {
+            if (b) {
+                return 1;
+            }
+            return 0;
+        },
+        .INT(v) => {
+            if (v > 170141183460469231731687303715884105727) {
+                return null;
+            }
+            return @cast<i128>(v);
+        },
+        .PATH(p&) => {
+            if (p.is_single() && this.lookup_local(p.segs.at(0).name) != null) {
+                return null;
+            }
+        },
+        .CHAR(c) => {},
+        .UNARY(op, x) => {},
+        default => { return null; },
+    }
+    return this.const_int_simple(e, this.cx.env) catch |x| { return null; };
+}
+
+// n patterns that match anything
+fn anything(n: usize) -> std::vec<pat*> {
+    var out: std::vec<pat*> = {};
+    for (i) in 0..n {
+        put(&out, null);
+    }
+    return out;
+}
+
+fn cells(ps: std::vec<pat>&) -> std::vec<pat*> {
+    var out: std::vec<pat*> = {};
+    for (p&) in ps.items() {
+        put(&out, p);
+    }
+    return out;
+}
+
+// n times type t
+fn times(t: u32, n: usize) -> std::vec<u32> {
+    var out: std::vec<u32> = {};
+    for (i) in 0..n {
+        put(&out, t);
+    }
+    return out;
+}
+
+// the smallest and largest value of an integer type (u128's largest is past an i128)
+fn int_low(k: int_ty) -> i128 {
+    if (!k.signed()) {
+        return 0;
+    }
+    return int_min(k);
+}
+
+fn int_high(k: int_ty) -> i128 {
+    if (k.signed()) {
+        return -1 - int_min(k);
+    }
+    return ((@cast<i128>(1) << (k.bits() - 1)) - 1) * 2 + 1;
 }
 
 // a pattern that always matches and binds nothing
