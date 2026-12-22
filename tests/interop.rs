@@ -292,7 +292,7 @@ fn bindings_round_trip() {
                 std::fs::copy(e.dir.join("mathlib.java"), jdir.join("mathlib.java")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/Client.java"), jdir.join("Client.java")).unwrap();
                 ok(Command::new(bin.join("javac")).args(["-Xlint:all", "-Werror", "-d", "classes", "mathlib.java", "Client.java"]).current_dir(&jdir).output().unwrap(), "javac");
-                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "Client"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).output().unwrap();
+                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "Client"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib_dir).env("DYLD_LIBRARY_PATH", &lib_dir).env("PATH", common::path_with(&lib_dir)).output().unwrap();
                 assert_eq!(ok(o, "java Client"), MATHLIB_OUT, "Java ({backend})");
             }
             None => eprintln!("no JDK 22 or later (javac): skipping the Java client"),
@@ -407,8 +407,7 @@ fn bindings_round_trip() {
     std::fs::write(pkg_dir.join("bolt.toml"), "[package]\nname = \"twice\"\nversion = \"0.1.0\"\n\n[lib]\nkind = [\"volt\", \"shared\", \"static\"]\nbindings = [\"c\", \"python\", \"node\", \"js\", \"ts\", \"lua\", \"ruby\", \"swift\", \"kotlin\"]\n\n[std]\npath = \"STD\"\n".replace("STD", &Path::new(ROOT).join("std").display().to_string().replace('\\', "/"))).unwrap();
     std::fs::write(pkg_dir.join("lib/twice.volt"), "export fn twice(x: i32) -> i32 { return x * 2; }\n").unwrap();
     // ~/.local/bin on the PATH, where a downloaded ruby goes
-    let path = std::env::var("PATH").unwrap_or_default();
-    let path = std::env::var("HOME").map(|h| format!("{h}/.local/bin:{path}")).unwrap_or(path);
+    let path = std::env::var_os("HOME").map_or_else(|| std::env::var_os("PATH").unwrap_or_default(), |h| common::path_with(Path::new(&h).join(".local/bin")));
     let b = Command::new(env!("CARGO_BIN_EXE_bolt")).arg("build").current_dir(&pkg_dir).env("VOLTC", &e.voltc).env("BOLT_HOME", e.dir.join("cache")).env("PATH", &path).output().unwrap();
     assert!(b.status.success(), "bolt build: {}", String::from_utf8_lossy(&b.stderr));
     for f in [dylib("twice").as_str(), "libtwice.a", "deps/libtwice.a", "bindings/twice.h", "bindings/twice.py", "bindings/twice_node.c", "bindings/twice.js", "bindings/twice.d.ts", "bindings/twice_lua.c", "bindings/twice_ruby.c", "bindings/twice.swift", "bindings/Ctwice/module.modulemap", "bindings/twice.kt", "bindings/twice.def"] {
@@ -516,7 +515,8 @@ fn bindings_names() {
     let dir = e.path("");
     let at = |sub: &str, program: &Path, args: &[&str]| {
         let mut c = dotnet_cmd(program);
-        c.args(args).current_dir(e.dir.join(sub)).env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
+        // (Python prints é in the console's code page on Windows unless told not to)
+        c.args(args).current_dir(e.dir.join(sub)).env("PYTHONUTF8", "1").env("VOLT_NAMES_LIB", &lib).env("CGO_LDFLAGS", format!("-L{dir} -lnames"));
         ok(c.output().unwrap(), &format!("{} {}", program.display(), args.join(" ")))
     };
     let tool = |name: &str, arg: &str| {
@@ -749,7 +749,7 @@ fn bindings_shapes() {
                 std::fs::copy(e.dir.join("shapelib.java"), jdir.join("shapelib.java")).unwrap();
                 std::fs::copy(Path::new(ROOT).join("tests/interop/ClientShapes.java"), jdir.join("ClientShapes.java")).unwrap();
                 ok(Command::new(bin.join("javac")).args(["-Xlint:all", "-Werror", "-d", "classes", "shapelib.java", "ClientShapes.java"]).current_dir(&jdir).output().unwrap(), "javac ClientShapes.java");
-                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "ClientShapes"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).output().unwrap();
+                let o = Command::new(bin.join("java")).args(["--enable-native-access=ALL-UNNAMED", "-cp", "classes", "ClientShapes"]).current_dir(&jdir).env("LD_LIBRARY_PATH", &lib).env("DYLD_LIBRARY_PATH", &lib).env("PATH", common::path_with(&lib)).output().unwrap();
                 assert_eq!(String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n"), "volt live: 0\n", "ClientShapes.java ({backend}): the library's allocations at exit");
                 assert_eq!(ok(o, "java ClientShapes"), format!("checked true OVERDRAWN\nlimit true OVERDRAWN\nsign positive not positive\n{SHAPES_OUT}"), "ClientShapes.java ({backend})");
             }
@@ -1148,8 +1148,13 @@ fn java_package() {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bolt"));
         c.args(["run", "-q", "--backend", backend]).current_dir(&app).env("VOLTC", &e.voltc).env("BOLT_HOME", e.dir.join("cache")).env("JAVA_APP_CLASSES", &classes);
         // a JDK found through ~/.local: the build file finds it through $JAVA_HOME
-        if let Some(home) = bin.parent().filter(|h| !h.as_os_str().is_empty()) {
+        let home = bin.parent().filter(|h| !h.as_os_str().is_empty()).map(Path::to_path_buf);
+        if let Some(home) = &home {
             c.env("JAVA_HOME", home);
+        }
+        // (a Windows program finds the JDK's jvm.dll on PATH: it has no rpath to it)
+        if let Some(home) = home.or_else(|| std::env::var_os("JAVA_HOME").map(PathBuf::from)).filter(|_| cfg!(windows)) {
+            c.env("PATH", common::path_with(home.join("bin").join("server")));
         }
         let o = c.output().unwrap();
         assert!(o.status.success(), "bolt run ({backend}): {}", String::from_utf8_lossy(&o.stderr));
@@ -3302,8 +3307,7 @@ fn interop_examples() {
     let dir = e.dir.join("interop");
     copy_dir(&Path::new(ROOT).join("examples/interop"), &dir);
     let _ = std::fs::remove_dir_all(dir.join("calls-volt/greet/target"));
-    let path = std::env::var("PATH").unwrap_or_default();
-    let path = std::env::var("HOME").map(|h| format!("{h}/.local/bin:{path}")).unwrap_or(path);
+    let path = std::env::var_os("HOME").map_or_else(|| std::env::var_os("PATH").unwrap_or_default(), |h| common::path_with(Path::new(&h).join(".local/bin")));
     let (mut ran, mut skipped) = (Vec::new(), Vec::new());
     for side in ["calls-volt", "volt-calls"] {
         let mut examples: Vec<PathBuf> = std::fs::read_dir(dir.join(side)).unwrap().flatten().map(|d| d.path()).filter(|p| p.join("run.sh").is_file()).collect();
