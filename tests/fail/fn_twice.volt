@@ -6,6 +6,10 @@ struct s;
 attach fn g(this: s) -> i32 { return 1; }
 attach fn g(this: s) -> i32 { return 2; }
 
+attach fn h(static this: s) -> i32 { return 1; }
+attach fn h(static this: s) -> i32 { return 2; }
+
 fn main() -> void {}
 // error: 'f' is already here with the same parameters and result
 // error: 'g' is already here with the same parameters and result
+// error: 'h' is already here with the same parameters and result

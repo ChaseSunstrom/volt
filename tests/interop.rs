@@ -3746,3 +3746,13 @@ fn cpp_cache_emptied() {
         ok(run.wait_with_output().unwrap(), &format!("voltc check cpp_stdlib.volt, the cache emptied {part}/10 through"));
     }
 }
+
+#[test]
+fn cpp_twice() {
+    // a class's swap beside a free one, two classes' statics of one name, and an overload worked out
+    // per use beside a declared one aren't a fn written twice ("already here with the same parameters")
+    let e = Env::new("cpp-twice");
+    for backend in ["c", "llvm"] {
+        assert_eq!(ok(e.voltc(&["run", "cpp_twice.volt", "--backend", backend]), "voltc run cpp_twice.volt"), "2 1\n1 2\n1 2 true false\n101\n", "{backend}");
+    }
+}
