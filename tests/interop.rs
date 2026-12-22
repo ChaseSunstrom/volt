@@ -3418,6 +3418,21 @@ fn cpp_use_field() {
 }
 
 #[test]
+fn cpp_compare() {
+    // a class's <=> gives op_lt, op_le, op_gt and op_ge (and op_eq, when it's defaulted), one outside
+    // the class functions of the same names, and a friend defined in its class is a function: all
+    // three went missing without a word
+    let e = Env::new("cpp-compare");
+    for backend in ["c", "llvm"] {
+        assert_eq!(
+            ok(e.voltc(&["run", "cpp_compare.volt", "--backend", backend]), "voltc run cpp_compare.volt"),
+            "true true false false false\ntrue true\ntrue false\nfalse true volt-3\ntrue false\n",
+            "{backend}"
+        );
+    }
+}
+
+#[test]
 fn cpp_cache_emptied() {
     // the precompiled headers going away while a build uses them, as when another one empties a full
     // cache: they're made again, where a std::map "can't be made from nothing"
