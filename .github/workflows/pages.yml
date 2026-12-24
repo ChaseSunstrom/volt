@@ -23,19 +23,19 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the sitemap has the date of each page's last commit
       - run: cargo build --release --bin voltc-bootstrap
       # where GitHub will serve the site (it follows the repository's name, or its domain): every
       # link and asset is made for this address
       - id: pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       - run: ./target/release/voltc-bootstrap run site/gen/*.volt --std std -- site site/dist "$URL"
         env:
           URL: ${{ steps.pages.outputs.base_url }}
       - run: echo "$GITHUB_SHA" >site/dist/build.txt
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site/dist
 
@@ -47,9 +47,9 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
       # the pages, and every file and page they link to, at the address they're served from
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: site/check-live.sh "$URL" "$GITHUB_SHA"
         env:
           URL: ${{ steps.deployment.outputs.page_url }}
