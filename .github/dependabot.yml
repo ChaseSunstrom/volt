@@ -18,3 +18,9 @@ updates:
       npm:
         patterns: ["*"]
         update-types: [minor, patch]
+    # these stay at the oldest VS Code the extension runs in (package.json's engines.vscode), and at a
+    # Node like its own: newer ones would let it use what isn't there, and vsce doesn't package it
+    ignore:
+      - dependency-name: "@types/vscode"
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]

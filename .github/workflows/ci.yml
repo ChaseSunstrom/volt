@@ -62,11 +62,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # a JDK 22 or later for the Java tests, which skip an older one, as the runner's own is (Temurin
-      # has no 25 for Windows on arm64)
+      # a JDK 22 or later for the Java tests, which skip an older one, as the runner's own is. The x86-64
+      # images have Temurin's 25 with them; the arm64 ones don't, and it would be asked for from
+      # Adoptium's API (which has been down), and has no build for Windows
       - uses: actions/setup-java@v6
         with:
-          distribution: ${{ runner.os == 'Windows' && runner.arch == 'ARM64' && 'microsoft' || 'temurin' }}
+          distribution: ${{ runner.arch == 'ARM64' && 'microsoft' || 'temurin' }}
           java-version: '25'
 
       # LLVM and libclang for voltc's LLVM backend and C imports; clang, llvm-nm and ld.lld for the
@@ -287,3 +288,5 @@ jobs:
           cache-dependency-path: editors/vscode/package-lock.json
       - run: npm ci
       - run: npm test
+      # (it checks what the tests don't: that the manifest and the dependencies' versions agree)
+      - run: npx vsce package -o "$RUNNER_TEMP/volt.vsix"
